@@ -559,7 +559,7 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
 PY
 }
 
-echo $$ > "$PID"; last_loop=$(date +%s)
+echo $$ > "$PID.$$" && mv -f "$PID.$$" "$PID"; last_loop=$(date +%s)
 log "keepalive start pid $$ machines=[$MACHINES] interval ${INT}s gen=$MY_GEN transport=mcp cu_min=$CU_MIN"
 
 is_auth_err(){

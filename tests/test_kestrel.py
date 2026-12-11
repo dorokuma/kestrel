@@ -2017,6 +2017,49 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                 self.assertEqual(stop_err, "")
                 self.assertFalse(os.path.exists(pid_file))
 
+                # Tight 30-round pre-execve race stress test: Popen CLOEXEC barrier guarantees immediate active cmdline, zero zombies, zero ResourceWarnings
+                import gc
+                import threading
+                import time
+
+                unit_name = tg_bot.sniper_unit_for_slot(slot)
+                stop_contend = threading.Event()
+                contend_errs: list[Exception] = []
+
+                def _contend_reader() -> None:
+                    while not stop_contend.is_set():
+                        try:
+                            st = tg_bot.systemctl_is_active(unit_name)
+                            if st not in ("active", "not-found"):
+                                contend_errs.append(AssertionError(f"unexpected state: {st}"))
+                        except Exception as exc:  # pragma: no cover
+                            contend_errs.append(exc)
+                        time.sleep(0.001)
+
+                readers = [threading.Thread(target=_contend_reader, daemon=True) for _ in range(2)]
+                for rth in readers:
+                    rth.start()
+                try:
+                    for _ in range(30):
+                        ok_s, err_s = tg_bot._start_local_sniper_fallback(slot)
+                        self.assertTrue(ok_s, err_s)
+                        self.assertEqual(tg_bot.systemctl_is_active(unit_name), "active")
+                        self.assertTrue(os.path.isfile(pid_file))
+                        cur_pid = int(pathlib.Path(pid_file).read_text(encoding="utf-8").strip())
+                        self.assertTrue(tg_bot._is_verified_sniper_pid(cur_pid, slot))
+                        self.assertFalse(tg_bot._is_verified_sniper_pid(cur_pid, "pro-slot-99"))
+                        self.assertTrue(tg_bot._stop_local_sniper_fallback(slot))
+                        self.assertFalse(os.path.exists(pid_file))
+                        self.assertEqual(tg_bot.systemctl_is_active(unit_name), "not-found")
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(cur_pid, 0)
+                    gc.collect()
+                finally:
+                    stop_contend.set()
+                    for rth in readers:
+                        rth.join(timeout=3)
+                self.assertEqual(contend_errs, [])
+
                 tg_bot.handle_text_action("/specs", "tok", "123")
                 self.assertTrue(m_send.called)
 

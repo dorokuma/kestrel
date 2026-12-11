@@ -449,7 +449,7 @@ fi
 mkdir -p "$KA/logs" "$KA/bound" "$KA/want" "$KA/state/$SLOT" "$KA/state/tasks" "$KA/state/races"
 printf "%s\n" "$ACCT" > "$KA/state/$SLOT/account"
 if [ ! -f "$KA/state/$SLOT/sniper.pid" ]; then
-  printf "%s\n" "$$" > "$KA/state/$SLOT/sniper.pid"
+  printf "%s\n" "$$" > "$KA/state/$SLOT/.sniper.pid.$$" && mv -f "$KA/state/$SLOT/.sniper.pid.$$" "$KA/state/$SLOT/sniper.pid"
 fi
 INFLIGHT_FILE="$KA/state/$SLOT/create-inflight"
 CHILD_PID=""
