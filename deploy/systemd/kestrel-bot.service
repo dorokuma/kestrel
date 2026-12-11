@@ -5,13 +5,15 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
+@KESTREL_USER_DIRECTIVE@
 WorkingDirectory=@KESTREL_HOME@
 Environment="KESTREL_HOME=@KESTREL_HOME@"
+Environment="KESTREL_SYSTEMD_SCOPE=@KESTREL_SYSTEMD_SCOPE@"
 EnvironmentFile=-@KESTREL_HOME@/.env
 ExecStart="@KESTREL_PYTHON@" "@KESTREL_HOME@/scripts/tg_bot.py"
+KillMode=process
 Restart=always
 RestartSec=5
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=@KESTREL_WANTED_BY@

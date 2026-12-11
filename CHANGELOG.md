@@ -4,6 +4,15 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-10
+
+### Added
+- Native rootless `systemd --user` service installation (`./install.sh --systemd-user`, plus automatic user-mode fallback when non-root users run `./install.sh --systemd`) and `KESTREL_SYSTEMD_SCOPE` (`auto` | `user` | `system`) dual-scope orchestration across `scripts/tg_bot.py` and `scripts/snipe.sh`.
+- Non-root system service rendering (`--service-user` / `SUDO_USER`) with automatic Polkit unit-management rule generation (`49-kestrel.rules`) and `KillMode=process` on `kestrel-bot.service`.
+
+### Changed
+- Removed hardcoded `User=root` from `deploy/systemd/*.service` templates and expanded `scripts/tg_bot.py` systemd error fallback detection (`Access denied`, `Permission denied`, `Operation not permitted`, `Authentication is required`) so restricted Polkit-less hosts fall back cleanly to local background sniper management.
+
 ## [0.1.0] - 2026-12-11
 
 ### Added

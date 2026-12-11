@@ -11,7 +11,7 @@
     <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-0f766e?style=flat-square&labelColor=18181b"></a>
     <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-2563eb?style=flat-square&labelColor=18181b">
     <img alt="Transport: Colab MCP" src="https://img.shields.io/badge/Transport-Colab_MCP-0284c7?style=flat-square&labelColor=18181b">
-    <img alt="Release: v0.1.0" src="https://img.shields.io/badge/Release-v0.1.0-10b981?style=flat-square&labelColor=18181b">
+    <img alt="Release: v0.1.1" src="https://img.shields.io/badge/Release-v0.1.1-10b981?style=flat-square&labelColor=18181b">
   </p>
 
   <p>English | <a href="README.zh-CN.md">简体中文</a></p>
@@ -33,7 +33,7 @@ Running long training, interactive SSH, or inference jobs on Google Colab hits t
 - **Streamable HTTP Colab MCP Transport**: `bin/colab_mcp.py` speaks JSON-RPC and SSE streaming. On `DEADLINE_EXCEEDED`, `UNAVAILABLE`, or local timeout responses, it reattaches with the same `requestId` or `executionId` so runtimes and kernel snippets are never duplicated.
 - **Verified Kernel Keepalive & Balance Guard**: `keepalive.sh` runs a lightweight kernel heartbeat every 240 seconds and confirms real disconnects across repeated checks before marking a slot offline. It checks live balances via `colab usage` and stops only runtimes verified against their bound slot identity when an account drops below `KESTREL_CU_MIN` (default `5` CU). `Free` tier accounts and `0.00/hr` free-quota runtimes are automatically exempted.
 - **Decoupled Hardware & Workload Profiles**: Queries `list_runtime_specs` per account across all 11 official Colab GPU, TPU, and CPU specs without hardcoded rate guesses. Run pure keepalive by default, or attach a custom post-boot hook (`deploy_script` such as `examples/post_boot_hook.py`) with automatic local port pooling (`18090..18099`).
-- **Systemd or Foreground Operation**: Run as supervised `systemd` services (`kestrel-keepalive.service`, `kestrel-bot.service`, `kestrel-sniper@.service`), or start directly in non-root foreground environments with built-in background process management.
+- **Rootless User `systemd`, System Services, or Foreground Mode**: Run without `sudo` under `systemd --user` (`kestrel-keepalive.service`, `kestrel-bot.service`, `kestrel-sniper@.service`), install as non-root system services, or run directly in foreground containers with automatic background process fallback.
 
 ## Prerequisites
 
@@ -95,7 +95,15 @@ Run `bin/kestrel-login` once per configured account ID. Each account stores its 
 
 ### 4. Start Kestrel
 
-For `systemd` servers:
+For rootless `systemd --user` sessions (recommended, no `sudo` needed):
+
+```bash
+./install.sh --systemd-user
+systemctl --user enable --now kestrel-keepalive.service kestrel-bot.service
+loginctl enable-linger "$USER"  # optional: keep user services running after SSH logout
+```
+
+For system-wide `systemd` services (runs under your invoking user account, not `root`):
 
 ```bash
 sudo ./install.sh --systemd

@@ -4,7 +4,12 @@ set -euo pipefail
 
 KA="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_SYSTEMD=0
-SYSTEMD_DIR="/etc/systemd/system"
+INSTALL_SYSTEMD_USER=0
+SYSTEMD_DIR=""
+SYSTEMD_DIR_EXPLICIT=0
+CLI_SERVICE_USER=""
+POLKIT_DIR="/etc/polkit-1/rules.d"
+POLKIT_DIR_EXPLICIT=0
 NO_VENV=0
 SKIP_PIP=0
 UPGRADE_PIP=0
@@ -15,12 +20,15 @@ usage() {
 Usage: ./install.sh [options]
 
 Options:
-  --no-venv             Skip creating .venv (use system python3).
-  --skip-pip            Create .venv (unless --no-venv) without running pip install.
-  --upgrade-pip         Force pip install/upgrade even when .venv/bin/colab already exists.
-  --systemd             Render systemd service files from deploy/systemd/*.
-  --systemd-dir <dir>   Target directory for rendered unit files (default: /etc/systemd/system).
-  -h, --help            Show this help message and exit.
+  --no-venv               Skip creating .venv (use system python3).
+  --skip-pip              Create .venv (unless --no-venv) without running pip install.
+  --upgrade-pip           Force pip install/upgrade even when .venv/bin/colab already exists.
+  --systemd               Render systemd service files (system scope as root, or user scope as non-root).
+  --systemd-user          Render user-scoped systemd --user units without sudo.
+  --systemd-dir <dir>     Target directory for rendered unit files.
+  --service-user <user>   Service User= for system-scoped units (default: SUDO_USER or current user).
+  --polkit-dir <dir>      Target directory for 49-kestrel.rules in non-root system mode (default: /etc/polkit-1/rules.d).
+  -h, --help              Show this help message and exit.
 EOF
 }
 
@@ -30,12 +38,52 @@ while [ $# -gt 0 ]; do
     --skip-pip) SKIP_PIP=1; shift ;;
     --upgrade-pip) UPGRADE_PIP=1; shift ;;
     --systemd) INSTALL_SYSTEMD=1; shift ;;
-    --systemd-dir) SYSTEMD_DIR="${2:?missing dir for --systemd-dir}"; shift 2 ;;
-    --systemd-dir=*) SYSTEMD_DIR="${1#--systemd-dir=}"; shift ;;
+    --systemd-user) INSTALL_SYSTEMD=1; INSTALL_SYSTEMD_USER=1; shift ;;
+    --systemd-dir) SYSTEMD_DIR="${2:?missing dir for --systemd-dir}"; SYSTEMD_DIR_EXPLICIT=1; shift 2 ;;
+    --systemd-dir=*) SYSTEMD_DIR="${1#--systemd-dir=}"; SYSTEMD_DIR_EXPLICIT=1; shift ;;
+    --service-user) CLI_SERVICE_USER="${2:?missing user for --service-user}"; shift 2 ;;
+    --service-user=*) CLI_SERVICE_USER="${1#--service-user=}"; shift ;;
+    --polkit-dir) POLKIT_DIR="${2:?missing dir for --polkit-dir}"; POLKIT_DIR_EXPLICIT=1; shift 2 ;;
+    --polkit-dir=*) POLKIT_DIR="${1#--polkit-dir=}"; POLKIT_DIR_EXPLICIT=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+EFF_UID="${KESTREL_ASSUME_UID:-$(id -u)}"
+EFF_USER="${KESTREL_ASSUME_USER:-$(id -un)}"
+USER_SYSTEMD_DEFAULT="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+SYSTEMD_SCOPE=""
+
+if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
+  if [ "$INSTALL_SYSTEMD_USER" -eq 1 ]; then
+    SYSTEMD_SCOPE="user"
+  elif [ "$EFF_UID" -ne 0 ] && { [ "$SYSTEMD_DIR_EXPLICIT" -eq 0 ] || [[ "$SYSTEMD_DIR" != /etc/* ]]; }; then
+    echo "Non-root user detected; switching --systemd to user-scoped systemd (--systemd-user)."
+    SYSTEMD_SCOPE="user"
+  else
+    SYSTEMD_SCOPE="system"
+  fi
+  if [ "$SYSTEMD_DIR_EXPLICIT" -eq 0 ]; then
+    if [ "$SYSTEMD_SCOPE" = "user" ]; then
+      SYSTEMD_DIR="$USER_SYSTEMD_DEFAULT"
+    else
+      SYSTEMD_DIR="/etc/systemd/system"
+    fi
+  fi
+fi
+
+SVC_USER="${CLI_SERVICE_USER:-${SERVICE_USER:-${SUDO_USER:-$EFF_USER}}}"
+if [ -n "$SVC_USER" ] && [[ ! "$SVC_USER" =~ ^[A-Za-z_][A-Za-z0-9._-]{0,31}$ ]]; then
+  echo "ERROR: invalid service user name: '$SVC_USER'" >&2
+  exit 2
+fi
+if [ "$SYSTEMD_SCOPE" = "system" ] && [ "$(id -u)" -eq 0 ] && [ -z "${KESTREL_ASSUME_UID:-}" ]; then
+  if ! id -u "$SVC_USER" >/dev/null 2>&1; then
+    echo "ERROR: service user '$SVC_USER' does not exist." >&2
+    exit 1
+  fi
+fi
 
 if ! command -v "$PY_CMD" >/dev/null 2>&1; then
   echo "ERROR: $PY_CMD not found. Install Python 3.12+ first." >&2
@@ -79,18 +127,25 @@ if [ ! -f "$KA/.env" ]; then
   echo "Created $KA/.env (mode 0600) from .env.example."
 fi
 
+if [ "$SYSTEMD_SCOPE" = "user" ] && [ -f "$KA/.env" ]; then
+  if ! grep -qE '^[[:space:]]*(export[[:space:]]+)?KESTREL_SYSTEMD_SCOPE=' "$KA/.env"; then
+    printf '\nKESTREL_SYSTEMD_SCOPE=user\n' >> "$KA/.env"
+    chmod 600 "$KA/.env"
+  fi
+fi
+
 if [ ! -f "$KA/profiles.json" ]; then
   cp "$KA/profiles.example.json" "$KA/profiles.json"
   chmod 600 "$KA/profiles.json"
   echo "Created $KA/profiles.json (mode 0600) from profiles.example.json."
 fi
 
-# Preserve non-root workspace ownership under sudo so user CLI commands (kestrel-login) never hit PermissionError
-if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && id -u "$SUDO_USER" >/dev/null 2>&1; then
-  SUDO_GRP="$(id -gn "$SUDO_USER")"
+# Preserve non-root workspace ownership under sudo / --service-user so user CLI commands never hit PermissionError
+if [ "$(id -u)" -eq 0 ] && [ -n "$SVC_USER" ] && [ "$SVC_USER" != "root" ] && id -u "$SVC_USER" >/dev/null 2>&1; then
+  SVC_GRP="$(id -gn "$SVC_USER")"
   for p in "$KA/.venv" "$KA/.env" "$KA/profiles.json" "$KA/accounts" "$KA/state" "$KA/logs" "$KA/want" "$KA/bound" "$KA/dead"; do
     if [ -e "$p" ]; then
-      chown -R "$SUDO_USER:$SUDO_GRP" "$p"
+      chown -R "$SVC_USER:$SVC_GRP" "$p"
     fi
   done
 fi
@@ -98,20 +153,84 @@ fi
 if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
   mkdir -p "$SYSTEMD_DIR"
   for unit in kestrel-keepalive.service kestrel-bot.service kestrel-sniper@.service; do
-    "$PY_CMD" - "$KA/deploy/systemd/$unit" "$SYSTEMD_DIR/$unit" "$KA" "$TARGET_PY" <<'PY'
+    "$PY_CMD" - "$KA/deploy/systemd/$unit" "$SYSTEMD_DIR/$unit" "$KA" "$TARGET_PY" "$SYSTEMD_SCOPE" "$SVC_USER" <<'PY'
 import pathlib, sys
-src, dst, ka, py_bin = sys.argv[1:5]
+src, dst, ka, py_bin, scope, svc_user = sys.argv[1:7]
 text = pathlib.Path(src).read_text(encoding="utf-8")
-text = text.replace("@KESTREL_HOME@", ka).replace("@KESTREL_PYTHON@", py_bin)
+if scope == "user":
+    text = text.replace("@KESTREL_USER_DIRECTIVE@\n", "").replace("@KESTREL_USER_DIRECTIVE@", "")
+    wanted_by = "default.target"
+else:
+    text = text.replace("@KESTREL_USER_DIRECTIVE@", f"User={svc_user}")
+    wanted_by = "multi-user.target"
+text = (
+    text.replace("@KESTREL_HOME@", ka)
+    .replace("@KESTREL_PYTHON@", py_bin)
+    .replace("@KESTREL_SYSTEMD_SCOPE@", scope)
+    .replace("@KESTREL_WANTED_BY@", wanted_by)
+)
 pathlib.Path(dst).write_text(text, encoding="utf-8")
 PY
-    echo "Rendered $SYSTEMD_DIR/$unit (User=root)"
+    if [ "$SYSTEMD_SCOPE" = "user" ]; then
+      echo "Rendered $SYSTEMD_DIR/$unit (scope=user)"
+    else
+      echo "Rendered $SYSTEMD_DIR/$unit (scope=system, User=$SVC_USER)"
+    fi
   done
-  if [ "$SYSTEMD_DIR" = "/etc/systemd/system" ] && command -v systemctl >/dev/null 2>&1; then
-    systemctl daemon-reload || true
+
+  if [ "$SYSTEMD_SCOPE" = "user" ]; then
+    if [ "$SYSTEMD_DIR" = "$USER_SYSTEMD_DEFAULT" ] && command -v systemctl >/dev/null 2>&1; then
+      if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "/run/user/$EFF_UID" ]; then
+        export XDG_RUNTIME_DIR="/run/user/$EFF_UID"
+      fi
+      if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -e "$XDG_RUNTIME_DIR/bus" ]; then
+        export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+      fi
+      systemctl --user daemon-reload >/dev/null 2>&1 || true
+    fi
+    LINGER_DIR="${KESTREL_LINGER_DIR:-/var/lib/systemd/linger}"
+    if [ ! -f "$LINGER_DIR/$EFF_USER" ]; then
+      echo "Tip: run 'loginctl enable-linger $EFF_USER' (if permitted) so user services stay running after SSH logout."
+    fi
+  else
+    if [ "$SVC_USER" != "root" ]; then
+      if [ "$POLKIT_DIR_EXPLICIT" -eq 1 ]; then
+        mkdir -p "$POLKIT_DIR"
+      fi
+      if [ -d "$POLKIT_DIR" ]; then
+        POLKIT_RULE="$POLKIT_DIR/49-kestrel.rules"
+        "$PY_CMD" - "$POLKIT_RULE" "$SVC_USER" <<'PY'
+import os, pathlib, sys
+dst, svc_user = sys.argv[1:3]
+rule = f"""// Generated by Kestrel install.sh for non-root system service unit management.
+polkit.addRule(function(action, subject) {{
+    if (action.id === "org.freedesktop.systemd1.manage-units" &&
+        subject.user === "{svc_user}") {{
+        var unit = action.lookup("unit") || "";
+        if (unit === "kestrel-bot.service" ||
+            unit === "kestrel-keepalive.service" ||
+            /^kestrel-sniper@[A-Za-z0-9._-]+\\.service$/.test(unit) ||
+            /^kestrel-race-reap-[A-Za-z0-9._-]+\\.service$/.test(unit)) {{
+            return polkit.Result.YES;
+        }}
+    }}
+}});
+"""
+pathlib.Path(dst).write_text(rule, encoding="utf-8")
+os.chmod(dst, 0o644)
+PY
+        echo "Rendered $POLKIT_RULE (Polkit unit permission for $SVC_USER)"
+      fi
+    fi
+    if [ "$SYSTEMD_DIR" = "/etc/systemd/system" ] && command -v systemctl >/dev/null 2>&1; then
+      systemctl daemon-reload || true
+    fi
   fi
 fi
 
 echo "Kestrel setup complete. Next steps:"
 echo "  1. Edit .env and profiles.json with your Telegram credentials and GCP quota_project."
 echo "  2. Authenticate each Colab account: ./bin/kestrel-login primary_pro"
+if [ "$SYSTEMD_SCOPE" = "user" ]; then
+  echo "  3. Enable user services: systemctl --user enable --now kestrel-keepalive.service kestrel-bot.service"
+fi

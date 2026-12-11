@@ -942,6 +942,75 @@ def _read_live_local_pid(pid_file: str) -> int:
         return 0
 
 
+def _read_dotenv_value(key: str, path: str | None = None) -> str:
+    eff_path = path if path is not None else _resolve_ka_file(None, ENV_FILE, ".env")
+    if not os.path.isfile(eff_path):
+        return ""
+    try:
+        with open(eff_path, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip()
+                if k.startswith("export "):
+                    k = k[7:].strip()
+                if k != key:
+                    continue
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+                    v = v[1:-1]
+                return v.strip()
+    except OSError:
+        return ""
+    return ""
+
+
+def resolve_systemd_scope() -> str:
+    raw = os.environ.get("KESTREL_SYSTEMD_SCOPE", "").strip().lower()
+    if not raw:
+        raw = _read_dotenv_value("KESTREL_SYSTEMD_SCOPE").lower()
+    if raw in ("user", "system"):
+        return raw
+    assume_uid = os.environ.get("KESTREL_ASSUME_UID", "").strip()
+    eff_uid = int(assume_uid) if assume_uid.isdigit() else os.geteuid()
+    if eff_uid != 0:
+        xdg_cfg = os.environ.get("XDG_CONFIG_HOME", "").strip() or os.path.expanduser("~/.config")
+        user_dir = os.path.join(xdg_cfg, "systemd", "user")
+        if os.path.isfile(os.path.join(user_dir, f"{SNIPER_UNIT_PREFIX}.service")) or os.path.isfile(
+            os.path.join(user_dir, "kestrel-sniper@.service")
+        ):
+            return "user"
+    return "system"
+
+
+def _build_systemd_cmd_and_env(*args: str) -> tuple[list[str], dict[str, str] | None]:
+    if resolve_systemd_scope() != "user":
+        return ["systemctl", *args], None
+    env = os.environ.copy()
+    assume_uid = env.get("KESTREL_ASSUME_UID", "").strip()
+    eff_uid = int(assume_uid) if assume_uid.isdigit() else os.geteuid()
+    xdg_rt = env.get("XDG_RUNTIME_DIR", "").strip()
+    if not xdg_rt:
+        cand_rt = env.get("KESTREL_RUN_USER_DIR", "").strip() or f"/run/user/{eff_uid}"
+        if os.path.isdir(cand_rt):
+            xdg_rt = cand_rt
+            env["XDG_RUNTIME_DIR"] = xdg_rt
+    if xdg_rt and not env.get("DBUS_SESSION_BUS_ADDRESS", "").strip():
+        bus_sock = os.path.join(xdg_rt, "bus")
+        if os.path.exists(bus_sock):
+            env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus_sock}"
+    return ["systemctl", "--user", *args], env
+
+
+def _run_systemctl(*args: str, timeout: int = 20) -> tuple[int, str]:
+    cmd, env = _build_systemd_cmd_and_env(*args)
+    if env is not None:
+        return run_cmd(cmd, env=env, timeout=timeout)
+    return run_cmd(cmd, timeout=timeout)
+
+
 def _is_systemd_unavailable_error(rc: int, out: str) -> bool:
     if rc == 0:
         return False
@@ -953,6 +1022,10 @@ def _is_systemd_unavailable_error(rc: int, out: str) -> bool:
         "system has not been booted with systemd",
         "failed to connect to bus",
         "interactive authentication required",
+        "authentication is required",
+        "access denied",
+        "permission denied",
+        "operation not permitted",
         "filenotfounderror",
     )
     return any(m in low for m in markers)
@@ -1040,7 +1113,7 @@ def systemctl_is_active(unit: str) -> str:
     sl = _slot_from_sniper_unit(unit)
     if sl and _read_live_local_pid(f"{KA_DIR}/state/{sl}/sniper.pid") > 0:
         return "active"
-    rc, out = run_cmd(["systemctl", "is-active", unit], timeout=10)
+    rc, out = _run_systemctl("is-active", unit, timeout=10)
     if _is_systemd_unavailable_error(rc, out):
         return "not-found"
     return out.splitlines()[0].strip() if out else "unknown"
@@ -3089,10 +3162,10 @@ def _stop_systemd_unit(unit: str, token: str = "", chat_id: str = "") -> str:
         return ""
     sl = _slot_from_sniper_unit(unit)
     stopped_local = _stop_local_sniper_fallback(sl) if sl else False
-    rc, out = run_cmd(["systemctl", "stop", unit], timeout=35)
-    en_rc, en_out = run_cmd(["systemctl", "is-enabled", unit], timeout=5)
+    rc, out = _run_systemctl("stop", unit, timeout=35)
+    en_rc, en_out = _run_systemctl("is-enabled", unit, timeout=5)
     if en_rc == 0 and en_out and en_out.splitlines()[0].strip() == "enabled":
-        run_cmd(["systemctl", "disable", unit], timeout=15)
+        _run_systemctl("disable", unit, timeout=15)
     st = systemctl_is_active(unit)
     if st not in SNIPER_STOPPED_STATES:
         if (stopped_local or _is_systemd_unavailable_error(rc, out)) and st == "unknown":
@@ -3182,7 +3255,7 @@ def launch_slot_task(
         }
         write_slot_task(slot, t_payload)
     unit = unit_override or sniper_unit_for_slot(slot)
-    rc, out = run_cmd(["systemctl", "start", unit], timeout=20)
+    rc, out = _run_systemctl("start", unit, timeout=20)
     if rc != 0 and not unit_override and _is_systemd_unavailable_error(rc, out):
         ok_fb, err_fb = _start_local_sniper_fallback(slot)
         if ok_fb:
@@ -3221,7 +3294,7 @@ def start_sniper_for_profile(profile: dict, token: str, chat_id: str) -> tuple[s
             return f"⏳ <b>{esc(short_name)}</b> 正在启动中", "⏳ 抢卡部署运行中"
         if not sniper:
             return "❌ 当前配置未设置启动服务", "❌ 未配置启动服务"
-        rc, out = run_cmd(["systemctl", "start", sniper], timeout=20)
+        rc, out = _run_systemctl("start", sniper, timeout=20)
         if rc != 0:
             err = sanitize(out, token, chat_id, 240)
             return f"❌ 启动失败 (rc={rc})：<code>{esc(err)}</code>", f"❌ 启动失败 (rc={rc})"

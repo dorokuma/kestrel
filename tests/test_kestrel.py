@@ -1526,7 +1526,8 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
                 pathlib.Path(tmpdir, "bound", "ultra-slot-01").write_text("runtimes/rt-sib-just-landed\n", encoding="utf-8")
                 return True, [{"name": "runtimes/rt-sib-just-landed"}], ""
 
-            def fake_cmd_1a(cmd, timeout=60):
+            def fake_cmd_1a(cmd, env=None, timeout=60):
+                _ = (env, timeout)
                 if len(cmd) >= 4 and cmd[2] == "delete_runtime":
                     del_calls_1a.append(cmd[3])
                 return 0, ""
@@ -1557,7 +1558,8 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
                     pathlib.Path(tmpdir, "bound", "ultra-slot-01").write_text("runtimes/rt-late-sibling\n", encoding="utf-8")
                 return orig_collect(exclude_slot=exclude_slot)
 
-            def fake_cmd_1b(cmd, timeout=60):
+            def fake_cmd_1b(cmd, env=None, timeout=60):
+                _ = (env, timeout)
                 if len(cmd) >= 4 and cmd[2] == "delete_runtime":
                     del_calls_1b.append(json.loads(cmd[3])["name"])
                 return 0, ""
@@ -1965,13 +1967,15 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             os.chmod(fake_snipe, 0o755)
 
             def fake_run_cmd(cmd: list[str], env=None, timeout: int = 30) -> tuple[int, str]:
-                if cmd[:2] == ["systemctl", "start"]:
-                    return 5, f"Failed to start {cmd[2]}: Unit {cmd[2]} not found."
-                if cmd[:2] == ["systemctl", "stop"]:
-                    return 5, f"Unit {cmd[2]} not loaded."
-                if cmd[:2] == ["systemctl", "is-active"]:
+                _ = (env, timeout)
+                norm = [cmd[0], *[c for c in cmd[1:] if c != "--user"]] if cmd else []
+                if norm[:2] == ["systemctl", "start"]:
+                    return 5, f"Failed to start {norm[2]}: Unit {norm[2]} not found."
+                if norm[:2] == ["systemctl", "stop"]:
+                    return 5, f"Unit {norm[2]} not loaded."
+                if norm[:2] == ["systemctl", "is-active"]:
                     return 1, "System has not been booted with systemd as init system (PID 1)."
-                if cmd[:2] == ["systemctl", "is-enabled"]:
+                if norm[:2] == ["systemctl", "is-enabled"]:
                     return 1, "not-found"
                 return 0, ""
 
@@ -2575,10 +2579,14 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             self.assertEqual(reqs[0], reqs[1])
             self.assertEqual(pathlib.Path(tmpdir, "bound", "pro-slot-01").read_text(encoding="utf-8").strip(), "runtimes/rt-after-124")
 
-            # Verify systemd template has User=root and KillMode=process
+            # Verify systemd templates remove hardcoded User=root and keep KillMode=process
             sniper_unit_tpl = pathlib.Path(_REPO_ROOT, "deploy", "systemd", "kestrel-sniper@.service").read_text(encoding="utf-8")
-            self.assertIn("User=root", sniper_unit_tpl)
-            self.assertIn("KillMode=process", sniper_unit_tpl)
+            bot_unit_tpl = pathlib.Path(_REPO_ROOT, "deploy", "systemd", "kestrel-bot.service").read_text(encoding="utf-8")
+            for tpl_txt in (sniper_unit_tpl, bot_unit_tpl):
+                self.assertNotIn("User=root", tpl_txt)
+                self.assertIn("@KESTREL_USER_DIRECTIVE@", tpl_txt)
+                self.assertIn('Environment="KESTREL_SYSTEMD_SCOPE=@KESTREL_SYSTEMD_SCOPE@"', tpl_txt)
+                self.assertIn("KillMode=process", tpl_txt)
 
             # Verify release-check.sh --ci --out <dir> generates deterministic tarball + sha256 + install.sh
             dist_dir = os.path.join(tmpdir, "dist-out")
@@ -2593,6 +2601,241 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(dist_dir, f"kestrel-{ver}.tar.gz")))
             self.assertTrue(os.path.isfile(os.path.join(dist_dir, f"kestrel-{ver}.tar.gz.sha256")))
             self.assertTrue(os.access(os.path.join(dist_dir, "install.sh"), os.X_OK))
+
+    def test_rootless_systemd_user_sudo_polkit_dual_scope_and_access_denied_fallback(self) -> None:
+        import shutil
+        import stat
+        import subprocess as sp
+
+        with tempfile.TemporaryDirectory() as base_tmp:
+            ka_user = os.path.join(base_tmp, "ka_user")
+            os.makedirs(ka_user, exist_ok=True)
+            for item in ("install.sh", "keepalive.sh", ".env.example", "profiles.example.json", "requirements.txt"):
+                shutil.copy2(os.path.join(_REPO_ROOT, item), os.path.join(ka_user, item))
+            for sub in ("bin", "scripts", "deploy"):
+                shutil.copytree(os.path.join(_REPO_ROOT, sub), os.path.join(ka_user, sub))
+
+            xdg_cfg = os.path.join(base_tmp, "xdg_cfg")
+            linger_dir = os.path.join(base_tmp, "linger_empty")
+            os.makedirs(linger_dir, exist_ok=True)
+
+            # 1) --systemd-user (and non-root --systemd auto-fallback) renders user units without User=
+            u_env = dict(
+                os.environ,
+                XDG_CONFIG_HOME=xdg_cfg,
+                KESTREL_ASSUME_UID="1000",
+                KESTREL_ASSUME_USER="alice",
+                KESTREL_LINGER_DIR=linger_dir,
+            )
+            p_user = sp.run(
+                ["bash", os.path.join(ka_user, "install.sh"), "--no-venv", "--skip-pip", "--systemd-user"],
+                env=u_env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(p_user.returncode, 0, p_user.stderr or p_user.stdout)
+            self.assertIn("loginctl enable-linger alice", p_user.stdout)
+            env_txt = pathlib.Path(ka_user, ".env").read_text(encoding="utf-8")
+            self.assertIn("KESTREL_SYSTEMD_SCOPE=user", env_txt)
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(ka_user, ".env")).st_mode), 0o600)
+            user_units_dir = os.path.join(xdg_cfg, "systemd", "user")
+            for uname in ("kestrel-keepalive.service", "kestrel-bot.service", "kestrel-sniper@.service"):
+                utxt = pathlib.Path(user_units_dir, uname).read_text(encoding="utf-8")
+                self.assertNotIn("User=", utxt)
+                self.assertIn('Environment="KESTREL_SYSTEMD_SCOPE=user"', utxt)
+                self.assertIn("WantedBy=default.target", utxt)
+                self.assertNotIn("@KESTREL_", utxt)
+
+            xdg_auto = os.path.join(base_tmp, "xdg_auto")
+            p_auto = sp.run(
+                ["bash", os.path.join(ka_user, "install.sh"), "--no-venv", "--skip-pip", "--systemd"],
+                env=dict(u_env, XDG_CONFIG_HOME=xdg_auto),
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(p_auto.returncode, 0, p_auto.stderr or p_auto.stdout)
+            self.assertTrue(os.path.isfile(os.path.join(xdg_auto, "systemd", "user", "kestrel-sniper@.service")))
+            self.assertNotIn("User=", pathlib.Path(xdg_auto, "systemd", "user", "kestrel-bot.service").read_text(encoding="utf-8"))
+
+            # 2) System-scope --systemd under SUDO_USER renders User=alice + 0644 Polkit rule
+            sys_units = os.path.join(base_tmp, "etc_systemd")
+            pk_dir = os.path.join(base_tmp, "polkit_rules")
+            p_sys = sp.run(
+                [
+                    "bash",
+                    os.path.join(ka_user, "install.sh"),
+                    "--no-venv",
+                    "--skip-pip",
+                    "--systemd",
+                    "--systemd-dir",
+                    sys_units,
+                    "--polkit-dir",
+                    pk_dir,
+                ],
+                env=dict(os.environ, KESTREL_ASSUME_UID="0", SUDO_USER="alice"),
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(p_sys.returncode, 0, p_sys.stderr or p_sys.stdout)
+            for uname in ("kestrel-keepalive.service", "kestrel-bot.service", "kestrel-sniper@.service"):
+                stxt = pathlib.Path(sys_units, uname).read_text(encoding="utf-8")
+                self.assertIn("User=alice", stxt)
+                self.assertIn('Environment="KESTREL_SYSTEMD_SCOPE=system"', stxt)
+                self.assertIn("WantedBy=multi-user.target", stxt)
+            pk_rule_p = os.path.join(pk_dir, "49-kestrel.rules")
+            self.assertTrue(os.path.isfile(pk_rule_p))
+            self.assertEqual(stat.S_IMODE(os.stat(pk_rule_p).st_mode), 0o644)
+            pk_txt = pathlib.Path(pk_rule_p).read_text(encoding="utf-8")
+            for frag in ("org.freedesktop.systemd1.manage-units", 'subject.user === "alice"', "kestrel-sniper@", "kestrel-race-reap-"):
+                self.assertIn(frag, pk_txt)
+
+            # 3) Dual-scope systemctl --user / systemd-run --user + XDG_RUNTIME_DIR / DBUS_SESSION_BUS_ADDRESS enrichment
+            p_path = _write_two_account_fixture(os.path.join(ka_user, "profiles.json"))
+            run_user_dir = os.path.join(base_tmp, "run_user_1000")
+            os.makedirs(run_user_dir, exist_ok=True)
+            pathlib.Path(run_user_dir, "bus").write_text("", encoding="utf-8")
+            seen_cmds: list[list[str]] = []
+            seen_envs: list[dict[str, str]] = []
+
+            def track_user_sys(cmd: list[str], env=None, timeout: int = 30) -> tuple[int, str]:
+                _ = timeout
+                seen_cmds.append(list(cmd))
+                if env:
+                    seen_envs.append(dict(env))
+                if "is-active" in cmd:
+                    return 3, "inactive"
+                return 0, ""
+
+            clean_scope_env = {
+                "KESTREL_SYSTEMD_SCOPE": "auto",
+                "KESTREL_ASSUME_UID": "1000",
+                "XDG_CONFIG_HOME": xdg_cfg,
+                "KESTREL_RUN_USER_DIR": run_user_dir,
+                "XDG_RUNTIME_DIR": "",
+                "DBUS_SESSION_BUS_ADDRESS": "",
+            }
+            with (
+                mock.patch.dict(os.environ, clean_scope_env, clear=False),
+                mock.patch.object(tg_bot, "KA_DIR", ka_user),
+                mock.patch.object(tg_bot, "ENV_FILE", os.path.join(ka_user, ".env.nonexistent")),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "run_cmd", side_effect=track_user_sys),
+            ):
+                self.assertEqual(tg_bot.resolve_systemd_scope(), "user")
+                _, prof, _ = tg_bot.get_active_profile()
+                l_res = tg_bot.launch_slot_task("primary_pro", "l4", "keepalive_only", profile=prof)
+                self.assertTrue(l_res["ok"], l_res)
+                w_stop = tg_bot._stop_systemd_unit("kestrel-sniper@pro-slot-01.service")
+                self.assertEqual(w_stop, "")
+            self.assertTrue(any(c[:3] == ["systemctl", "--user", "start"] for c in seen_cmds), seen_cmds)
+            self.assertTrue(any(c[:3] == ["systemctl", "--user", "stop"] for c in seen_cmds), seen_cmds)
+            self.assertEqual(seen_envs[-1].get("XDG_RUNTIME_DIR"), run_user_dir)
+            self.assertEqual(seen_envs[-1].get("DBUS_SESSION_BUS_ADDRESS"), f"unix:path={run_user_dir}/bus")
+
+            # Verify snipe.sh user-scope --print-config, systemctl --user stop, and systemd-run --user
+            fake_bin = os.path.join(base_tmp, "fake_sys_bin")
+            os.makedirs(fake_bin, exist_ok=True)
+            sys_calls_log = os.path.join(base_tmp, "snipe_sys_calls.log")
+            for tool_n in ("systemctl", "systemd-run"):
+                tp = os.path.join(fake_bin, tool_n)
+                pathlib.Path(tp).write_text(
+                    "#!/bin/bash\n"
+                    f'printf "%s %s XDG=%s DBUS=%s\\n" "{tool_n}" "$*" "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS" >> {sys_calls_log!r}\n'
+                    "exit 0\n",
+                    encoding="utf-8",
+                )
+                os.chmod(tp, 0o755)
+            mock_mcp = os.path.join(base_tmp, "mock_race_mcp.sh")
+            pathlib.Path(mock_mcp).write_text(
+                "#!/bin/bash\n"
+                'if [ "$2" = "list_runtimes" ]; then echo \'{"runtimes":[]}\'; exit 0; fi\n'
+                'if [ "$2" = "create_runtime" ]; then echo \'{"name":"runtimes/rt-user-win"}\'; exit 0; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(mock_mcp, 0o755)
+            os.makedirs(os.path.join(ka_user, "state", "ultra-slot-01"), exist_ok=True)
+            pathlib.Path(ka_user, "state", "ultra-slot-01", "create-inflight").write_text("1700000000 secondary_ultra req-u\n", encoding="utf-8")
+            pathlib.Path(ka_user, "state", "tasks", "pro-slot-01.json").write_text(
+                json.dumps({
+                    "slot": "pro-slot-01",
+                    "profile_id": "hooked-l4",
+                    "account": "primary_pro",
+                    "tier": "Pro",
+                    "spec_id": "t4",
+                    "spec_label": "T4",
+                    "variant": "VARIANT_GPU",
+                    "accelerator": "T4",
+                    "shape": "SHAPE_STANDARD",
+                    "deploy_mode": "keepalive_only",
+                    "local_port": 0,
+                    "race_id": "race-user-scope",
+                    "race_peers": ["ultra-slot-01"],
+                    "status": "sniping",
+                }),
+                encoding="utf-8",
+            )
+            sn_env = dict(
+                os.environ,
+                PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+                KESTREL_HOME=ka_user,
+                KA_DIR=ka_user,
+                KESTREL_SYSTEMD_SCOPE="user",
+                KESTREL_RUN_USER_DIR=run_user_dir,
+                MCP_ACCT_BIN=mock_mcp,
+                SNIPE_INTERVAL="1",
+            )
+            sn_env.pop("XDG_RUNTIME_DIR", None)
+            sn_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+            pc_out = sp.check_output(["bash", os.path.join(_REPO_ROOT, "scripts", "snipe.sh"), "--print-config"], env=sn_env, text=True)
+            self.assertIn("SYSTEMD_SCOPE=user", pc_out)
+            sn_res = sp.run(["bash", os.path.join(_REPO_ROOT, "scripts", "snipe.sh"), "--slot", "pro-slot-01"], env=sn_env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(sn_res.returncode, 0, sn_res.stderr or sn_res.stdout)
+            logged_sys = pathlib.Path(sys_calls_log).read_text(encoding="utf-8")
+            self.assertIn("systemctl --user stop kestrel-sniper@ultra-slot-01.service", logged_sys)
+            self.assertIn("systemd-run --user --unit=kestrel-race-reap-ultra-slot-01-", logged_sys)
+            self.assertIn(f"DBUS=unix:path={run_user_dir}/bus", logged_sys)
+
+            # 4) Polkit-less "Access denied" automatically falls back to local setsid + sniper.pid
+            fake_sleep_snipe = os.path.join(base_tmp, "fake_sleep_snipe.sh")
+            pathlib.Path(fake_sleep_snipe).write_text("#!/bin/bash\nsleep 30\n", encoding="utf-8")
+            os.chmod(fake_sleep_snipe, 0o755)
+            for fn in ("pro-slot-01",):
+                tg_bot.remove_file_if_exists(os.path.join(ka_user, "want", fn))
+                tg_bot.remove_file_if_exists(os.path.join(ka_user, "bound", fn))
+                tg_bot.remove_file_if_exists(os.path.join(ka_user, "state", "tasks", f"{fn}.json"))
+
+            def denied_sys_cmd(cmd: list[str], env=None, timeout: int = 30) -> tuple[int, str]:
+                _ = (env, timeout)
+                if "start" in cmd:
+                    return 1, "Failed to start kestrel-sniper@pro-slot-01.service: Access denied"
+                if "stop" in cmd:
+                    return 1, "Failed to stop kestrel-sniper@pro-slot-01.service: Access denied"
+                if "is-active" in cmd:
+                    return 3, "inactive"
+                return 1, "Access denied"
+
+            with (
+                mock.patch.dict(os.environ, {"KESTREL_SYSTEMD_SCOPE": "system"}, clear=False),
+                mock.patch.object(tg_bot, "KA_DIR", ka_user),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "SNIPE_SCRIPT", fake_sleep_snipe),
+                mock.patch.object(tg_bot, "run_cmd", side_effect=denied_sys_cmd),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+            ):
+                _, prof_fb, _ = tg_bot.get_active_profile()
+                fb_res = tg_bot.launch_slot_task("primary_pro", "l4", "keepalive_only", profile=prof_fb)
+                self.assertTrue(fb_res["ok"], fb_res)
+                fb_slot = str(fb_res["slot"])
+                pid_f = os.path.join(ka_user, "state", fb_slot, "sniper.pid")
+                self.assertGreater(tg_bot._read_live_local_pid(pid_f), 1)
+                self.assertEqual(tg_bot.systemctl_is_active(f"kestrel-sniper@{fb_slot}.service"), "active")
+                _, _, warns_fb = tg_bot.execute_slot_down(fb_slot, profile=prof_fb)
+                self.assertEqual(warns_fb, [])
+                self.assertFalse(os.path.exists(pid_f))
 
 
 if __name__ == "__main__":

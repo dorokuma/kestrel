@@ -5,9 +5,10 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=root
+@KESTREL_USER_DIRECTIVE@
 WorkingDirectory=@KESTREL_HOME@
 Environment="KESTREL_HOME=@KESTREL_HOME@"
+Environment="KESTREL_SYSTEMD_SCOPE=@KESTREL_SYSTEMD_SCOPE@"
 EnvironmentFile=-@KESTREL_HOME@/.env
 ExecStart="@KESTREL_HOME@/scripts/snipe.sh" --slot %i
 KillMode=process
@@ -16,4 +17,4 @@ RestartSec=15
 RestartPreventExitStatus=75
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=@KESTREL_WANTED_BY@

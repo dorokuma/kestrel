@@ -86,6 +86,38 @@ RACE_REAPER_DELAYS="${RACE_REAPER_DELAYS:-5 20 50 110}"
 SNIPER_UNIT_PREFIX="${KESTREL_SNIPER_UNIT_PREFIX:-kestrel-sniper@}"
 KEEPALIVE_UNIT="${KESTREL_KEEPALIVE_UNIT:-kestrel-keepalive.service}"
 
+resolve_systemd_scope() {
+  local raw="${KESTREL_SYSTEMD_SCOPE:-auto}"
+  raw="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')"
+  case "$raw" in
+    user) printf 'user'; return 0 ;;
+    system) printf 'system'; return 0 ;;
+  esac
+  local eff_uid="${KESTREL_ASSUME_UID:-$(id -u)}"
+  local xdg_cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
+  if [ "$eff_uid" -ne 0 ] 2>/dev/null && { [ -f "$xdg_cfg/systemd/user/${SNIPER_UNIT_PREFIX}.service" ] || [ -f "$xdg_cfg/systemd/user/kestrel-sniper@.service" ]; }; then
+    printf 'user'
+  else
+    printf 'system'
+  fi
+}
+SYSTEMD_SCOPE="$(resolve_systemd_scope)"
+SYSTEMCTL_ARGS=()
+SYSTEMD_RUN_ARGS=()
+if [ "$SYSTEMD_SCOPE" = "user" ]; then
+  SYSTEMCTL_ARGS=(--user)
+  SYSTEMD_RUN_ARGS=(--user)
+  _eff_uid="${KESTREL_ASSUME_UID:-$(id -u)}"
+  _cand_rt="${KESTREL_RUN_USER_DIR:-/run/user/$_eff_uid}"
+  if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "$_cand_rt" ]; then
+    export XDG_RUNTIME_DIR="$_cand_rt"
+  fi
+  if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -e "$XDG_RUNTIME_DIR/bus" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+  fi
+fi
+export KESTREL_RESOLVED_SYSTEMD_SCOPE="$SYSTEMD_SCOPE"
+
 CLI_SLOT="${COLAB_SLOT:-}"
 PRINT_CONFIG=0
 while [ $# -gt 0 ]; do
@@ -356,8 +388,8 @@ LOG="${_CFG[15]}"
 ACCT_TOKEN_FILE="${_CFG[16]:-$KA/accounts/$ACCT/.config/colab-cli/token.json}"
 
 if [ "$PRINT_CONFIG" -eq 1 ]; then
-  printf "PROFILE_ID=%s\nACCT=%s\nTIER=%s\nSLOT=%s\nSPEC_ID=%s\nSPEC_LABEL=%s\nVARIANT=%s\nGPU=%s\nSHAPE=%s\nSUPPORTS_DEPLOY=%s\nDEPLOY_MODE=%s\nLOCAL_PORT=%s\nRACE_ID=%s\nRACE_PEERS=%s\nDEPLOY_PY=%s\nLOG=%s\n" \
-    "$PROFILE_ID" "$ACCT" "$TIER" "$SLOT" "$SPEC_ID" "$SPEC_LABEL" "$VARIANT" "$GPU" "$SHAPE" "$SUPPORTS_DEPLOY" "$DEPLOY_MODE" "$LOCAL_PORT" "$RACE_ID" "$RACE_PEERS" "$DEPLOY_PY" "$LOG"
+  printf "PROFILE_ID=%s\nACCT=%s\nTIER=%s\nSLOT=%s\nSPEC_ID=%s\nSPEC_LABEL=%s\nVARIANT=%s\nGPU=%s\nSHAPE=%s\nSUPPORTS_DEPLOY=%s\nDEPLOY_MODE=%s\nLOCAL_PORT=%s\nRACE_ID=%s\nRACE_PEERS=%s\nDEPLOY_PY=%s\nLOG=%s\nSYSTEMD_SCOPE=%s\n" \
+    "$PROFILE_ID" "$ACCT" "$TIER" "$SLOT" "$SPEC_ID" "$SPEC_LABEL" "$VARIANT" "$GPU" "$SHAPE" "$SUPPORTS_DEPLOY" "$DEPLOY_MODE" "$LOCAL_PORT" "$RACE_ID" "$RACE_PEERS" "$DEPLOY_PY" "$LOG" "$SYSTEMD_SCOPE"
   exit 0
 fi
 
@@ -640,8 +672,12 @@ def snapshot_guard():
                             pass
                     if dis_sys != "1":
                         u_pref = os.environ.get("KESTREL_SNIPER_UNIT_PREFIX", "kestrel-sniper@").strip() or "kestrel-sniper@"
-                        sp = subprocess.run(["systemctl", "is-active", f"{u_pref}{sib}.service"], capture_output=True, text=True, timeout=5)
-                        st = (sp.stdout or "").splitlines()[0].strip() if sp.stdout else ""
+                        s_cmd = ["systemctl", "--user", "is-active", f"{u_pref}{sib}.service"] if os.environ.get("KESTREL_RESOLVED_SYSTEMD_SCOPE") == "user" else ["systemctl", "is-active", f"{u_pref}{sib}.service"]
+                        try:
+                            sp = subprocess.run(s_cmd, capture_output=True, text=True, timeout=5)
+                            st = (sp.stdout or "").splitlines()[0].strip() if sp.stdout else ""
+                        except Exception:
+                            st = ""
                         if st not in stopped_st: return "defer", set()
                     elif (time.time() - float(td.get("updated_at") or 0)) <= 60:
                         return "defer", set()
@@ -698,7 +734,7 @@ RPY
     return 0
   fi
   if [ "${DISABLE_SYSTEMD_RUN:-0}" != "1" ] && command -v systemd-run >/dev/null 2>&1; then
-    systemd-run --unit="kestrel-race-reap-${peer}-$$" --collect "$VENV_PY" -c "$reaper_py" "$KA" "$MCP_ACCT" "$peer" "$exp_inf" "$RACE_REAPER_DELAYS" "${DISABLE_SYSTEMD_STOP:-0}" >/dev/null 2>&1 && return 0
+    systemd-run "${SYSTEMD_RUN_ARGS[@]}" --unit="kestrel-race-reap-${peer}-$$" --collect "$VENV_PY" -c "$reaper_py" "$KA" "$MCP_ACCT" "$peer" "$exp_inf" "$RACE_REAPER_DELAYS" "${DISABLE_SYSTEMD_STOP:-0}" >/dev/null 2>&1 && return 0
   fi
   nohup "$VENV_PY" -c "$reaper_py" "$KA" "$MCP_ACCT" "$peer" "$exp_inf" "$RACE_REAPER_DELAYS" "${DISABLE_SYSTEMD_STOP:-0}" >/dev/null 2>&1 &
 }
@@ -910,7 +946,8 @@ try:
                         pass
                 try:
                     u_pref = os.environ.get("KESTREL_SNIPER_UNIT_PREFIX", "kestrel-sniper@").strip() or "kestrel-sniper@"
-                    sp = subprocess.run(["systemctl", "is-active", f"{u_pref}{sib}.service"], capture_output=True, text=True, timeout=5)
+                    s_cmd = ["systemctl", "--user", "is-active", f"{u_pref}{sib}.service"] if os.environ.get("KESTREL_RESOLVED_SYSTEMD_SCOPE") == "user" else ["systemctl", "is-active", f"{u_pref}{sib}.service"]
+                    sp = subprocess.run(s_cmd, capture_output=True, text=True, timeout=5)
                     st = (sp.stdout or "").splitlines()[0].strip() if sp.stdout else ""
                     if st not in stopped_st:
                         sib_inflight = True
@@ -1128,7 +1165,7 @@ except Exception:
               rm -f "$KA/state/$PEER/sniper.pid"
             fi
             if [ "${DISABLE_SYSTEMD_STOP:-0}" != "1" ] && command -v systemctl >/dev/null 2>&1; then
-              systemctl stop "${SNIPER_UNIT_PREFIX}${PEER}.service" >/dev/null 2>&1 || true
+              systemctl "${SYSTEMCTL_ARGS[@]}" stop "${SNIPER_UNIT_PREFIX}${PEER}.service" >/dev/null 2>&1 || true
             fi
           fi
           mark_peer_stopped "$PEER"
