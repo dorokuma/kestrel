@@ -11,7 +11,7 @@
     <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-0f766e?style=flat-square&labelColor=18181b"></a>
     <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-2563eb?style=flat-square&labelColor=18181b">
     <img alt="Transport: Colab MCP" src="https://img.shields.io/badge/Transport-Colab_MCP-0284c7?style=flat-square&labelColor=18181b">
-    <img alt="Release: v0.2.0" src="https://img.shields.io/badge/Release-v0.2.0-10b981?style=flat-square&labelColor=18181b">
+    <img alt="Release: v0.2.1" src="https://img.shields.io/badge/Release-v0.2.1-10b981?style=flat-square&labelColor=18181b">
   </p>
 
   <p>English | <a href="README.zh-CN.md">简体中文</a></p>
@@ -168,7 +168,7 @@ Once a slot is bound, you can switch models in place from the panel (`🔄 原�
 ```
 
 - **Three-stage swap with rollback**: `scripts/hot_swap.py` runs `prepull` in a separate `swap-<slot>` MCP kernel session while the existing model keeps serving traffic, switches during `cutover`, verifies local `/health` HTTP `200`, and rolls back to the previous model on failure while keeping `bound/<slot>` intact.
-- **Zero-error `llama-swap` routing**: `examples/llama_swap_hook.py` runs `mostlygeek/llama-swap` on `127.0.0.1:18080` inside the Colab container (rejecting `tmpfs` weight paths such as `/dev/shm`), registers all compatible `llama_swap` profiles into one quoted `config.yaml`, and switches active profiles via `PUT /api/profiles/active` and `/upstream/<model>/health` so requests queue cleanly while `llama-server` reloads weights.
+- **Bidirectional `llama-swap` routing & cold-start pull**: `examples/llama_swap_hook.py` runs `mostlygeek/llama-swap` on `127.0.0.1:18080` inside the Colab container (rejecting `tmpfs` weight paths such as `/dev/shm`), registers all compatible `llama_swap` profiles into one quoted `config.yaml`, and wraps models declaring `weights` or `prepull_cmd` with an on-demand runner that streams `HTTP 503` `{"progress": ...}` on `${PORT}/health` during cold pulls (`<2ms` `execvp` fast path once `.sha256` stamps exist). Clients can send `"model": "default"` to follow `/switch` or pass a specific `<model_id>` directly, while the Telegram panel probes `/running` to show live `[默认:... · 在跑:...]` status and keep `/switch` in sync.
 
 ## Repository Layout & Development
 
