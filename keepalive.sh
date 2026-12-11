@@ -1,0 +1,692 @@
+#!/bin/bash
+# Unified Colab runtime keepalive daemon for Kestrel (multi-account, multi-slot).
+# Purpose: keep runtimes ALIVE (not just restart them after death). A
+# trivial execute_code every KA_INT (default 240s) counts as kernel
+# activity, so Colab does not idle-reclaim the VM; an HTTP service alone
+# does NOT count as kernel activity.
+#
+# Machines are registered below (MACHINES + acct_of). A machine is kept
+# alive only while its want flag exists: $KA/want/<name>. The Colab
+# drivers set/clear it (start => set want + write bound runtime id +
+# clear dead; stop => clear want). No want flag => skipped, no heartbeat.
+#
+# Hardening (unified multi-slot MCP keepalive):
+#  - flock; generation counter; identity-bound checks
+#  - empty/timeout = UNKNOWN (bounded); authoritative absence only for gone
+#  - auth failures are PER MACHINE: a broken account marks that machine
+#    auth-stopped and skips it; the loop keeps the other machines alive.
+#  - protective stop (CU): stop-pending + real stop rc; never fake success;
+#    stops ONLY the machine on the low account, never the others.
+# Differences from the single-machine scripts (deliberate):
+#  - Gone does NOT restart: the machine is marked dead ($KA/dead/<name>)
+#    and skipped; a hook on the VM watches dead/ and wakes an agent to
+#    restart it, update the space URL, and re-arm. No auto-restart here.
+#  - No idle auto-stop: a wanted machine stays up; only the CU guard
+#    (default 5 CU per account) stops it protectively.
+#  - No URL sync: tunnel-URL changes are the VM side's job (the local
+#    bridge / the restart agent); this service only keeps machines alive.
+# Transport: list/exec go through the Colab MCP endpoint (bin/mcp_lib.sh).
+# ONLY the balance check stays on the CLI (no MCP usage API). Each machine
+# uses its own account (token + quota project); never mix them.
+ONCE_MODE=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --once) ONCE_MODE=1; shift ;;
+    -h|--help)
+      echo "Usage: keepalive.sh [--once]"
+      echo "  Run the unified Google Colab MCP keepalive & CU balance guard daemon."
+      echo "  --once   Execute a single heartbeat/balance pass and exit 0."
+      exit 0
+      ;;
+    *) shift ;;
+  esac
+done
+
+DEFAULT_KA="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+KA="${KESTREL_HOME:-${KA_DIR:-$DEFAULT_KA}}"
+D="$KA"
+if [ -f "$KA/bin/mcp_lib.sh" ]; then
+  # shellcheck disable=SC1091
+  . "$KA/bin/mcp_lib.sh"
+else
+  # shellcheck disable=SC1091
+  . "$DEFAULT_KA/bin/mcp_lib.sh"
+fi
+if [ -n "${KESTREL_COLAB_BIN:-}" ]; then
+  CC="$KESTREL_COLAB_BIN"
+elif [ -n "${COLAB_BIN:-}" ]; then
+  CC="$COLAB_BIN"
+elif [ -x "$KA/.venv/bin/colab" ]; then
+  CC="$KA/.venv/bin/colab"
+elif [ -x "$KA/venv/bin/colab" ]; then
+  CC="$KA/venv/bin/colab"
+elif command -v colab >/dev/null 2>&1; then
+  CC="$(command -v colab)"
+else
+  CC="$HOME/.local/bin/colab"
+fi
+
+# --- machine registry: dynamic multi-slot pool from profiles.json["accounts"] ---
+load_base_machines(){
+  if [ -f "$KA/profiles.json" ]; then
+    local dyn
+    dyn=$(python3 -c '
+import json, re, sys
+raw = json.load(open(sys.argv[1], encoding="utf-8")) or {}
+accts = raw.get("accounts")
+id_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+if isinstance(accts, dict) and accts:
+    out = []
+    for a, c in accts.items():
+        a = str(a).strip()
+        if not isinstance(c, dict) or ".." in a or not id_re.match(a): continue
+        dp = f"{a}-slot"
+        raw_sl = str(c.get("slot") or "").strip()
+        pf = str(c.get("slot_prefix") or (re.sub(r"-[0-9]{2}$", "", raw_sl) if re.search(r"-[0-9]{2}$", raw_sl) else dp)).strip()
+        sl = raw_sl or f"{pf}-01"
+        if not raw_sl and sl in out:
+            for idx in range(1, len(accts) + 5):
+                cand = f"{pf}-{idx:02d}"
+                if cand not in out:
+                    sl = cand; break
+        if sl and ".." not in sl and id_re.match(sl) and sl not in out:
+            out.append(sl)
+    if out: print(" ".join(out))
+' "$KA/profiles.json" 2>/dev/null || true)
+    if [ -n "$dyn" ]; then
+      echo "$dyn"
+      return 0
+    fi
+  fi
+  echo ""
+}
+BASE_MACHINES="$(load_base_machines)"
+MACHINES="$BASE_MACHINES"
+acct_of(){
+  local s="$1" st_a="" res=""
+  if [ -f "$KA/state/$s/account" ]; then
+    st_a=$(tr -d '[:space:]' < "$KA/state/$s/account" 2>/dev/null || true)
+  fi
+  if [ -z "$st_a" ] && [ -f "$KA/state/tasks/$s.json" ]; then
+    st_a=$(python3 -c 'import json,sys; print(str((json.load(open(sys.argv[1],encoding="utf-8")) or {}).get("account") or "").strip())' "$KA/state/tasks/$s.json" 2>/dev/null || true)
+  fi
+  if [ -f "$KA/profiles.json" ]; then
+    res=$(python3 -c '
+import json, re, sys
+raw = json.load(open(sys.argv[1], encoding="utf-8")) or {}
+s, st_a = sys.argv[2], sys.argv[3]
+id_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+raw_ac = raw.get("accounts")
+accts = {str(k).strip(): v for k, v in raw_ac.items() if isinstance(v, dict) and ".." not in str(k) and id_re.match(str(k).strip())} if isinstance(raw_ac, dict) else {}
+if accts:
+    if st_a and st_a in accts:
+        print(st_a); sys.exit(0)
+    for a, c in accts.items():
+        if str(c.get("slot") or "").strip() == s:
+            print(a); sys.exit(0)
+    prefs = []
+    for a, c in accts.items():
+        sl = str(c.get("slot") or "").strip()
+        dp = f"{a}-slot"
+        p = str(c.get("slot_prefix") or (re.sub(r"-[0-9]{2}$", "", sl) if re.search(r"-[0-9]{2}$", sl) else dp)).strip()
+        if p: prefs.append((len(p), p, a))
+    for _, p, a in sorted(prefs, reverse=True):
+        if s.startswith(p + "-"):
+            print(a); sys.exit(0)
+    print("__EXPLICIT_NONE__")
+' "$KA/profiles.json" "$s" "$st_a" 2>/dev/null || true)
+    if [ "$res" = "__EXPLICIT_NONE__" ]; then
+      echo ""
+      return 0
+    elif [ -n "$res" ]; then
+      echo "$res"
+      return 0
+    fi
+  fi
+  if [ -n "$st_a" ] && [[ "$st_a" != *..* ]] && [[ "$st_a" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]]; then
+    echo "$st_a"
+    return 0
+  fi
+  echo ""
+}
+project_of(){
+  local a="$1" res=""
+  if [ -f "$KA/profiles.json" ]; then
+    res=$(python3 -c '
+import json, sys
+raw = json.load(open(sys.argv[1], encoding="utf-8")) or {}
+accts = raw.get("accounts")
+if isinstance(accts, dict) and accts:
+    qp = str((accts.get(sys.argv[2]) or {}).get("quota_project") or "").strip()
+    print(qp if qp else "__EXPLICIT_NONE__")
+' "$KA/profiles.json" "$a" 2>/dev/null || true)
+    if [ "$res" = "__EXPLICIT_NONE__" ]; then
+      echo ""
+      return 0
+    elif [ -n "$res" ]; then
+      echo "$res"
+      return 0
+    fi
+  fi
+  echo ""
+}
+is_valid_acct_name(){
+  local a="$1"
+  [[ "$a" != *..* ]] && [[ "$a" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]]
+}
+token_file_of(){
+  local a="$1" res=""
+  is_valid_acct_name "$a" || { echo ""; return 1; }
+  if [ -f "$KA/profiles.json" ]; then
+    res=$(python3 -c '
+import json, os, sys
+raw = json.load(open(sys.argv[1], encoding="utf-8")) or {}
+accts = raw.get("accounts")
+if isinstance(accts, dict) and isinstance(accts.get(sys.argv[2]), dict):
+    tf = str(accts[sys.argv[2]].get("token_file") or "").strip()
+    if tf and "\n" not in tf and "\r" not in tf:
+        print(os.path.expanduser(tf))
+' "$KA/profiles.json" "$a" 2>/dev/null || true)
+  fi
+  if [ -n "$res" ]; then
+    echo "$res"
+  else
+    echo "$KA/accounts/$a/.config/colab-cli/token.json"
+  fi
+}
+LOG="${KA_LOG:-$KA/logs/keepalive.log}"
+mkdir -p "$(dirname "$LOG")" "$KA/want" "$KA/bound" "$KA/dead" "$KA/state"
+PID="${KA_PID:-$KA/keepalive.pid}"
+LOCK="${KA_LOCK:-$KA/keepalive.lock}"
+GEN_FILE="${KA_GEN:-$KA/ka.gen}"
+INT=${KESTREL_INTERVAL:-${KA_INT:-240}}; GAPX=${KA_GAP:-$(( INT + 240 ))}
+GONE_NEED=${KA_GONE_NEED:-3}; GONE_PAUSE=${KA_GONE_PAUSE:-20}
+AUTH_WINDOW=${KA_AUTH_WINDOW:-900}; AUTH_BACKOFF=${KA_AUTH_BACKOFF:-30}
+UNKNOWN_WINDOW=${KA_UNKNOWN_WINDOW:-1800}
+LOG_MAX_BYTES=${KA_LOG_MAX:-5242880}
+CU_MIN=${KESTREL_CU_MIN:-${KA_CU_MIN:-5}}
+if [ -z "${TG_NOTIFY:-}" ]; then
+  if [ -x "${KA_TG_NOTIFY:-}" ]; then
+    TG_NOTIFY="$KA_TG_NOTIFY"
+  elif [ -x "$KA/bin/tg_notify.sh" ]; then
+    TG_NOTIFY="$KA/bin/tg_notify.sh"
+  else
+    TG_NOTIFY="$DEFAULT_KA/bin/tg_notify.sh"
+  fi
+fi
+KA_TMP=/tmp/kestrel_ka_$$.py; OUT=$(mktemp /tmp/kestrel_ka_out.XXXX)
+
+declare -A FAILS GONE_STREAK UNKNOWN_SINCE LAST_OK
+is_in_base_machines(){
+  local target="$1" m
+  for m in $BASE_MACHINES; do
+    [ "$m" = "$target" ] && return 0
+  done
+  return 1
+}
+is_valid_slot_name(){
+  local s="$1"
+  [[ "$s" != *..* ]] && [[ "$s" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]] || return 1
+  [[ "$s" =~ -[0-9][0-9]$ ]] || is_in_base_machines "$s"
+}
+discover_machines(){
+  declare -F load_base_machines >/dev/null 2>&1 && [ -f "$KA/profiles.json" ] && BASE_MACHINES="$(load_base_machines)"
+  local -A seen=()
+  local list=() cand base
+  for cand in $BASE_MACHINES; do
+    if is_valid_slot_name "$cand" && [ -z "${seen[$cand]:-}" ]; then
+      seen[$cand]=1
+      list+=("$cand")
+    fi
+  done
+  for cand in "$KA"/want/* "$KA"/state/*/stop-pending; do
+    [ -e "$cand" ] || continue
+    if [[ "$cand" == */stop-pending ]]; then
+      base=$(basename "$(dirname "$cand")")
+    else
+      base=$(basename "$cand")
+    fi
+    if is_valid_slot_name "$base" && [ -z "${seen[$base]:-}" ]; then
+      seen[$base]=1
+      list+=("$base")
+    fi
+  done
+  MACHINES="${list[*]}"
+  for _m in $MACHINES; do
+    if [ -z "${FAILS[$_m]+x}" ]; then
+      FAILS[$_m]=0
+      GONE_STREAK[$_m]=0
+      UNKNOWN_SINCE[$_m]=""
+      LAST_OK[$_m]=""
+    fi
+  done
+}
+discover_machines
+
+exec 9>"$LOCK"
+if ! flock -n 9; then
+  echo "$(date '+%F %T') another keepalive holds $LOCK; exit" >> "$LOG"
+  rm -f "$OUT"; exit 0
+fi
+cleanup(){ rm -f "$OUT" "$OUT.s" "$KA_TMP"; [ "$(cat "$PID" 2>/dev/null)" = "$$" ] && rm -f "$PID"; }
+cpid=""; trap cleanup EXIT; trap 'log "keepalive stopped by signal"; [ -n "$cpid" ] && kill -TERM "$cpid" 2>/dev/null; exit 0' TERM INT HUP
+log(){
+  local line; line="$(date '+%F %T') $*"
+  echo "$line" >> "$LOG"
+  if [ -f "$LOG" ]; then
+    local sz; sz=$(wc -c < "$LOG" 2>/dev/null || echo 0)
+    if [ "$sz" -gt "$LOG_MAX_BYTES" ]; then
+      tail -c $(( LOG_MAX_BYTES / 2 )) "$LOG" > "$LOG.rot" 2>/dev/null && mv -f "$LOG.rot" "$LOG"
+    fi
+  fi
+}
+notify_tg(){
+  [ -x "$TG_NOTIFY" ] && "$TG_NOTIFY" "$1" >/dev/null 2>&1 || true
+}
+MY_GEN=$(cat "$GEN_FILE" 2>/dev/null || echo 0)
+check_gen(){
+  local g; g=$(cat "$GEN_FILE" 2>/dev/null || echo 0)
+  if [ "$g" != "$MY_GEN" ]; then
+    log "stale generation (mine=$MY_GEN now=$g); exit 0"
+    exit 0
+  fi
+}
+
+# --- per-machine context: call setup_machine <name> before any of its calls ---
+# Sets M (name), M_ACCT, M_* paths, and the MCP env (token, quota project,
+# session id, bound/session files). The loop is sequential, so globals are safe.
+setup_machine(){
+  M="$1"
+  M_ACCT=$(acct_of "$M")
+  [ -n "$M_ACCT" ] || { log "[$M] unknown machine; no account mapping"; return 1; }
+  M_WANT="$KA/want/$M"
+  M_DEAD="$KA/dead/$M"
+  M_BOUND="$KA/bound/$M"
+  M_STATE="$KA/state/$M"
+  M_AUTH_STATE="$M_STATE/auth-state"
+  M_AUTH_STOPPED="$M_STATE/auth-stopped"
+  M_STOP_PENDING="$M_STATE/stop-pending"
+  M_UNKNOWN_ALERT="$M_STATE/unknown-alert"
+  M_IDENTITY_ALERT="$M_STATE/identity-alert"
+  mkdir -p "$M_STATE"
+  local _tf
+  _tf=$(token_file_of "$M_ACCT") || _tf=""
+  [ -n "$_tf" ] || { log "[$M] invalid account/token_file for $M_ACCT"; return 1; }
+  export COLAB_CLI_TOKEN="$_tf"
+  export COLAB_TOKEN_FILE="$_tf"
+  export COLAB_CLI_CONFIG_DIR="$(dirname "$_tf")"
+  export MCP_QUOTA_PROJECT=$(project_of "$M_ACCT")
+  export MCP_SESSION_ID="$M"
+  export MCP_BOUND_FILE="$M_BOUND"
+  export MCP_SESSION_FILE="$M_STATE/mcp_session"
+  export MCP_CONN_FILE="$M_STATE/connection.json"
+  return 0
+}
+
+# Identity gate: 0=match, 1=not listed, 4=missing bound, 5=mismatch.
+# Mismatch/missing must NEVER stop a runtime (would delete another VM).
+read_bound_runtime(){ local rt=""; [ -f "$M_BOUND" ] && rt=$(tr -d '[:space:]' < "$M_BOUND"); printf '%s' "$rt"; }
+listed_runtimes(){
+  mcp_list_runtimes 2>/dev/null || true
+}
+verify_bound_identity(){
+  local bound listed
+  bound=$(read_bound_runtime)
+  if [ -z "$bound" ]; then return 4; fi
+  listed=$(listed_runtimes)
+  if [ -z "$listed" ]; then return 1; fi
+  if printf '%s\n' "$listed" | grep -Fxq -- "$bound"; then return 0; fi
+  return 5
+}
+quarantine_identity(){
+  touch "$M_IDENTITY_ALERT"
+  log "[$M] ALERT identity quarantine ($1); want kept; NO VM stop; recoverable"
+}
+do_stop_machine(){
+  # Propagate failure — never swallow. Prefer KA_STOP_CMD stub in tests.
+  if [ -n "${KA_STOP_CMD:-}" ]; then
+    timeout 120 bash -c "$KA_STOP_CMD" >> "$LOG" 2>&1
+    return $?
+  fi
+  MCP_RUNTIME="$(read_bound_runtime)" mcp_stop_this_vm "protective-stop:$M" >> "$LOG" 2>&1
+  return $?
+}
+gate_stop_identity(){
+  # Shared gate for protective stop + pending retry. Returns 0 if safe to stop.
+  # Empty/query-miss is UNKNOWN — never fake stop success (keep want + stop-pending).
+  local irc reason=$1
+  verify_bound_identity; irc=$?
+  case $irc in
+    0) rm -f "$M_IDENTITY_ALERT"; return 0 ;;
+    1)
+      log "[$M] identity gate ($reason): runtime not listed (empty/query miss); UNKNOWN — want+stop-pending KEPT; refusing fake stop success"
+      touch "$M_UNKNOWN_ALERT"
+      return 1
+      ;;
+    4)
+      quarantine_identity "missing bound-runtime ($reason)"
+      return 4
+      ;;
+    5)
+      quarantine_identity "runtime mismatch ($reason); refusing stop"
+      return 5
+      ;;
+    *)
+      quarantine_identity "identity check rc=$irc ($reason)"
+      return 5
+      ;;
+  esac
+}
+protective_stop_machine(){
+  # Stop ONLY this machine; never exits the loop. Returns 0 on a real stop.
+  local reason=$1
+  local was_pending=0
+  [ -f "$M_STOP_PENDING" ] && was_pending=1
+  touch "$M_STOP_PENDING"
+  log "[$M] protective stop ($reason): stop-pending set; attempting stop (want kept until success)"
+  if ! gate_stop_identity "protective:$reason"; then
+    log "[$M] ALERT protective stop ($reason) blocked by identity; stop-pending kept, want kept"
+    if [ "$was_pending" -eq 0 ] && [[ "$reason" == CU* ]]; then
+      notify_tg "⚠️ Colab CU 余额过低 [$M]（账户: $M_ACCT）：$reason，触发保护性停机但被身份校验阻塞（stop-pending 已设）"
+    fi
+    return 1
+  fi
+  if do_stop_machine; then
+    rm -f "$M_WANT" "$M_BOUND" "$M_STOP_PENDING" "$M_IDENTITY_ALERT" "$M_STATE/mcp_session" "$M_STATE/connection.json"
+    if [ -f "$KA/state/tasks/$M.json" ]; then
+      python3 - "$KA" "$M" <<'PY' >/dev/null 2>&1 || true
+import fcntl, json, os, sys, tempfile, time
+ka, slot = sys.argv[1], sys.argv[2]
+t_dir = os.path.join(ka, "state", "tasks")
+t_path = os.path.join(t_dir, f"{slot}.json")
+lock_p = os.path.join(ka, "state", "tasks.lock")
+os.makedirs(os.path.dirname(lock_p), exist_ok=True)
+with open(lock_p, "a+", encoding="utf-8") as lf:
+    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    if os.path.isfile(t_path):
+        data = json.load(open(t_path, "r", encoding="utf-8")) or {}
+        if isinstance(data, dict):
+            data["status"] = "stopped"
+            data["last_error"] = "protective_stop_low_cu"
+            data["updated_at"] = time.time()
+            data.pop("runtime_name", None)
+            fd, tmp = tempfile.mkstemp(prefix=f".{slot}.", dir=t_dir)
+            with os.fdopen(fd, "w", encoding="utf-8") as wf:
+                json.dump(data, wf, ensure_ascii=False, indent=2)
+            os.replace(tmp, t_path)
+PY
+    fi
+    log "[$M] protective stop ($reason): stop ok; want+bound+task cleared"
+    notify_tg "🛑 Colab 保护性停机完成 [$M]（账户: $M_ACCT）：$reason，已释放 want/$M 与 bound/$M"
+    return 0
+  fi
+  log "[$M] ALERT protective stop ($reason) FAILED; stop-pending kept, want kept (retry next loop)"
+  if [ "$was_pending" -eq 0 ] && [[ "$reason" == CU* ]]; then
+    notify_tg "⚠️ Colab CU 余额过低 [$M]（账户: $M_ACCT）：$reason，触发保护性停机失败（stop-pending 已设，下轮重试）"
+  fi
+  return 1
+}
+
+echo $$ > "$PID"; last_loop=$(date +%s)
+log "keepalive start pid $$ machines=[$MACHINES] interval ${INT}s gen=$MY_GEN transport=mcp cu_min=$CU_MIN"
+
+is_auth_err(){
+  local t; t=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  echo "$t" | grep -qE 'auth|unauthor|401|403|invalid.?token|not logged|credentials|refresh.*fail|login required'
+}
+
+runtime_listed(){
+  # 0 bound runtime listed, 1 listed but absent, 2 transient, 3 auth.
+  : > "$OUT.s"
+  # mcp_list_runtimes is a shell function, which `timeout` cannot run:
+  # background it and bound the wait instead (wait_bounded, lib).
+  mcp_list_runtimes > "$OUT.s" 2>&1 & cpid=$!
+  wait_bounded "$cpid" 60 10; local src=$?; cpid=""
+  local sl; sl=$(cat "$OUT.s" 2>/dev/null)
+  if is_auth_err "$sl"; then echo "$sl"; return 3; fi
+  if [ $src -ne 0 ]; then echo "$sl"; return 2; fi
+  if echo "$sl" | grep -qE '5[0-9][0-9]|timeout|temporar|connection reset|unavailable'; then
+    echo "$sl"; return 2
+  fi
+  local bound; bound=$(read_bound_runtime)
+  if [ -n "$bound" ] && printf '%s\n' "$sl" | grep -Fxq -- "$bound"; then return 0; fi
+  return 1
+}
+
+probe_exec(){
+  # Minimal heartbeat: one trivial execute_code. This is what keeps the
+  # kernel "active" for Colab's idle detection. Keep it light — no model,
+  # no disk scan, no network from the VM side.
+  cat > $KA_TMP <<'PY'
+import time
+print("ka", time.time())
+PY
+  : > "$OUT"
+  local session
+  session=$(mcp_ensure_session 2>/dev/null) || { echo "no session"; return 1; }
+  # mcp_exec is a shell function, which `timeout` cannot run: background
+  # it and bound the wait instead (wait_bounded, lib).
+  mcp_exec "$session" < "$KA_TMP" > "$OUT" 2>&1 & cpid=$!
+  wait_bounded "$cpid" 90 15; local rc=$?; cpid=""
+  local out; out=$(grep -a '^ka ' "$OUT" | head -1)
+  if [ -n "$out" ]; then echo "$out"; return 0; fi
+  local err; err=$(grep -av '^\s*$' "$OUT" | tail -1 | cut -c1-200)
+  if is_auth_err "$err"; then echo "$err"; return 3; fi
+  if [ "$rc" -eq 124 ] || echo "$err" | grep -qiE '5[0-9][0-9]|timeout|temporar|connection reset|unavailable|network'; then
+    echo "$err"; return 2
+  fi
+  echo "$err"; return 1
+}
+
+handle_auth(){
+  # Per-machine auth budget: on window exhaustion mark THIS machine
+  # auth-stopped and skip it; the loop keeps the other machines alive.
+  # (Never exit 75 here — one bad account must not kill the whole service.)
+  local now; now=$(date +%s)
+  local since fails
+  if [ -f "$M_AUTH_STATE" ]; then
+    read -r since fails < "$M_AUTH_STATE" || true
+  fi
+  [ -z "$since" ] && since=$now
+  [ -z "$fails" ] && fails=0
+  fails=$((fails+1))
+  echo "$since $fails" > "$M_AUTH_STATE"
+  log "[$M] ALERT AUTH failure ($fails): $1 (backoff ${AUTH_BACKOFF}s; window ${AUTH_WINDOW}s; since=$since)"
+  if [ $(( now - since )) -ge "$AUTH_WINDOW" ]; then
+    touch "$M_AUTH_STOPPED"
+    log "[$M] ALERT AUTH window exhausted (${AUTH_WINDOW}s); auth-stopped set, want KEPT; machine will be skipped until a human fixes the login (dead-watch hook also reports auth-stopped)"
+    notify_tg "🔑 Colab 鉴权窗口耗尽 [$M]（账户: $M_ACCT）：已写入 auth-stopped（fails=$fails, window=${AUTH_WINDOW}s），请人工修复登录"
+    return 0
+  fi
+  sleep "$AUTH_BACKOFF" & cpid=$!; wait $cpid; cpid=""
+}
+
+clear_auth_state(){ rm -f "$M_AUTH_STATE"; }
+
+note_unknown(){
+  local now; now=$(date +%s)
+  [ -z "${UNKNOWN_SINCE[$M]}" ] && UNKNOWN_SINCE[$M]=$now
+  log "[$M] UNKNOWN ($1) since=${UNKNOWN_SINCE[$M]} (window ${UNKNOWN_WINDOW}s); keeping want; not stopping VM"
+  if [ $(( now - UNKNOWN_SINCE[$M] )) -ge "$UNKNOWN_WINDOW" ]; then
+    # Do NOT clear want — persistent false-empty/timeout must not abandon a possibly billed VM.
+    touch "$M_UNKNOWN_ALERT"
+    log "[$M] ALERT UNKNOWN window exhausted (${UNKNOWN_WINDOW}s); unknown-alert set; want KEPT; continuing recovery/backoff (VM NOT stopped)"
+    # Soft reset window so alerts remain periodic rather than every loop
+    UNKNOWN_SINCE[$M]=$now
+  fi
+}
+
+confirm_gone(){
+  # Each round requires BOTH: list_runtimes succeeds with the bound runtime
+  # absent (authoritative: the API answered, the runtime is not there) AND
+  # the probe exec fails. Any recovery aborts the confirmation.
+  GONE_STREAK[$M]=0
+  local i st msg
+  for i in $(seq 1 "$GONE_NEED"); do
+    check_gen
+    runtime_listed; st=$?; msg=$(cat "$OUT.s" 2>/dev/null | tail -1 | cut -c1-120)
+    if [ $st -eq 3 ]; then handle_auth "list_runtimes: $msg"; return 2; fi
+    if [ $st -eq 2 ]; then note_unknown "list_runtimes transient: $msg"; return 1; fi
+    if [ $st -eq 0 ]; then log "[$M] gone-check: runtime listed again"; GONE_STREAK[$M]=0; UNKNOWN_SINCE[$M]=""; return 1; fi
+    probe_exec >/dev/null; st=$?; msg=$(tail -1 "$OUT" 2>/dev/null | cut -c1-120)
+    if [ $st -eq 0 ]; then log "[$M] gone-check: probe ok (false-empty recovered)"; GONE_STREAK[$M]=0; UNKNOWN_SINCE[$M]=""; return 1; fi
+    if [ $st -eq 3 ]; then handle_auth "probe: $msg"; return 2; fi
+    if [ $st -eq 2 ]; then note_unknown "probe transient"; return 1; fi
+    GONE_STREAK[$M]=$((GONE_STREAK[$M]+1))
+    log "[$M] gone-check confirm ${GONE_STREAK[$M]}/$GONE_NEED (not listed + probe failed)"
+    [ "${GONE_STREAK[$M]}" -ge "$GONE_NEED" ] && return 0
+    sleep "$GONE_PAUSE" & cpid=$!; wait $cpid; cpid=""
+  done
+  return 1
+}
+
+mark_dead(){
+  # Gone is confirmed: flag it, drop the stale session, skip from now on.
+  # NO auto-restart: the VM-side dead-watch hook wakes an agent to restart
+  # the machine, update the space URL, and re-arm (clear dead + new bound).
+  touch "$M_DEAD"
+  rm -f "$M_STATE/mcp_session" "$M_STATE/connection.json"
+  log "[$M] ALERT runtime gone (authoritative ${GONE_NEED}x; last ok exec ${LAST_OK[$M]:-none}); dead flag set; NOT restarting — waiting for human/agent re-arm"
+  notify_tg "🚨 Colab 运行时失联 [$M]（账户: $M_ACCT）：已确认失联 ${GONE_NEED}x，写入 dead/$M（最后正常心跳: ${LAST_OK[$M]:-none}）"
+}
+
+cu_balance(){
+  local acct="$1" tf cfg_dir xdg_dir home
+  is_valid_acct_name "$acct" || return 0
+  tf=$(token_file_of "$acct") || return 0
+  [ -n "$tf" ] && [ -f "$tf" ] || return 0
+  cfg_dir=$(dirname "$tf")
+  if [ "$(basename "$cfg_dir")" = "colab-cli" ] && [ "$(basename "$(dirname "$cfg_dir")")" = ".config" ]; then
+    xdg_dir=$(dirname "$cfg_dir")
+    home=$(dirname "$xdg_dir")
+  else
+    home="$KA/accounts/$acct"
+    xdg_dir="$home/.config"
+  fi
+  [ -x "$CC" ] || return 0
+  PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring COLAB_CLI_TOKEN="$tf" COLAB_TOKEN_FILE="$tf" COLAB_CLI_CONFIG_DIR="$cfg_dir" HOME="$home" XDG_CONFIG_HOME="$xdg_dir" timeout -k 10 60 "$CC" usage 2>/dev/null | sed -n 's/^Current balance: *\([0-9][0-9.]*\).*/\1/p' | head -1
+}
+
+machine_wanted_alive(){
+  # 0 if $1 has want and no dead flag (auth-stopped still counts: the VM
+  # may be running and billable, so the CU guard still applies to it).
+  [ -f "$KA/want/$1" ] && [ ! -f "$KA/dead/$1" ]
+}
+
+while true; do
+  check_gen
+  discover_machines
+  now=$(date +%s); gap=$(( now - last_loop )); last_loop=$now
+  [ $gap -gt $GAPX ] && log "GAP ${gap}s since previous loop (box suspended/frozen? no keepalive exec in that window)"
+
+  for _m in $MACHINES; do
+    setup_machine "$_m" || continue
+    [ -f "$M_WANT" ] || continue
+    [ -f "$M_DEAD" ] && continue
+    if [ -f "$M_AUTH_STOPPED" ]; then
+      # Silent skip: already logged loudly when set; the dead-watch hook
+      # reports auth-stopped flags too.
+      continue
+    fi
+    # If a previous protective stop failed, retry stop only (still identity-gated).
+    if [ -f "$M_STOP_PENDING" ]; then
+      log "[$M] stop-pending present; retrying protective stop"
+      if protective_stop_machine "pending-retry"; then
+        log "[$M] stop-pending cleared after successful stop"
+      else
+        log "[$M] ALERT stop-pending retry FAILED; will retry next loop"
+      fi
+      continue
+    fi
+    if [ -z "$(read_bound_runtime)" ]; then
+      log "[$M] want set but no bound runtime identity; cannot heartbeat (driver should have written bound/$M)"
+    fi
+    out=$(probe_exec); prc=$?
+    if [ $prc -eq 0 ]; then
+      FAILS[$M]=0; clear_auth_state; GONE_STREAK[$M]=0; UNKNOWN_SINCE[$M]=""
+      rm -f "$M_UNKNOWN_ALERT"
+      LAST_OK[$M]=$(date '+%F %T'); log "[$M] ok"
+      # Health path identity gate: never act on CU against a mismatched/missing binding.
+      verify_bound_identity; irc=$?
+      if [ $irc -eq 4 ] || [ $irc -eq 5 ]; then
+        quarantine_identity "healthy probe but identity irc=$irc (bound=$(read_bound_runtime) listed=$(listed_runtimes | tr '\n' ' '))"
+        continue
+      fi
+      [ $irc -eq 0 ] && rm -f "$M_IDENTITY_ALERT"
+    elif [ $prc -eq 3 ]; then
+      handle_auth "$out"
+    elif [ $prc -eq 2 ]; then
+      FAILS[$M]=$((FAILS[$M]+1))
+      log "[$M] exec transient (${FAILS[$M]}) (network/5xx/timeout): $(printf '%s' "$out" | sed -E 's/(token|key|secret)[^ ]*/\1=***/Ig' | cut -c1-160)"
+    else
+      FAILS[$M]=$((FAILS[$M]+1))
+      log "[$M] exec failed (${FAILS[$M]}): $(printf '%s' "$out" | sed -E 's/(token|key|secret)[^ ]*/\1=***/Ig' | cut -c1-160)"
+      runtime_listed; sst=$?
+      if [ $sst -eq 3 ]; then handle_auth "list_runtimes after exec fail"; continue; fi
+      if [ $sst -eq 2 ]; then
+        note_unknown "list_runtimes query failed/timeout"
+      elif [ $sst -eq 0 ]; then
+        log "[$M] runtime still listed; will retry"
+      else
+        log "[$M] runtime not listed; starting gone confirmation (list+probe, $GONE_NEED x)"
+        if confirm_gone; then
+          mark_dead
+        fi
+      fi
+    fi
+  done
+
+  # CLI REMAINDER (deliberate): the MCP API has no usage/balance method,
+  # so the CU guard stays on the CLI. This is the only CLI call here.
+  # Per account: only checked when at least one machine on that account
+  # is wanted (and not dead); a low balance protectively stops ONLY those
+  # machines, never the other account's.
+  declare -A _SEEN_ACCTS=()
+  _ACCT_ARR=()
+  _CFG_ARR=()
+  if [ -f "$KA/profiles.json" ]; then
+    mapfile -t _CFG_ARR < <(python3 -c 'import json,sys; ac=(json.load(open(sys.argv[1],encoding="utf-8")) or {}).get("accounts"); [print(str(k).strip()) for k,v in (ac.items() if isinstance(ac,dict) else ()) if isinstance(v,dict)]' "$KA/profiles.json" 2>/dev/null || true)
+  fi
+  for _ca in "${_CFG_ARR[@]}"; do
+    if is_valid_acct_name "$_ca" && [ -z "${_SEEN_ACCTS[$_ca]:-}" ]; then
+      _SEEN_ACCTS[$_ca]=1
+      _ACCT_ARR+=("$_ca")
+    fi
+  done
+  for _m in $MACHINES; do
+    _ma=$(acct_of "$_m")
+    if is_valid_acct_name "$_ma" && [ -z "${_SEEN_ACCTS[$_ma]:-}" ]; then
+      _SEEN_ACCTS[$_ma]=1
+      _ACCT_ARR+=("$_ma")
+    fi
+  done
+  _ACCT_LIST="${_ACCT_ARR[*]}"
+  for _acct in $_ACCT_LIST; do
+    _wanted=0
+    for _m in $MACHINES; do
+      [ "$(acct_of "$_m")" = "$_acct" ] && machine_wanted_alive "$_m" && _wanted=1
+    done
+    [ "$_wanted" -eq 1 ] || continue
+    B=$(cu_balance "$_acct")
+    if [ -n "$B" ] && awk "BEGIN{exit !($B<$CU_MIN)}"; then
+      for _m in $MACHINES; do
+        [ "$(acct_of "$_m")" = "$_acct" ] || continue
+        machine_wanted_alive "$_m" || continue
+        setup_machine "$_m" || continue
+        verify_bound_identity; irc=$?
+        if [ $irc -eq 4 ] || [ $irc -eq 5 ]; then
+          _had_id_alert=0
+          [ -f "$M_IDENTITY_ALERT" ] && _had_id_alert=1
+          quarantine_identity "CU-low but identity irc=$irc; refusing protective stop"
+          [ "$_had_id_alert" -eq 0 ] && notify_tg "⚠️ Colab CU 余额过低 [$M]（账户: $M_ACCT）：CU $B < $CU_MIN，但身份校验异常 (irc=$irc) 已隔离拒绝停机"
+          continue
+        fi
+        protective_stop_machine "CU $B < $CU_MIN (account $_acct)" || true
+      done
+    fi
+  done
+  if [ "$ONCE_MODE" -eq 1 ]; then
+    break
+  fi
+  sleep $INT & cpid=$!; wait $cpid; cpid=""
+done

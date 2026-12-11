@@ -1,0 +1,1114 @@
+#!/bin/bash
+# Multi-slot Colab sniper & auto-deployer (Mode A single / Mode B race / Mode C multi-card).
+set -u
+set +x
+
+DEFAULT_KA="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+KA="${KESTREL_HOME:-${KA_DIR:-$DEFAULT_KA}}"
+if [ -n "${MCP_ACCT_BIN:-}" ]; then
+  MCP_ACCT="$MCP_ACCT_BIN"
+elif [ -x "$KA/bin/mcp_acct.sh" ]; then
+  MCP_ACCT="$KA/bin/mcp_acct.sh"
+else
+  MCP_ACCT="$DEFAULT_KA/bin/mcp_acct.sh"
+fi
+if [ -x "$KA/.venv/bin/python" ]; then
+  VENV_PY="$KA/.venv/bin/python"
+elif [ -x "$KA/venv/bin/python" ]; then
+  VENV_PY="$KA/venv/bin/python"
+elif [ -x "$DEFAULT_KA/.venv/bin/python" ]; then
+  VENV_PY="$DEFAULT_KA/.venv/bin/python"
+else
+  VENV_PY="$(command -v python3 || echo python3)"
+fi
+if [ -n "${KA_TG_NOTIFY:-}" ]; then
+  TG_NOTIFY="$KA_TG_NOTIFY"
+elif [ -x "$KA/bin/tg_notify.sh" ]; then
+  TG_NOTIFY="$KA/bin/tg_notify.sh"
+else
+  TG_NOTIFY="$DEFAULT_KA/bin/tg_notify.sh"
+fi
+INTERVAL="${SNIPE_INTERVAL:-15}"
+RACE_REAPER_DELAYS="${RACE_REAPER_DELAYS:-5 20 50 110}"
+SNIPER_UNIT_PREFIX="${KESTREL_SNIPER_UNIT_PREFIX:-kestrel-sniper@}"
+KEEPALIVE_UNIT="${KESTREL_KEEPALIVE_UNIT:-kestrel-keepalive.service}"
+
+CLI_SLOT="${COLAB_SLOT:-}"
+PRINT_CONFIG=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --slot) CLI_SLOT="${2:-}"; shift 2 || shift ;;
+    --slot=*) CLI_SLOT="${1#--slot=}"; shift ;;
+    --print-config) PRINT_CONFIG=1; shift ;;
+    -h|--help)
+      echo "Usage: snipe.sh [--slot <slot_id>] [--print-config]"
+      exit 0 ;;
+    *) shift ;;
+  esac
+done
+
+CFG_OUT=$("$VENV_PY" - "$KA" "$CLI_SLOT" <<'PY'
+import json, os, re, sys
+
+ka_dir, cli_slot = sys.argv[1], sys.argv[2].strip()
+p_path = os.path.join(ka_dir, "profiles.json")
+if not os.path.isfile(p_path):
+    sys.exit(f"missing profiles.json: {p_path}")
+with open(p_path, "r", encoding="utf-8") as f:
+    raw = json.load(f)
+profiles = raw.get("profiles") if isinstance(raw, dict) else None
+if not isinstance(profiles, dict) or not profiles:
+    sys.exit("invalid profiles.json structure")
+
+def read_txt(p):
+    try:
+        with open(p, "r", encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+accts = {}
+raw_accts = raw.get("accounts")
+used_prim = set()
+if isinstance(raw_accts, dict) and raw_accts:
+    for aid, acfg in raw_accts.items():
+        if isinstance(acfg, dict) and str(aid).strip():
+            k = str(aid).strip()
+            m = {mk: str(mv) for mk, mv in acfg.items() if mv is not None}
+            has_exp_slot = bool(str(acfg.get("slot") or "").strip())
+            if not m.get("slot_prefix"):
+                s0 = m.get("slot", "")
+                m["slot_prefix"] = re.sub(r"-[0-9]{2}$", "", s0) if re.search(r"-[0-9]{2}$", s0) else f"{k}-slot"
+            if not m.get("slot"):
+                m["slot"] = f"{m['slot_prefix']}-01"
+            if not has_exp_slot and m["slot"] in used_prim:
+                for idx in range(1, len(raw_accts) + 5):
+                    cs = f"{m['slot_prefix']}-{idx:02d}"
+                    if cs not in used_prim:
+                        m["slot"] = cs; break
+            used_prim.add(m["slot"])
+            accts[k] = m
+if not accts:
+    sys.exit("profiles.json missing non-empty 'accounts'")
+
+default_cat = {"l4": {"short_label": "L4", "variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}}
+catalog = raw.get("hardware_catalog") if isinstance(raw.get("hardware_catalog"), dict) and raw.get("hardware_catalog") else default_cat
+
+def res_acct(v):
+    v = str(v or "").strip()
+    if not v:
+        return ""
+    if v in accts:
+        return v
+    low = v.lower()
+    for aid, acfg in accts.items():
+        if aid.lower() == low or str(acfg.get("tier") or "").strip().lower() == low:
+            return aid
+    return ""
+
+def acct_from_slot(s):
+    for aid, acfg in accts.items():
+        pref = str(acfg.get("slot_prefix") or "").strip()
+        if acfg.get("slot") == s or (pref and s.startswith(pref + "-")):
+            return aid
+    return res_acct(read_txt(os.path.join(ka_dir, "state", s, "account")))
+
+task = {}
+if cli_slot:
+    t_path = os.path.join(ka_dir, "state", "tasks", f"{cli_slot}.json")
+    if os.path.isfile(t_path):
+        try:
+            with open(t_path, "r", encoding="utf-8") as tf:
+                loaded = json.load(tf)
+            if isinstance(loaded, dict):
+                task = loaded
+        except Exception as exc:
+            sys.exit(f"failed to parse task file {t_path}: {exc}")
+
+env_prof = os.environ.get("COLAB_PROFILE", "").strip()
+st_prof = str(task.get("profile_id") or "").strip() or read_txt(os.path.join(ka_dir, "state", "tg_bot_profile"))
+if env_prof:
+    if env_prof not in profiles:
+        sys.exit(f"unknown COLAB_PROFILE: {env_prof}")
+    pid = env_prof
+elif st_prof in profiles:
+    pid = st_prof
+else:
+    d = str(raw.get("default") or "").strip()
+    pid = d if d in profiles else next(iter(profiles))
+prof = profiles[pid]
+
+env_acct = os.environ.get("COLAB_ACCOUNT", "").strip()
+task_acct = res_acct(task.get("account"))
+slot_acct = acct_from_slot(cli_slot) if cli_slot else ""
+st_acct = res_acct(read_txt(os.path.join(ka_dir, "state", "tg_bot_account")))
+if env_acct:
+    acct = res_acct(env_acct)
+    if not acct:
+        sys.exit(f"unknown COLAB_ACCOUNT: {env_acct}")
+elif task_acct:
+    acct = task_acct
+elif slot_acct:
+    acct = slot_acct
+elif st_acct:
+    acct = st_acct
+else:
+    fb = str(prof.get("default_account") or prof.get("account") or raw.get("default_account") or "")
+    acct = res_acct(fb) or next(iter(accts))
+
+acfg = accts[acct]
+tier = str(task.get("tier") or acfg.get("tier") or acct).strip()
+slot = str(cli_slot or task.get("slot") or acfg.get("slot") or "").strip()
+raw_spec = (
+    os.environ.get("COLAB_SPEC", "").strip()
+    or str(task.get("spec_id") or "").strip()
+    or read_txt(os.path.join(ka_dir, "state", "tg_bot_spec"))
+    or str(raw.get("default_spec") or "l4").strip()
+).lower()
+spec_id = raw_spec if raw_spec in catalog else ("l4" if "l4" in catalog else next(iter(catalog)))
+scfg = catalog.get(spec_id) or {}
+
+use_task_spec = (not os.environ.get("COLAB_SPEC", "").strip()) and (not env_prof) and (not task.get("spec_id") or str(task.get("spec_id")).strip().lower() == spec_id) and (not task.get("profile_id") or str(task.get("profile_id")).strip() == pid)
+t_sp = task if use_task_spec else {}
+spec_label = str(t_sp.get("spec_label") or scfg.get("short_label") or prof.get("gpu") or spec_id.upper()).strip()
+variant = str(t_sp.get("variant") or scfg.get("variant") or "VARIANT_GPU").strip()
+gpu = str(t_sp.get("accelerator") or scfg.get("accelerator") or ("NONE" if variant == "VARIANT_CPU" else (prof.get("gpu") or "L4"))).strip()
+if variant == "VARIANT_CPU" and gpu in ("", "ACCELERATOR_NONE"):
+    gpu = "NONE"
+shape = str(t_sp.get("shape") or scfg.get("shape") or prof.get("shape") or "SHAPE_STANDARD").strip()
+raw_dpy = t_sp["deploy_script"] if "deploy_script" in t_sp else prof.get("deploy_script")
+deploy_py = str(raw_dpy or "").strip()
+if deploy_py and not any(c in deploy_py for c in "\n\r\0") and not os.path.isabs(deploy_py):
+    deploy_py = os.path.normpath(os.path.join(ka_dir, deploy_py))
+raw_cs = prof.get("compatible_specs")
+if isinstance(raw_cs, list):
+    comp_specs = [str(x).strip().lower() for x in raw_cs if str(x).strip()]
+elif isinstance(raw_cs, str) and raw_cs.strip():
+    comp_specs = [x.strip().lower() for x in raw_cs.split(",") if x.strip()]
+else:
+    comp_specs = []
+prof_sup = bool(deploy_py) and ((not comp_specs) or (spec_id in comp_specs))
+sup_dep = prof_sup if "supports_deploy" not in t_sp else (bool(t_sp.get("supports_deploy")) and bool(deploy_py))
+if not deploy_py:
+    sup_dep = False
+dep_mode = str(t_sp.get("deploy_mode") or ("deploy" if sup_dep else "keepalive_only")).strip()
+if not sup_dep or dep_mode not in ("deploy", "keepalive_only"):
+    dep_mode = "keepalive_only" if not sup_dep else "deploy"
+
+if dep_mode == "keepalive_only":
+    port = 0
+else:
+    env_port = os.environ.get("COLAB_LOCAL_PORT", "").strip()
+    try:
+        t_sp_port = int(t_sp["local_port"]) if t_sp.get("local_port") is not None else 0
+        task_port = int(task["local_port"]) if task.get("local_port") is not None else 0
+        if env_port:
+            port = int(env_port)
+        elif t_sp_port > 0:
+            port = t_sp_port
+        elif task_port > 0:
+            port = task_port
+        else:
+            port = int(prof.get("local_port") or 18090)
+    except (TypeError, ValueError):
+        sys.exit("invalid local_port")
+    if port < 1024 or port > 65535 or port in (22, 1022):
+        sys.exit(f"invalid LOCAL_PORT: {port}")
+
+race_id = str(t_sp.get("race_id") or "").strip()
+raw_peers = t_sp.get("race_peers") or []
+if isinstance(raw_peers, str):
+    peers = [x for x in raw_peers.split() if x and x != slot]
+elif isinstance(raw_peers, list):
+    peers = [str(x).strip() for x in raw_peers if str(x).strip() and str(x).strip() != slot]
+else:
+    peers = []
+
+env_log = os.environ.get("COLAB_LOG_FILE", "").strip()
+log_f = str(env_log or task.get("log_file") or os.path.join(ka_dir, "logs", f"sniper_{slot}.log")).strip()
+
+id_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+tok_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+for k, val in (("PROFILE_ID", pid), ("ACCT", acct), ("SLOT", slot), ("SPEC_ID", spec_id)):
+    if not val or ".." in val or not id_re.match(val):
+        sys.exit(f"invalid {k}: {val!r}")
+for k, val in (("TIER", tier), ("VARIANT", variant), ("GPU", gpu), ("SHAPE", shape)):
+    if not val or not tok_re.match(val):
+        sys.exit(f"invalid {k}: {val!r}")
+if race_id and (".." in race_id or not id_re.match(race_id)):
+    sys.exit(f"invalid RACE_ID: {race_id!r}")
+for pr in peers:
+    if ".." in pr or not id_re.match(pr):
+        sys.exit(f"invalid peer slot: {pr!r}")
+if any(c in deploy_py for c in "\n\r\0") or (dep_mode == "deploy" and not deploy_py):
+    sys.exit("invalid DEPLOY_PY")
+for k, val in (("LOG", log_f), ("SPEC_LABEL", spec_label)):
+    if not val or any(c in val for c in "\n\r\0"):
+        sys.exit(f"invalid {k}")
+
+for x in (pid, acct, tier, slot, spec_id, spec_label, variant, gpu, shape, "1" if sup_dep else "0", dep_mode, str(port), race_id, " ".join(peers), deploy_py, log_f):
+    print(x)
+PY
+)
+CFG_RC=$?
+if [ "$CFG_RC" -ne 0 ] || [ -z "$CFG_OUT" ]; then
+  echo "ERROR: failed to resolve sniper config (rc=${CFG_RC}): ${CFG_OUT}" >&2
+  exit 2
+fi
+mapfile -t _CFG <<< "$CFG_OUT"
+if [ "${#_CFG[@]}" -lt 16 ]; then
+  echo "ERROR: incomplete sniper config" >&2
+  exit 2
+fi
+PROFILE_ID="${_CFG[0]}"
+ACCT="${_CFG[1]}"
+TIER="${_CFG[2]}"
+SLOT="${_CFG[3]}"
+SPEC_ID="${_CFG[4]}"
+SPEC_LABEL="${_CFG[5]}"
+VARIANT="${_CFG[6]}"
+GPU="${_CFG[7]}"
+SHAPE="${_CFG[8]}"
+SUPPORTS_DEPLOY="${_CFG[9]}"
+DEPLOY_MODE="${_CFG[10]}"
+LOCAL_PORT="${_CFG[11]}"
+RACE_ID="${_CFG[12]}"
+RACE_PEERS="${_CFG[13]}"
+DEPLOY_PY="${_CFG[14]}"
+LOG="${_CFG[15]}"
+
+if [ "$PRINT_CONFIG" -eq 1 ]; then
+  printf "PROFILE_ID=%s\nACCT=%s\nTIER=%s\nSLOT=%s\nSPEC_ID=%s\nSPEC_LABEL=%s\nVARIANT=%s\nGPU=%s\nSHAPE=%s\nSUPPORTS_DEPLOY=%s\nDEPLOY_MODE=%s\nLOCAL_PORT=%s\nRACE_ID=%s\nRACE_PEERS=%s\nDEPLOY_PY=%s\nLOG=%s\n" \
+    "$PROFILE_ID" "$ACCT" "$TIER" "$SLOT" "$SPEC_ID" "$SPEC_LABEL" "$VARIANT" "$GPU" "$SHAPE" "$SUPPORTS_DEPLOY" "$DEPLOY_MODE" "$LOCAL_PORT" "$RACE_ID" "$RACE_PEERS" "$DEPLOY_PY" "$LOG"
+  exit 0
+fi
+
+mkdir -p "$KA/logs" "$KA/bound" "$KA/want" "$KA/state/$SLOT" "$KA/state/tasks" "$KA/state/races"
+printf "%s\n" "$ACCT" > "$KA/state/$SLOT/account"
+INFLIGHT_FILE="$KA/state/$SLOT/create-inflight"
+CHILD_PID=""
+IN_CREATE_RPC=0
+
+log() {
+  local line
+  line="[$(date "+%Y-%m-%d %H:%M:%S %Z")] [${SLOT}] $*"
+  printf "%s\n" "$line"
+  printf "%s\n" "$line" >> "$LOG"
+}
+
+notify_tg() {
+  [ -x "$TG_NOTIFY" ] && "$TG_NOTIFY" "$1" >/dev/null 2>&1 || true
+}
+
+sanitize_one_line() {
+  printf "%s" "$1" | tr "\r\n" "  " | sed -E "s/[[:space:]]+/ /g; s/(token|secret|key|cookie|bearer|password|authorization)([=:\"' ]+)[^ ,\"'\}]+/\1\2***/Ig" | tail -c 360
+}
+
+update_task_json() {
+  local t_slot="$1" t_status="$2" t_rt="${3:-}" t_err="${4:-}"
+  "$VENV_PY" - "$KA" "$t_slot" "$t_status" "$t_rt" "$t_err" "$PROFILE_ID" "$ACCT" "$TIER" "$SPEC_ID" "$SPEC_LABEL" "$VARIANT" "$GPU" "$SHAPE" "$DEPLOY_MODE" "$LOCAL_PORT" "$RACE_ID" "$RACE_PEERS" "$LOG" "$SLOT" "$SUPPORTS_DEPLOY" "$DEPLOY_PY" <<'PY' >/dev/null 2>&1 || true
+import fcntl, json, os, sys, tempfile, time
+(ka, t_slot, t_status, t_rt, t_err, pid, acct, tier, sid, slbl, var, gpu, shp, dmode, port, rid, peers, logf, own_slot, sup_dep, dpy) = sys.argv[1:22]
+tasks_dir = os.path.join(ka, "state", "tasks")
+os.makedirs(tasks_dir, exist_ok=True)
+lock_p = os.path.join(ka, "state", "tasks.lock")
+t_path = os.path.join(tasks_dir, f"{t_slot}.json")
+with open(lock_p, "a+", encoding="utf-8") as lf:
+    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    data = {}
+    if os.path.isfile(t_path):
+        try:
+            data = json.loads(open(t_path, "r", encoding="utf-8").read()) or {}
+        except Exception:
+            data = {}
+    if not data:
+        data = {"slot": t_slot, "created_at": time.time()}
+    if not data.get("spec_id") or t_slot == own_slot:
+        data.update({
+            "slot": t_slot, "profile_id": pid, "account": acct, "tier": tier,
+            "spec_id": sid, "spec_label": slbl, "variant": var, "accelerator": gpu,
+            "shape": shp, "supports_deploy": (sup_dep == "1"),
+            "deploy_mode": dmode, "deploy_script": dpy, "local_port": int(port or 0),
+            "race_id": rid, "race_peers": peers.split() if peers else [], "log_file": logf,
+        })
+    data["status"] = t_status
+    data["updated_at"] = time.time()
+    if t_rt:
+        data["runtime_name"] = t_rt
+    elif t_status in ("stopped", "quota_capped", "entitlement_error"):
+        data.pop("runtime_name", None)
+    if t_err:
+        data["last_error"] = t_err
+    fd, tmp = tempfile.mkstemp(prefix=f".{t_slot}.", dir=tasks_dir)
+    with os.fdopen(fd, "w", encoding="utf-8") as wf:
+        json.dump(data, wf, ensure_ascii=False, indent=2)
+    os.replace(tmp, t_path)
+PY
+}
+
+_on_term() {
+  if [ -n "$CHILD_PID" ]; then
+    kill -TERM "$CHILD_PID" 2>/dev/null || true
+    wait "$CHILD_PID" 2>/dev/null || true
+  fi
+  if [ "$IN_CREATE_RPC" -eq 0 ]; then
+    rm -f "$INFLIGHT_FILE"
+  fi
+  log "received termination signal; exiting"
+  exit 0
+}
+trap '_on_term' SIGTERM SIGINT
+
+interruptible_sleep() {
+  local dur="$1"
+  sleep "$dur" &
+  CHILD_PID=$!
+  wait "$CHILD_PID" 2>/dev/null || true
+  CHILD_PID=""
+}
+
+check_race_lost_or_stop() {
+  if [ -n "$RACE_ID" ] && [ -f "$KA/state/races/${RACE_ID}.winner" ]; then
+    local win_slot
+    win_slot=$(tr -d '[:space:]' < "$KA/state/races/${RACE_ID}.winner" 2>/dev/null || true)
+    if [ -n "$win_slot" ] && [ "$win_slot" != "$SLOT" ]; then
+      rm -f "$INFLIGHT_FILE"
+      update_task_json "$SLOT" "stopped"
+      log "race ${RACE_ID} already won by ${win_slot}; stopping"
+      exit 0
+    fi
+  fi
+}
+
+guard_existing_service() {
+  check_race_lost_or_stop
+  if [ "$DEPLOY_MODE" = "deploy" ] && [ "${LOCAL_PORT:-0}" -gt 0 ]; then
+    if curl -sf --max-time 3 "http://127.0.0.1:${LOCAL_PORT}/health" 2>/dev/null | grep -q '"ok"'; then
+      if [ -n "$RACE_ID" ]; then
+        local win_slot=""
+        [ -f "$KA/state/races/${RACE_ID}.winner" ] && win_slot=$(tr -d '[:space:]' < "$KA/state/races/${RACE_ID}.winner" 2>/dev/null || true)
+        if [ "$win_slot" != "$SLOT" ] || [ ! -f "$KA/bound/$SLOT" ]; then
+          rm -f "$INFLIGHT_FILE"
+          update_task_json "$SLOT" "stopped"
+          log "共享端口 127.0.0.1:${LOCAL_PORT}/health 已由其他槽位就绪，本竞速槽位停止退出"
+          exit 0
+        fi
+      fi
+      log "已检测到 127.0.0.1:${LOCAL_PORT}/health 正常，跳过重复抢机/部署"
+      update_task_json "$SLOT" "online"
+      exit 0
+    fi
+  fi
+}
+
+try_claim_bound_runtime() {
+  local cand_rt="$1"
+  [ -n "$cand_rt" ] || return 1
+  if [ -n "${SNIPE_PRE_CLAIM_SLEEP:-}" ]; then
+    sleep "$SNIPE_PRE_CLAIM_SLEEP"
+  fi
+  "$VENV_PY" - "$KA" "$SLOT" "$cand_rt" <<'PY'
+import errno, fcntl, json, os, sys, tempfile
+ka, my_slot, cand = sys.argv[1:4]
+b_dir, st_dir = os.path.join(ka, "bound"), os.path.join(ka, "state")
+os.makedirs(b_dir, exist_ok=True)
+os.makedirs(st_dir, exist_ok=True)
+with open(os.path.join(st_dir, "bound_claim.lock"), "a+", encoding="utf-8") as lf:
+    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    for fn in os.listdir(b_dir):
+        if fn == my_slot or fn.startswith("."):
+            continue
+        try:
+            with open(os.path.join(b_dir, fn), "r", encoding="utf-8") as bf:
+                if bf.read().strip() == cand:
+                    sys.exit(1)
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                sys.exit(1)
+    t_dir = os.path.join(st_dir, "tasks")
+    if os.path.isdir(t_dir):
+        for fn in os.listdir(t_dir):
+            if not fn.endswith(".json") or fn == f"{my_slot}.json" or fn.startswith("."):
+                continue
+            if not os.path.isfile(os.path.join(ka, "want", fn[:-5])):
+                continue
+            try:
+                with open(os.path.join(t_dir, fn), "r", encoding="utf-8") as tf:
+                    td = json.load(tf) or {}
+                if td.get("status") in ("online", "deploying") and str(td.get("runtime_name") or "").strip() == cand:
+                    sys.exit(1)
+            except OSError as exc:
+                if exc.errno != errno.ENOENT:
+                    sys.exit(1)
+            except Exception:
+                sys.exit(1)
+    fd, tmp = tempfile.mkstemp(prefix=f".{my_slot}.", dir=b_dir)
+    os.chmod(tmp, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as wf:
+        wf.write(cand + "\n")
+    os.replace(tmp, os.path.join(b_dir, my_slot))
+sys.exit(0)
+PY
+}
+
+is_protected_by_other_slot() {
+  local target_rt="$1"
+  "$VENV_PY" - "$KA" "$SLOT" "$target_rt" <<'PY'
+import fcntl, os, sys
+ka, my_slot, target = sys.argv[1:4]
+b_dir, st_dir = os.path.join(ka, "bound"), os.path.join(ka, "state")
+os.makedirs(st_dir, exist_ok=True)
+with open(os.path.join(st_dir, "bound_claim.lock"), "a+", encoding="utf-8") as lf:
+    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    if os.path.isdir(b_dir):
+        for fn in os.listdir(b_dir):
+            if fn == my_slot or fn.startswith("."):
+                continue
+            try:
+                if open(os.path.join(b_dir, fn), "r", encoding="utf-8").read().strip() == target:
+                    sys.exit(0)
+            except OSError:
+                sys.exit(0)
+sys.exit(1)
+PY
+}
+
+spawn_peer_late_reaper() {
+  local peer="$1" exp_inf="$2"
+  [ -n "$peer" ] && [ -n "$exp_inf" ] || return 0
+  local reaper_py
+  reaper_py=$(cat <<'RPY'
+import errno, fcntl, json, os, subprocess, sys, time
+ka, mcp_bin, peer, exp_inf, delays_raw, dis_sys = sys.argv[1:7]
+inf_p = os.path.join(ka, "state", peer, "create-inflight")
+stopped_st = {"inactive", "failed", "not-found", "none", "unknown", ""}
+
+def read_peer_acct():
+    ap = os.path.join(ka, "state", peer, "account")
+    if os.path.isfile(ap):
+        return open(ap, "r", encoding="utf-8").read().strip()
+    tp = os.path.join(ka, "state", "tasks", f"{peer}.json")
+    if os.path.isfile(tp):
+        return str((json.load(open(tp, "r", encoding="utf-8")) or {}).get("account") or "").strip()
+    if len(exp_inf.split()) >= 2: return exp_inf.split()[1]
+    pf = os.path.join(ka, "profiles.json")
+    if os.path.isfile(pf):
+        try:
+            ac = (json.load(open(pf, "r", encoding="utf-8")) or {}).get("accounts") or {}
+            if isinstance(ac, dict) and ac:
+                for a, c in ac.items():
+                    if not isinstance(c, dict): continue
+                    sl0 = str(c.get("slot") or "").strip()
+                    dp = f"{a}-slot"
+                    pf0 = str(c.get("slot_prefix") or (sl0[:-3] if len(sl0) > 3 and sl0[-3] == "-" and sl0[-2:].isdigit() else dp)).strip()
+                    if sl0 == peer or (pf0 and peer.startswith(pf0 + "-")):
+                        return a
+                return ""
+        except Exception:
+            pass
+    return ""
+
+p_acct = read_peer_acct()
+if not p_acct:
+    sys.exit(0)
+
+def snapshot_guard():
+    if os.path.isfile(os.path.join(ka, "want", peer)):
+        return "abort", set()
+    try:
+        with open(inf_p, "r", encoding="utf-8") as f:
+            cur_inf = f.read().strip()
+    except OSError:
+        return "abort", set()
+    if not cur_inf or cur_inf != exp_inf:
+        return "abort", set()
+    lock_p = os.path.join(ka, "state", "bound_claim.lock")
+    os.makedirs(os.path.dirname(lock_p), exist_ok=True)
+    prot = set()
+    with open(lock_p, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        b_dir = os.path.join(ka, "bound")
+        if os.path.isdir(b_dir):
+            for fn in os.listdir(b_dir):
+                if fn == peer or fn.startswith("."): continue
+                try:
+                    with open(os.path.join(b_dir, fn), "r", encoding="utf-8") as bf:
+                        v = bf.read().strip()
+                        if v: prot.add(v)
+                except OSError as exc:
+                    if exc.errno != errno.ENOENT: return "defer", set()
+        t_dir = os.path.join(ka, "state", "tasks")
+        if os.path.isdir(t_dir):
+            for fn in os.listdir(t_dir):
+                if not fn.endswith(".json") or fn == f"{peer}.json" or fn.startswith("."): continue
+                sib = fn[:-5]
+                try:
+                    with open(os.path.join(t_dir, fn), "r", encoding="utf-8") as tf:
+                        td = json.load(tf) or {}
+                except OSError as exc:
+                    if exc.errno != errno.ENOENT: return "defer", set()
+                    continue
+                except Exception:
+                    return "defer", set()
+                if td.get("status") in ("online", "deploying") and td.get("runtime_name"):
+                    prot.add(str(td["runtime_name"]).strip())
+                elif td.get("account") == p_acct and td.get("status") == "sniping" and not os.path.isfile(os.path.join(ka, "bound", sib)):
+                    sib_pf = os.path.join(ka, "state", sib, "sniper.pid")
+                    if os.path.isfile(sib_pf):
+                        try:
+                            os.kill(int(open(sib_pf, "r", encoding="utf-8").read().strip()), 0)
+                            return "defer", set()
+                        except Exception:
+                            pass
+                    if dis_sys != "1":
+                        u_pref = os.environ.get("KESTREL_SNIPER_UNIT_PREFIX", "kestrel-sniper@").strip() or "kestrel-sniper@"
+                        sp = subprocess.run(["systemctl", "is-active", f"{u_pref}{sib}.service"], capture_output=True, text=True, timeout=5)
+                        st = (sp.stdout or "").splitlines()[0].strip() if sp.stdout else ""
+                        if st not in stopped_st: return "defer", set()
+                    elif (time.time() - float(td.get("updated_at") or 0)) <= 60:
+                        return "defer", set()
+        st_dir = os.path.join(ka, "state")
+        if os.path.isdir(st_dir):
+            for fn in os.listdir(st_dir):
+                if fn in (peer, "tasks", "races") or not os.path.isdir(os.path.join(st_dir, fn)): continue
+                sib_inf = os.path.join(st_dir, fn, "create-inflight")
+                if os.path.isfile(sib_inf) and not os.path.isfile(os.path.join(ka, "bound", fn)):
+                    try:
+                        parts = open(sib_inf, "r", encoding="utf-8").read().strip().split()
+                        if len(parts) >= 2 and parts[1] == p_acct and (time.time() - float(parts[0])) <= 210:
+                            return "defer", set()
+                    except Exception:
+                        return "defer", set()
+    return "ok", prot
+
+for d_str in delays_raw.split():
+    d = float(d_str) if d_str else 0.0
+    if d > 0: time.sleep(d)
+    st1, prot1 = snapshot_guard()
+    if st1 == "abort": sys.exit(0)
+    if st1 == "defer": continue
+    proc = subprocess.run([mcp_bin, p_acct, "list_runtimes"], capture_output=True, text=True, timeout=30)
+    if proc.returncode != 0: continue
+    try: rts = (json.loads(proc.stdout or "{}") or {}).get("runtimes") or []
+    except Exception: continue
+    st2, prot2 = snapshot_guard()
+    if st2 == "abort": sys.exit(0)
+    if st2 == "defer": continue
+    protected = prot1 | prot2
+    cands = [str(r.get("name") or "").strip() for r in rts if r.get("name") and str(r.get("name")).strip() not in protected]
+    if cands:
+        all_ok, deferred = True, False
+        for rn in cands:
+            st3, prot3 = snapshot_guard()
+            if st3 == "abort": sys.exit(0)
+            if st3 == "defer" or rn in prot3:
+                deferred = True; break
+            dp = subprocess.run([mcp_bin, p_acct, "delete_runtime", json.dumps({"name": rn})], capture_output=True, text=True, timeout=20)
+            if dp.returncode != 0: all_ok = False
+        if not deferred and all_ok:
+            try:
+                if open(inf_p, "r", encoding="utf-8").read().strip() == exp_inf: os.unlink(inf_p)
+            except OSError: pass
+            sys.exit(0)
+try:
+    if os.path.isfile(inf_p) and open(inf_p, "r", encoding="utf-8").read().strip() == exp_inf: os.unlink(inf_p)
+except OSError: pass
+RPY
+)
+  if [ "${SNIPE_RUN_REAPER_SYNC:-0}" = "1" ]; then
+    "$VENV_PY" -c "$reaper_py" "$KA" "$MCP_ACCT" "$peer" "$exp_inf" "$RACE_REAPER_DELAYS" "${DISABLE_SYSTEMD_STOP:-0}"
+    return 0
+  fi
+  if [ "${DISABLE_SYSTEMD_RUN:-0}" != "1" ] && command -v systemd-run >/dev/null 2>&1; then
+    systemd-run --unit="kestrel-race-reap-${peer}-$$" --collect "$VENV_PY" -c "$reaper_py" "$KA" "$MCP_ACCT" "$peer" "$exp_inf" "$RACE_REAPER_DELAYS" "${DISABLE_SYSTEMD_STOP:-0}" >/dev/null 2>&1 && return 0
+  fi
+  nohup "$VENV_PY" -c "$reaper_py" "$KA" "$MCP_ACCT" "$peer" "$exp_inf" "$RACE_REAPER_DELAYS" "${DISABLE_SYSTEMD_STOP:-0}" >/dev/null 2>&1 &
+}
+
+check_race_lost_or_stop
+guard_existing_service
+
+update_task_json "$SLOT" "sniping"
+log "kestrel-sniper started (profile=${PROFILE_ID}, account=${ACCT}/${TIER}, slot=${SLOT}, spec=${SPEC_ID}/${SPEC_LABEL}, target=${VARIANT}/${GPU}/${SHAPE}, mode=${DEPLOY_MODE}, port=${LOCAL_PORT}${RACE_ID:+, race=${RACE_ID}}, interval=${INTERVAL}s)"
+
+mark_peer_stopped() {
+  local p_slot="$1"
+  "$VENV_PY" - "$KA" "$p_slot" <<'PY' >/dev/null 2>&1 || true
+import fcntl, json, os, sys, tempfile, time
+ka, p_slot = sys.argv[1], sys.argv[2]
+t_dir = os.path.join(ka, "state", "tasks")
+t_path = os.path.join(t_dir, f"{p_slot}.json")
+if not os.path.isfile(t_path):
+    sys.exit(0)
+lock_p = os.path.join(ka, "state", "tasks.lock")
+with open(lock_p, "a+", encoding="utf-8") as lf:
+    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    try:
+        data = json.loads(open(t_path, "r", encoding="utf-8").read()) or {}
+    except Exception:
+        sys.exit(0)
+    data["status"] = "stopped"
+    data["updated_at"] = time.time()
+    data.pop("runtime_name", None)
+    fd, tmp = tempfile.mkstemp(prefix=f".{p_slot}.", dir=t_dir)
+    with os.fdopen(fd, "w", encoding="utf-8") as wf:
+        json.dump(data, wf, ensure_ascii=False, indent=2)
+    os.replace(tmp, t_path)
+PY
+}
+
+arm_slot_keepalive() {
+  if ! try_claim_bound_runtime "$RUNTIME_NAME"; then
+    rm -f "$INFLIGHT_FILE"
+    log "WARN: runtime ${RUNTIME_NAME} already claimed by another slot; retrying snipe loop"
+    return 1
+  fi
+  rm -f "$KA/dead/$SLOT" \
+    "$INFLIGHT_FILE" \
+    "$KA/state/$SLOT/auth-stopped" \
+    "$KA/state/$SLOT/mcp_session" \
+    "$KA/state/$SLOT/connection.json" \
+    "$KA/state/$SLOT/stop-pending" \
+    "$KA/state/$SLOT/identity-alert" \
+    "$KA/state/$SLOT/unknown-alert"
+  touch "$KA/want/$SLOT"
+  return 0
+}
+
+ATTEMPT=0
+PENDING_REQ_ID=""
+RUNTIME_NAME=""
+CREATED_BY_SELF=0
+
+while true; do
+  RUNTIME_NAME=""
+  CREATED_BY_SELF=0
+  if [ -n "$RACE_ID" ] && [ -f "$KA/state/races/${RACE_ID}.winner" ]; then
+    WIN_SLOT=$(tr -d '[:space:]' < "$KA/state/races/${RACE_ID}.winner" 2>/dev/null || true)
+    if [ -n "$WIN_SLOT" ] && [ "$WIN_SLOT" != "$SLOT" ]; then
+      rm -f "$INFLIGHT_FILE"
+      update_task_json "$SLOT" "stopped"
+      log "race ${RACE_ID} already won by ${WIN_SLOT}; stopping"
+      exit 0
+    fi
+  fi
+
+  guard_existing_service
+  ATTEMPT=$((ATTEMPT + 1))
+
+  LIST_TMP=$(mktemp /tmp/snipe_list.XXXXXX)
+  timeout --foreground 45 "$MCP_ACCT" "$ACCT" list_runtimes >"$LIST_TMP" 2>&1 &
+  CHILD_PID=$!
+  wait "$CHILD_PID"
+  LIST_RC=$?
+  CHILD_PID=""
+  LIST_OUT=$(cat "$LIST_TMP" 2>/dev/null || true)
+  rm -f "$LIST_TMP"
+
+  if [ "$LIST_RC" -ne 0 ]; then
+    log "attempt=${ATTEMPT} list_runtimes failed (rc=${LIST_RC}): $(sanitize_one_line "$LIST_OUT")"
+    interruptible_sleep "$INTERVAL"
+    continue
+  fi
+
+  PARSED_LIST=$("$VENV_PY" - "$KA" "$SLOT" "$LIST_OUT" "$VARIANT" "$GPU" "$SHAPE" "$ACCT" <<'PY' 2>&1
+import errno, fcntl, json, os, subprocess, sys, time
+ka, my_slot, list_raw, t_var, t_gpu, t_shp, my_acct = sys.argv[1:8]
+try:
+    data = json.loads(list_raw) or {}
+except Exception as e:
+    print("PARSE_ERR:" + str(e))
+    sys.exit(0)
+
+st_dir = os.path.join(ka, "state")
+b_dir = os.path.join(ka, "bound")
+t_dir = os.path.join(st_dir, "tasks")
+os.makedirs(st_dir, exist_ok=True)
+stopped_st = {"inactive", "failed", "not-found", "none", "unknown", ""}
+mock_active = set(os.environ.get("SNIPE_MOCK_ACTIVE_SLOTS", "").split())
+now = time.time()
+own_recorded = set()
+sib_bound = set()
+sib_inflight = False
+
+def read_trimmed(fp):
+    try:
+        with open(fp, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return ""
+        raise
+
+try:
+    with open(os.path.join(st_dir, "bound_claim.lock"), "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        if os.path.isdir(b_dir):
+            for fn in os.listdir(b_dir):
+                if fn.startswith("."):
+                    continue
+                v = read_trimmed(os.path.join(b_dir, fn))
+                if not v:
+                    continue
+                if fn == my_slot:
+                    own_recorded.add(v)
+                else:
+                    sib_bound.add(v)
+        tasks_map = {}
+        if os.path.isdir(t_dir):
+            for fn in os.listdir(t_dir):
+                if not fn.endswith(".json") or fn.startswith("."):
+                    continue
+                try:
+                    td = json.load(open(os.path.join(t_dir, fn), "r", encoding="utf-8")) or {}
+                except Exception:
+                    td = {}
+                if isinstance(td, dict):
+                    tasks_map[fn[:-5]] = td
+        my_td = tasks_map.get(my_slot) or {}
+        if my_td.get("runtime_name") and my_td.get("status") not in ("stopped", "quota_capped", "entitlement_error"):
+            own_recorded.add(str(my_td["runtime_name"]).strip())
+        sib_cands = set(tasks_map.keys())
+        for fn in os.listdir(st_dir):
+            if fn not in ("tasks", "races") and not fn.startswith(".") and os.path.isdir(os.path.join(st_dir, fn)):
+                sib_cands.add(fn)
+        sib_cands.discard(my_slot)
+        for sib in sib_cands:
+            td = tasks_map.get(sib) or {}
+            if td.get("status") in ("online", "deploying") and td.get("runtime_name"):
+                sib_bound.add(str(td["runtime_name"]).strip())
+            if sib_inflight:
+                continue
+            s_acct = read_trimmed(os.path.join(st_dir, sib, "account")) or str(td.get("account") or "").strip()
+            inf_p = os.path.join(st_dir, sib, "create-inflight")
+            inf_parts = read_trimmed(inf_p).split() if os.path.isfile(inf_p) else []
+            if not s_acct and len(inf_parts) >= 2:
+                s_acct = inf_parts[1]
+            if not s_acct:
+                pf = os.path.join(ka, "profiles.json")
+                if os.path.isfile(pf):
+                    try:
+                        ac_m = (json.load(open(pf, "r", encoding="utf-8")) or {}).get("accounts") or {}
+                        if isinstance(ac_m, dict) and ac_m:
+                            s_acct = "__NONE__"
+                            for a, c in ac_m.items():
+                                if not isinstance(c, dict): continue
+                                sl0 = str(c.get("slot") or "").strip()
+                                dp = f"{a}-slot"
+                                pf0 = str(c.get("slot_prefix") or (sl0[:-3] if len(sl0) > 3 and sl0[-3] == "-" and sl0[-2:].isdigit() else dp)).strip()
+                                if sl0 == sib or (pf0 and sib.startswith(pf0 + "-")):
+                                    s_acct = a; break
+                    except Exception:
+                        pass
+                if s_acct == "__NONE__":
+                    s_acct = ""
+
+            if s_acct and s_acct != my_acct:
+                continue
+            if os.path.isfile(os.path.join(st_dir, sib, "race-self-deleting")):
+                sib_inflight = True
+                continue
+            if os.path.isdir(b_dir) and read_trimmed(os.path.join(b_dir, sib)):
+                continue
+            if os.path.isfile(inf_p):
+                try:
+                    age = now - (float(inf_parts[0]) if inf_parts else os.path.getmtime(inf_p))
+                except Exception:
+                    age = 0.0
+                inf_acct = inf_parts[1] if len(inf_parts) >= 2 else s_acct
+                if (not inf_acct or inf_acct == my_acct) and age <= 210:
+                    sib_inflight = True
+                    continue
+            if s_acct == my_acct and str(td.get("status") or "").strip() == "sniping":
+                if sib in mock_active:
+                    sib_inflight = True
+                    continue
+                sib_pf = os.path.join(st_dir, sib, "sniper.pid")
+                if os.path.isfile(sib_pf):
+                    try:
+                        os.kill(int(read_trimmed(sib_pf)), 0)
+                        sib_inflight = True; continue
+                    except Exception:
+                        pass
+                try:
+                    u_pref = os.environ.get("KESTREL_SNIPER_UNIT_PREFIX", "kestrel-sniper@").strip() or "kestrel-sniper@"
+                    sp = subprocess.run(["systemctl", "is-active", f"{u_pref}{sib}.service"], capture_output=True, text=True, timeout=5)
+                    st = (sp.stdout or "").splitlines()[0].strip() if sp.stdout else ""
+                    if st not in stopped_st:
+                        sib_inflight = True
+                except Exception:
+                    pass
+except OSError as exc:
+    print("PARSE_ERR:bound_io:" + str(exc))
+    sys.exit(0)
+
+matched = ""
+others = []
+for rt in data.get("runtimes") or []:
+    name = str(rt.get("name") or "").strip()
+    if not name:
+        continue
+    if name in sib_bound:
+        others.append(f"{name}(sibling-bound)")
+        continue
+    spec = rt.get("runtimeSpec") or {}
+    var = str(spec.get("variant") or "").strip()
+    acc = str(spec.get("accelerator") or "").strip()
+    shp = str(spec.get("shape") or "").strip()
+    shape_ok = (not t_shp) or (not shp) or (shp == t_shp)
+    if t_var == "VARIANT_CPU":
+        cpu_accs = ("", "NONE", "ACCELERATOR_NONE") if t_gpu in ("NONE", "ACCELERATOR_NONE", "") else ("", t_gpu)
+        spec_ok = (var == "VARIANT_CPU") and (acc in cpu_accs) and shape_ok
+    else:
+        spec_ok = (var == t_var or (not var and t_var == "VARIANT_GPU")) and (acc == t_gpu) and shape_ok
+    if spec_ok and sib_inflight and (name not in own_recorded):
+        others.append(f"{name}(sibling-inflight)")
+        continue
+    if spec_ok and not matched:
+        matched = name
+    else:
+        others.append(f"{name}({var}/{acc}/{shp})")
+print(f"MATCHED={matched}")
+print("OTHERS=" + ",".join(others))
+PY
+)
+
+  if printf "%s\n" "$PARSED_LIST" | grep -q "^PARSE_ERR:"; then
+    log "attempt=${ATTEMPT} list_runtimes parse error: $(sanitize_one_line "$PARSED_LIST")"
+    interruptible_sleep "$INTERVAL"
+    continue
+  fi
+
+  EXISTING_RT=$(printf "%s\n" "$PARSED_LIST" | sed -n "s/^MATCHED=//p" | head -n1)
+  OTHER_RTS=$(printf "%s\n" "$PARSED_LIST" | sed -n "s/^OTHERS=//p" | head -n1)
+
+  if [ -n "$EXISTING_RT" ]; then
+    if is_protected_by_other_slot "$EXISTING_RT"; then
+      log "attempt=${ATTEMPT} existing runtime ${EXISTING_RT} claimed by sibling slot; continuing"
+      interruptible_sleep 1
+      continue
+    fi
+    RUNTIME_NAME="$EXISTING_RT"
+    CREATED_BY_SELF=0
+    log "attempt=${ATTEMPT} found existing ${SPEC_LABEL} runtime in list_runtimes: ${RUNTIME_NAME}"
+  fi
+
+  if [ -z "$RUNTIME_NAME" ]; then
+    if [ -n "$RACE_ID" ] && [ -f "$KA/state/races/${RACE_ID}.winner" ]; then
+      WIN_SLOT=$(tr -d '[:space:]' < "$KA/state/races/${RACE_ID}.winner" 2>/dev/null || true)
+      if [ -n "$WIN_SLOT" ] && [ "$WIN_SLOT" != "$SLOT" ]; then
+        rm -f "$INFLIGHT_FILE"
+        update_task_json "$SLOT" "stopped"
+        log "race ${RACE_ID} already won by ${WIN_SLOT}; stopping before create_runtime"
+        exit 0
+      fi
+    fi
+
+    if [ -n "$PENDING_REQ_ID" ]; then
+      REQ_ID="$PENDING_REQ_ID"
+    else
+      REQ_ID=$("$VENV_PY" -c "import uuid; print(uuid.uuid4())")
+    fi
+
+    EFF_ACCEL="$GPU"
+    if [ "$VARIANT" = "VARIANT_CPU" ] && { [ -z "$EFF_ACCEL" ] || [ "$EFF_ACCEL" = "ACCELERATOR_NONE" ]; }; then
+      EFF_ACCEL="NONE"
+    fi
+    CREATE_ARGS="{\"runtime\":{\"runtimeSpec\":{\"variant\":\"${VARIANT}\",\"accelerator\":\"${EFF_ACCEL}\",\"shape\":\"${SHAPE}\"}},\"requestId\":\"${REQ_ID}\"}"
+
+    INFLIGHT_TMP="${INFLIGHT_FILE}.tmp.$$"
+    printf "%s %s %s %s %s\n" "$(date +%s)" "$ACCT" "$REQ_ID" "$VARIANT" "$GPU" > "$INFLIGHT_TMP"
+    chmod 640 "$INFLIGHT_TMP"
+    mv -f "$INFLIGHT_TMP" "$INFLIGHT_FILE"
+
+    CREATE_TMP=$(mktemp /tmp/snipe_create.XXXXXX)
+    IN_CREATE_RPC=1
+    timeout --foreground 180 "$MCP_ACCT" "$ACCT" create_runtime "$CREATE_ARGS" >"$CREATE_TMP" 2>&1 &
+    CHILD_PID=$!
+    wait "$CHILD_PID"
+    CREATE_RC=$?
+    CHILD_PID=""
+    IN_CREATE_RPC=0
+    CREATE_OUT=$(cat "$CREATE_TMP" 2>/dev/null || true)
+    rm -f "$CREATE_TMP"
+
+    if [ "$CREATE_RC" -eq 0 ]; then
+      NEW_RT=$("$VENV_PY" -c '
+import json, sys
+try:
+    d = json.loads(sys.argv[1]) or {}
+    print(d.get("name", ""))
+except Exception:
+    print("")
+' "$CREATE_OUT")
+      if [ -n "$NEW_RT" ] && [[ "$NEW_RT" == runtimes/* ]]; then
+        RUNTIME_NAME="$NEW_RT"
+        CREATED_BY_SELF=1
+        PENDING_REQ_ID=""
+        log "attempt=${ATTEMPT} ACQUIRED ${SPEC_LABEL} runtime: ${RUNTIME_NAME} (requestId=${REQ_ID})"
+      else
+        PENDING_REQ_ID=""
+        rm -f "$INFLIGHT_FILE"
+        log "attempt=${ATTEMPT} create_runtime rc=0 but no runtime name returned; retrying in ${INTERVAL}s"
+      fi
+    else
+      ERR_LINE=$(sanitize_one_line "$CREATE_OUT")
+      if printf "%s" "$CREATE_OUT" | grep -qiE "too many (active |concurrent )?(runtimes|assignments|sessions)|maximum .*(runtimes|assignments|sessions)|runtime limit|concurrency limit|session limit|already have the maximum"; then
+        PENDING_REQ_ID=""
+        rm -f "$INFLIGHT_FILE"
+        update_task_json "$SLOT" "quota_capped" "" "$ERR_LINE"
+        log "QUOTA_CAPPED (${ACCT}/${TIER} ${SPEC_LABEL}): ${ERR_LINE}"
+        notify_tg "⚠️ [${SLOT}] ${TIER} (${ACCT}) 已触及 Colab 并发实例上限，已自动停抢 ${SPEC_LABEL}（不影响其他已在线槽位）"
+        exit 75
+      elif printf "%s" "$CREATE_OUT" | grep -qiE "PERMISSION_DENIED|not eligible|ineligible"; then
+        PENDING_REQ_ID=""
+        rm -f "$INFLIGHT_FILE"
+        update_task_json "$SLOT" "entitlement_error" "" "$ERR_LINE"
+        log "ENTITLEMENT_ERROR (${ACCT}/${TIER} ${SPEC_LABEL}): ${ERR_LINE}"
+        notify_tg "🚫 [${SLOT}] ${TIER} (${ACCT}) 无 ${SPEC_LABEL} 卡型权限，已自动熔断停抢"
+        exit 75
+      elif printf "%s" "$CREATE_OUT" | grep -qE "DEADLINE_EXCEEDED|UNAVAILABLE"; then
+        PENDING_REQ_ID="$REQ_ID"
+        log "attempt=${ATTEMPT} create_runtime pending/transient (rc=${CREATE_RC}, keep requestId=${REQ_ID}): ${ERR_LINE}"
+      else
+        PENDING_REQ_ID=""
+        rm -f "$INFLIGHT_FILE"
+        log "attempt=${ATTEMPT} create_runtime ${SPEC_LABEL} failed (rc=${CREATE_RC}${OTHER_RTS:+, others=$OTHER_RTS}): ${ERR_LINE}"
+      fi
+    fi
+  fi
+
+  if [ -n "$RUNTIME_NAME" ]; then
+    if [ -n "$RACE_ID" ]; then
+      RACE_LOCK="$KA/state/races/${RACE_ID}.lock"
+      RACE_WIN_FILE="$KA/state/races/${RACE_ID}.winner"
+      exec 8>"$RACE_LOCK"
+      flock -x 8
+      CUR_WIN=""
+      if [ -f "$RACE_WIN_FILE" ]; then
+        CUR_WIN=$(tr -d '[:space:]' < "$RACE_WIN_FILE" 2>/dev/null || true)
+      fi
+      if [ -z "$CUR_WIN" ] || [ "$CUR_WIN" = "$SLOT" ]; then
+        if ! arm_slot_keepalive; then
+          flock -u 8
+          exec 8>&-
+          RUNTIME_NAME=""
+          CREATED_BY_SELF=0
+          interruptible_sleep 1
+          continue
+        fi
+        WIN_TMP="${RACE_WIN_FILE}.tmp.$$"
+        printf "%s\n" "$SLOT" > "$WIN_TMP"
+        mv -f "$WIN_TMP" "$RACE_WIN_FILE"
+        NEXT_ST="deploying"
+        if [ "$DEPLOY_MODE" = "keepalive_only" ] || [ "$SUPPORTS_DEPLOY" = "0" ]; then
+          NEXT_ST="online"
+        fi
+        update_task_json "$SLOT" "$NEXT_ST" "$RUNTIME_NAME"
+        ACCT_TMP="$KA/state/.tg_bot_account.tmp.$$"
+        printf "%s\n" "$ACCT" > "$ACCT_TMP"
+        mv -f "$ACCT_TMP" "$KA/state/tg_bot_account"
+        log "RACE_WINNER=${ACCT}/${TIER} acquired ${SPEC_LABEL}: ${RUNTIME_NAME}"
+        flock -u 8
+        exec 8>&-
+        for PEER in $RACE_PEERS; do
+          [ "$PEER" = "$SLOT" ] && continue
+          rm -f "$KA/want/$PEER"
+          for _w in 1 2 3 4 5 6 7 8 9 10; do
+            [ -f "$KA/state/$PEER/race-self-deleting" ] || break
+            sleep 0.3
+          done
+          if [ -n "${SNIPE_PEER_STOP_CMD:-}" ]; then
+            bash -c "$SNIPE_PEER_STOP_CMD" _ "$PEER" >/dev/null 2>&1 || true
+          else
+            if [ -f "$KA/state/$PEER/sniper.pid" ]; then
+              _ppid=$(tr -d '[:space:]' < "$KA/state/$PEER/sniper.pid" 2>/dev/null || true)
+              if [ -n "$_ppid" ] && [ "$_ppid" -gt 1 ] 2>/dev/null; then
+                kill -TERM "-$_ppid" 2>/dev/null || kill -TERM "$_ppid" 2>/dev/null || true
+              fi
+              rm -f "$KA/state/$PEER/sniper.pid"
+            fi
+            if [ "${DISABLE_SYSTEMD_STOP:-0}" != "1" ] && command -v systemctl >/dev/null 2>&1; then
+              systemctl stop "${SNIPER_UNIT_PREFIX}${PEER}.service" >/dev/null 2>&1 || true
+            fi
+          fi
+          mark_peer_stopped "$PEER"
+          PEER_INF=""
+          if [ -f "$KA/state/$PEER/create-inflight" ]; then
+            PEER_INF=$(tr -d '\r' < "$KA/state/$PEER/create-inflight" | head -n1 | sed -E 's/^[[:space:]]+//;s/[[:space:]]+$//')
+          fi
+          if [ -n "$PEER_INF" ]; then
+            spawn_peer_late_reaper "$PEER" "$PEER_INF"
+          fi
+        done
+        break
+      else
+        if [ "$CREATED_BY_SELF" -eq 1 ]; then
+          SELF_DEL_FLAG="$KA/state/$SLOT/race-self-deleting"
+          touch "$SELF_DEL_FLAG"
+          trap '' SIGTERM SIGINT
+          rm -f "$KA/bound/$SLOT"
+          flock -u 8
+          exec 8>&-
+          log "race tie-break lost (winner=${CUR_WIN}); deleting redundant runtime ${RUNTIME_NAME}"
+          if ! is_protected_by_other_slot "$RUNTIME_NAME"; then
+            for _try in 1 2; do
+              if timeout 10 "$MCP_ACCT" "$ACCT" delete_runtime "{\"name\":\"${RUNTIME_NAME}\"}" >/dev/null 2>&1; then
+                log "redundant runtime ${RUNTIME_NAME} deleted (attempt=${_try})"
+                break
+              fi
+              [ "$_try" -lt 2 ] && sleep 1
+            done
+          fi
+          rm -f "$INFLIGHT_FILE" "$KA/want/$SLOT" "$KA/bound/$SLOT" "$SELF_DEL_FLAG"
+        else
+          rm -f "$KA/bound/$SLOT"
+          flock -u 8
+          exec 8>&-
+          log "race tie-break lost (winner=${CUR_WIN}); skipping delete_runtime for non-self-created runtime ${RUNTIME_NAME}"
+          rm -f "$INFLIGHT_FILE" "$KA/want/$SLOT" "$KA/bound/$SLOT"
+        fi
+        update_task_json "$SLOT" "stopped"
+        exit 0
+      fi
+    else
+      if ! arm_slot_keepalive; then
+        RUNTIME_NAME=""
+        CREATED_BY_SELF=0
+        interruptible_sleep 1
+        continue
+      fi
+      break
+    fi
+  fi
+
+  interruptible_sleep "$INTERVAL"
+done
+
+log "keepalive armed: bound/${SLOT}=${RUNTIME_NAME}, want/${SLOT} created, dead/auth-stopped cleared"
+
+if [ "$DEPLOY_MODE" = "keepalive_only" ] || [ "$SUPPORTS_DEPLOY" = "0" ]; then
+  update_task_json "$SLOT" "online" "$RUNTIME_NAME"
+  log "keepalive-only runtime ready (${SPEC_LABEL}); skipping model deploy"
+  notify_tg "✅ [${SLOT}] 抢到 Colab ${SPEC_LABEL}（${ACCT} · ${TIER} · 纯保活），已接入心跳保活：${RUNTIME_NAME}"
+  exit 0
+fi
+
+update_task_json "$SLOT" "deploying" "$RUNTIME_NAME"
+notify_tg "✅ [${SLOT}] 抢到 Colab ${SPEC_LABEL}（${ACCT} · ${TIER} · :${LOCAL_PORT}），已接入保活并开始自动部署：${RUNTIME_NAME}"
+
+guard_existing_service
+log "starting auto-deploy on ${RUNTIME_NAME} (account=${ACCT}, slot=${SLOT}, spec=${SPEC_LABEL}, port=${LOCAL_PORT})"
+if "$VENV_PY" "$DEPLOY_PY" "$RUNTIME_NAME" --account "$ACCT" --slot "$SLOT" --spec-label "$SPEC_LABEL" --local-port "$LOCAL_PORT" --log-file "$LOG"; then
+  update_task_json "$SLOT" "online" "$RUNTIME_NAME"
+  log "deployment completed and verified; sniper exiting cleanly (keepalive held by ${KEEPALIVE_UNIT})"
+  exit 0
+else
+  DEPLOY_RC=$?
+  update_task_json "$SLOT" "deploy_failed" "$RUNTIME_NAME" "rc=${DEPLOY_RC}"
+  log "ERROR: deployment script failed (rc=${DEPLOY_RC})"
+  LAST_ERR=$(tail -n 5 "$LOG" 2>/dev/null || true)
+  LAST_ERR=$(sanitize_one_line "$LAST_ERR" | tail -c 220)
+  notify_tg "❌ [${SLOT}] ${PROFILE_ID} (${TIER} · ${SPEC_LABEL} · :${LOCAL_PORT}) 自动部署失败 (rc=${DEPLOY_RC})：${LAST_ERR:-see $(basename "$LOG")}"
+  exit "$DEPLOY_RC"
+fi

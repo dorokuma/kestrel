@@ -1,6 +1,18 @@
-.PHONY: check
+.PHONY: check test lint docs-check release-check
 
-# 唯一检查入口：verifier 与 CI 只调用这个目标。
-check:
-	@echo "make check 尚未定义：在 Makefile 里填入本项目的格式/静态检查/测试/构建命令" >&2
-	@exit 1
+PYTHON ?= python3
+
+check: lint docs-check release-check test
+
+lint:
+	@$(PYTHON) -m py_compile bin/colab_token.py bin/colab_mcp.py scripts/tg_bot.py scripts/check_docs.py examples/post_boot_hook.py tests/test_kestrel.py
+	@bash -n keepalive.sh install.sh scripts/snipe.sh scripts/release-check.sh bin/mcp_lib.sh bin/mcp_acct.sh bin/tg_notify.sh bin/kestrel-login
+
+docs-check:
+	@$(PYTHON) scripts/check_docs.py
+
+release-check:
+	@bash scripts/release-check.sh --ci
+
+test:
+	@$(PYTHON) -W default -m unittest discover -s tests -p 'test_*.py' -v

@@ -1,3 +1,13 @@
 # Changelog
 
+All notable changes to Kestrel are documented in this file.
+
 ## [Unreleased]
+
+## [0.1.0] - 2026-12-11
+
+### Added
+- Multi-slot Google Colab accelerator sniper (`scripts/snipe.sh`) supporting single-account, multi-account race, and multi-card concurrent modes across all 11 official GPU, TPU, and CPU runtime specifications.
+- Heartbeat keepalive daemon (`keepalive.sh`) with live compute-unit balance checks and automatic low-balance shutdown protection.
+- Telegram Bot console (`scripts/tg_bot.py`) with inline cards, single-slot and full shutdown controls, live hardware telemetry (`/hw`), and merged timeline logs (`/logs`).
+- Streamable HTTP Colab MCP client (`bin/colab_mcp.py`), OAuth token refresher (`bin/colab_token.py`), account wrapper (`bin/mcp_acct.sh`), optional post-boot hook template (`examples/post_boot_hook.py`), and `systemd` unit templates (`deploy/systemd/`).

@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="72" height="72" viewBox="0 0 72 72" fill="none">
+  <defs>
+    <linearGradient id="c_wt_kl" x1="36" y1="14" x2="55" y2="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#f59e0b"/>
+      <stop offset="1" stop-color="#c2410c"/>
+    </linearGradient>
+    <linearGradient id="c_wb_kl" x1="14" y1="36" x2="42" y2="55" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#ea580c"/>
+      <stop offset="1" stop-color="#9f1239"/>
+    </linearGradient>
+  </defs>
+  <polygon points="20,3 52,3 69,20 69,52 52,69 20,69 3,52 3,20" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1.8"/>
+  <polygon points="37,26 55,14 47,41" fill="url(#c_wt_kl)"/>
+  <polygon points="26,37 14,55 41,47" fill="url(#c_wb_kl)"/>
+  <polygon points="16,16 34,28 50,50 28,34" fill="#0f172a"/>
+  <path d="M45 57 L57 57 L57 45" stroke="#2563eb" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

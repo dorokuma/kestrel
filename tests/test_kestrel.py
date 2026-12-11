@@ -1,0 +1,2053 @@
+import json
+import os
+import re
+import sys
+import pathlib
+import tempfile
+import unittest
+from unittest import mock
+
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+for _sub in ("scripts", "examples", "bin"):
+    _p = os.path.join(_REPO_ROOT, _sub)
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+import tg_bot
+
+
+def _build_two_account_fixture() -> dict:
+    ex = json.loads(pathlib.Path(_REPO_ROOT, "profiles.example.json").read_text(encoding="utf-8"))
+    return {
+        "default": "hooked-l4",
+        "default_account": "primary_pro",
+        "default_spec": "l4",
+        "max_slots_per_account": 4,
+        "port_pool": [18090, 18091, 18092, 18093, 18094, 18095, 18096, 18097, 18098, 18099],
+        "accounts": {
+            "primary_pro": {
+                "tier": "Pro",
+                "slot_prefix": "pro-slot",
+                "slot": "pro-slot-01",
+                "quota_project": "proj-pro-111",
+                "max_slots": 4,
+            },
+            "secondary_ultra": {
+                "tier": "Ultra",
+                "slot_prefix": "ultra-slot",
+                "slot": "ultra-slot-01",
+                "quota_project": "proj-ultra-222",
+                "max_slots": 4,
+            },
+        },
+        "hardware_catalog": ex["hardware_catalog"],
+        "profiles": {
+            "hooked-l4": {
+                "name": "Hooked-Workload (L4 · Pro)",
+                "gpu": "L4",
+                "shape": "SHAPE_STANDARD",
+                "local_port": 18090,
+                "deploy_script": "examples/post_boot_hook.py",
+                "compatible_specs": ["l4", "g4", "a100", "a100-hm", "h100"],
+                "desc": "Sample GPU post-boot workload",
+            },
+            "keepalive-only": {
+                "name": "Kestrel · Colab 算力控制台",
+                "gpu": "L4",
+                "shape": "SHAPE_STANDARD",
+                "deploy_script": "",
+                "desc": "Pure runtime sniping + MCP kernel heartbeat",
+            },
+        },
+    }
+
+
+def _write_two_account_fixture(dst_path: str) -> str:
+    pathlib.Path(dst_path).write_text(
+        json.dumps(_build_two_account_fixture(), ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return dst_path
+
+
+class TimelineAndNoiseTest(unittest.TestCase):
+    def _make_profile(self, log_file: str) -> dict:
+        return {
+            "id": "hooked-l4",
+            "name": "Hooked-Workload (L4 · Pro)",
+            "account": "primary_pro",
+            "tier": "Pro",
+            "quota_project": "proj-pro-111",
+            "slot": "pro-slot-01",
+            "gpu": "L4",
+            "local_port": 18090,
+            "sniper_service": "kestrel-sniper@pro-slot-01.service",
+            "log_file": log_file,
+        }
+
+    def test_noise_lines_filtered_completely(self) -> None:
+        noisy_lines = [
+            "[2026-12-07 21:38:45 CST] [deploy][hw] === free -h ===",
+            "[2026-12-07 21:38:45 CST] [deploy][hw]                total        used        free      shared  buff/cache   available",
+            "[2026-12-07 21:38:45 CST] [deploy][hw] Mem:            52Gi       4.1Gi       1.6Gi       491Mi        48Gi        48Gi",
+            "[2026-12-07 21:38:45 CST] [deploy][hw] Swap:             0B          0B          0B",
+            "[2026-12-07 21:38:45 CST] [deploy][hw] === df -h /content ===",
+            "[2026-12-07 21:38:45 CST] [deploy][hw] Filesystem      Size  Used Avail Use% Mounted on",
+            "[2026-12-07 21:38:45 CST] [deploy][hw] overlay         236G   54G  183G  23% /",
+            "+-----------------------------------------------------------------------------------------+",
+            "|--- nvidia-smi ---|",
+            "[2026-12-07 21:29:07 CST] [deploy][colab]   % Total    % Received % Xferd  Average Speed   Time    Time     Time  Current",
+            "[2026-12-07 21:29:07 CST] [deploy][colab]  28  315M   28 90.0M    0     0   137M      0  0:00:02 --:--:--  0:00:02  137M",
+            "[2026-12-07 21:29:56 CST] [deploy][colab] Fetching 2 files: 100%|██████████| 2/2 [00:00<00:00, 456.18it/s]",
+            "[2026-12-07 21:38:50 CST] [deploy][colab] WARNING: huggingface-hub 1.33.0 does not provide the extra 'cli'",
+            "[2026-12-07 21:38:50 CST] [deploy][colab] Found llama-server at /content/llama-bin/llama-server",
+            "[2026-12-07 21:38:46 CST] [deploy] relay key written (0600), bytes: 411",
+            "[2026-12-07 21:38:48 CST] [deploy] launched /tmp/deploy_hook.sh",
+            "[2026-12-07 21:38:50 CST] [deploy][colab] Reusing existing /content/llama-bin/llama-server",
+        ]
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
+            tf.write("\n".join(noisy_lines) + "\n")
+            tf.write("[2026-12-07 21:38:51 CST] [deploy] colab STAGE=download_model\n")
+            path = tf.name
+        try:
+            text = tg_bot.build_timeline_text(self._make_profile(path))
+        finally:
+            os.unlink(path)
+
+        for forbidden in (
+            "free -h",
+            "df -h",
+            "Mem:",
+            "Swap:",
+            "Filesystem",
+            "overlay",
+            "total        used",
+            "|---",
+            "+---",
+            "% Total",
+            "Fetching",
+            "WARNING:",
+            "Found llama-server",
+            "relay key",
+            "launched /tmp",
+            "Reusing existing",
+            "<pre>",
+            "</pre>",
+        ):
+            self.assertNotIn(forbidden, text)
+        self.assertIn("⬇️ 校验 / 下载模型权重", text)
+        self.assertIn("<b>调试详情</b>", text)
+        self.assertIn("<blockquote expandable>", text)
+        self.assertIn("</blockquote>", text)
+
+    def test_consecutive_snipe_merge_and_timeline_mapping(self) -> None:
+        lines = [
+            "[2026-12-07 21:08:00 CST] kestrel-sniper started (account=primary_pro, target=L4 SHAPE_STANDARD, interval=15s)",
+            "[2026-12-07 21:09:08 CST] attempt=1 create_runtime L4 failed (rc=1): ToolError: Precondition check failed.",
+            "[2026-12-07 21:14:12 CST] attempt=2 create_runtime L4 failed (rc=1): ToolError: Precondition check failed.",
+            "[2026-12-07 21:20:13 CST] attempt=3 create_runtime L4 failed (rc=1): ToolError: Precondition check failed.",
+            "[2026-12-07 21:20:33 CST] attempt=4 ACQUIRED L4 runtime: runtimes/r-1234",
+            "[2026-12-07 21:20:33 CST] keepalive armed: bound/pro-slot-01=runtimes/r-1234, want/pro-slot-01 created",
+            "[2026-12-07 21:21:00 CST] [deploy] colab STAGE=download_llama",
+            "[2026-12-07 21:22:00 CST] [deploy] colab STAGE=download_model",
+            "[2026-12-07 21:23:00 CST] [deploy] colab STAGE=wait_health",
+            "[2026-12-07 21:24:00 CST] [deploy] colab STAGE=error_llama_exited",
+            "[2026-12-07 21:24:00 CST] [deploy] FATAL: RuntimeError: Colab deploy failed at STAGE=error_llama_exited",
+            "[2026-12-07 21:24:01 CST] ERROR: deployment script failed (rc=1)",
+            "[2026-12-07 21:25:00 CST] [deploy] colab STAGE=ready",
+            "[2026-12-07 21:25:02 CST] [deploy] /v1/chat/completions probe OK in 1.20s",
+            "[2026-12-07 21:26:10 CST] [bot] ACTION=down profile=hooked-l4 gpu=L4 released=r-1234",
+            "[2026-12-07 21:27:05 CST] [bot] ACTION=up profile=hooked-l4 gpu=L4",
+        ]
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
+            tf.write("\n".join(lines) + "\n")
+            path = tf.name
+        try:
+            text = tg_bot.build_timeline_text(self._make_profile(path))
+        finally:
+            os.unlink(path)
+
+        self.assertIn("<code>21:08</code>  🔍 开始 15s 抢卡", text)
+        self.assertIn("<code>21:09–21:20</code>  ⏳ 抢卡尝试 3 次（暂缺卡）", text)
+        self.assertIn("<code>21:20</code>  ✅ 抢到显卡，接入保活", text)
+        self.assertIn("<code>21:21</code>  📦 准备推理引擎", text)
+        self.assertIn("<code>21:22</code>  ⬇️ 校验 / 下载模型权重", text)
+        self.assertIn("<code>21:23</code>  ⚙️ 启动模型加载显存", text)
+        self.assertIn("<code>21:24</code>  ❌ 部署异常（推理进程意外退出）", text)
+        self.assertIn("<code>21:25</code>  🚀 服务就绪（已通）", text)
+        self.assertIn("<code>21:26</code>  🛑 已手动关机释放", text)
+        self.assertIn("<code>21:27</code>  🚀 手动触发开机", text)
+
+        self.assertEqual(text.count("✅ 抢到显卡，接入保活"), 1)
+        self.assertEqual(text.count("🚀 服务就绪（已通）"), 1)
+        self.assertEqual(text.count("❌ 部署异常"), 1)
+        for line in text.splitlines():
+            if "❌ 部署异常" in line:
+                plain = re.sub(r"<[^>]+>", "", line)
+                desc = plain.split("  ", 1)[1]
+                self.assertLessEqual(len(desc), 35)
+
+    def test_timeline_caps_to_recent_10_and_8_debug_lines(self) -> None:
+        lines = []
+        for idx in range(15):
+            mm = f"{idx:02d}"
+            lines.append(f"[2026-12-07 20:{mm}:00 CST] kestrel-sniper started (interval=15s)")
+            lines.append(f"[2026-12-07 20:{mm}:10 CST] [deploy] colab STAGE=ready")
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False) as tf:
+            tf.write("\n".join(lines) + "\n")
+            path = tf.name
+        try:
+            text = tg_bot.build_timeline_text(self._make_profile(path))
+        finally:
+            os.unlink(path)
+
+        timeline_lines = [l for l in text.splitlines() if l.startswith("<code>")]
+        self.assertEqual(len(timeline_lines), 10)
+        m = re.search(r"<blockquote expandable>(.*?)</blockquote>", text, re.S)
+        self.assertIsNotNone(m)
+        detail_lines = [l for l in m.group(1).splitlines() if l.strip()]
+        self.assertLessEqual(len(detail_lines), 8)
+        self.assertNotIn("<pre>", text)
+
+    def test_up_and_down_append_structured_events(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            log_file = os.path.join(tmpdir, "snipe.log")
+            profile = self._make_profile(log_file)
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "run_cmd", return_value=(0, "")),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+                mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "100.0"}),
+            ):
+                tg_bot.start_sniper_for_profile(profile, "", "")
+                tg_bot.execute_down(profile, "", "")
+
+            timeline = tg_bot.build_timeline_text(profile)
+            self.assertIn("🚀 手动触发开机", timeline)
+            self.assertIn("🛑 已手动关机释放", timeline)
+
+    def test_hw_button_added_to_panel_row3(self) -> None:
+        panel_markup = tg_bot.build_panel_markup({})
+        rows = panel_markup["inline_keyboard"]
+        self.assertEqual(len(rows), 4)
+        self.assertEqual([b["callback_data"] for b in rows[0]], ["launch_menu", "down_menu"])
+        self.assertEqual([b["callback_data"] for b in rows[1]], ["refresh", "hw"])
+        self.assertEqual(rows[1][1]["text"], "📊 硬件占用 (多卡)")
+        self.assertEqual([b["callback_data"] for b in rows[2]], ["logs", "specs"])
+        self.assertEqual([b["callback_data"] for b in rows[3]], ["accounts", "profiles"])
+        self.assertEqual(rows[3][0]["text"], "👤 默认账号：Pro")
+
+        hw_markup = tg_bot.build_hw_markup()
+        hw_texts = [btn["text"] for row in hw_markup["inline_keyboard"] for btn in row]
+        self.assertEqual(hw_texts, ["🔄 刷新硬件", "↩️ 返回控制台"])
+
+        cmd_names = [c["command"] for c in tg_bot.BOT_COMMANDS]
+        for expected_cmd in ("hw", "account", "race", "spec", "down"):
+            self.assertIn(expected_cmd, cmd_names)
+
+    def test_build_hw_text_renders_html_card(self) -> None:
+        profile = self._make_profile("")
+        stats = {
+            "ok": True,
+            "gpu": [{
+                "name": "NVIDIA L4",
+                "temp": "34",
+                "pstate": "P0",
+                "util": "12",
+                "mem_used": "8123",
+                "mem_total": "23028",
+                "mem_free": "14905",
+                "power": "25.32",
+                "power_limit": "72.00",
+            }],
+            "mem": {"total": "52Gi", "used": "12Gi", "free": "593Mi", "cache": "41Gi", "avail": "40Gi"},
+            "disk": {"size": "236G", "used": "54G", "avail": "182G", "pct": "23%"},
+            "sampled_at": "12:34:56",
+        }
+        text = tg_bot.build_hw_text(profile, stats)
+        self.assertIn("📊 <b>Hooked-Workload · 硬件占用</b>", text)
+        self.assertIn("🎮 <b>GPU</b>", text)
+        self.assertIn("NVIDIA L4", text)
+        self.assertIn("8123 / 23028 MiB（余 14905 MiB）", text)
+        self.assertIn("34°C", text)
+        self.assertIn("P0", text)
+        self.assertIn("12%", text)
+        self.assertIn("25.32 W / 上限 72.00 W", text)
+        self.assertIn("🧠 <b>主机资源</b>", text)
+        self.assertIn("12Gi / 52Gi（缓存 41Gi · 可用 40Gi）", text)
+        self.assertIn("54G / 236G（余 182G · 23%）", text)
+        self.assertIn("🕒 采样于 12:34:56", text)
+        self.assertNotIn("<pre>", text)
+        self.assertNotIn("</pre>", text)
+
+    def test_build_hw_text_offline_fallback(self) -> None:
+        profile = self._make_profile("")
+        text = tg_bot.build_hw_text(profile, {"ok": False, "offline": True, "error": "no active instance"})
+        self.assertIn("⚪ 当前未开机，暂无硬件占用数据", text)
+        self.assertNotIn("❌", text)
+
+        err_text = tg_bot.build_hw_text(profile, {"ok": False, "error": "execute_code failed: boom"})
+        self.assertIn("❌ 硬件占用查询失败", err_text)
+        self.assertIn("boom", err_text)
+
+    def test_fetch_hw_stats_offline_without_session_touch(self) -> None:
+        profile = self._make_profile("")
+        with (
+            mock.patch.object(tg_bot, "load_bound_runtime", return_value=""),
+            mock.patch.object(tg_bot, "_load_colab_mcp", side_effect=AssertionError("must not init MCP")),
+        ):
+            stats = tg_bot.fetch_hw_stats(profile)
+        self.assertFalse(stats["ok"])
+        self.assertTrue(stats["offline"])
+
+    def test_fetch_hw_stats_parses_marker_line(self) -> None:
+        profile = self._make_profile("")
+        payload = json.dumps({"gpu": [{"name": "NVIDIA L4", "temp": "33", "pstate": "P0",
+                                 "util": "5", "mem_used": "100", "mem_total": "23028",
+                                 "mem_free": "22928", "power": "10.0", "power_limit": "72.0"}],
+                               "mem": {"total": "52Gi", "used": "4Gi", "free": "1Gi",
+                                       "cache": "45Gi", "avail": "46Gi"},
+                               "disk": {"size": "236G", "used": "54G", "avail": "182G", "pct": "23%"},
+                               "gpu_rc": 0})
+        fake_mcp = mock.Mock()
+        fake_mcp.call.side_effect = [
+            {"sessions": [{"name": "runtimes/r-1/sessions/pro-slot-01"}]},
+            {"stdout": f"some noise\n{tg_bot.HW_STAT_MARKER}{payload}\n", "executionError": None},
+        ]
+        env_snapshot: dict[str, str] = {}
+        with (
+            mock.patch.object(tg_bot, "load_bound_runtime", return_value="runtimes/r-1"),
+            mock.patch.object(tg_bot, "check_health", return_value=(True, "ok")),
+            mock.patch.object(tg_bot, "_load_colab_mcp", return_value=fake_mcp) as m_mcp,
+            mock.patch.object(tg_bot.os, "environ", new=env_snapshot),
+        ):
+            stats = tg_bot.fetch_hw_stats(profile)
+        self.assertTrue(stats["ok"])
+        self.assertEqual(env_snapshot, {})
+        self.assertEqual(m_mcp.call_args.kwargs["quota_project"], "proj-pro-111")
+        self.assertEqual(stats["gpu"][0]["name"], "NVIDIA L4")
+        calls = [c.args[0] for c in fake_mcp.call.call_args_list]
+        self.assertEqual(calls, ["list_sessions", "execute_code"])
+
+    def test_button_labels_updated(self) -> None:
+        panel_markup = tg_bot.build_panel_markup({})
+        panel_texts = [btn["text"] for row in panel_markup["inline_keyboard"] for btn in row]
+        self.assertIn("📜 运行记录", panel_texts)
+        self.assertNotIn("📜 最近日志", panel_texts)
+
+        logs_markup = tg_bot.build_logs_markup()
+        logs_texts = [btn["text"] for row in logs_markup["inline_keyboard"] for btn in row]
+        self.assertEqual(logs_texts, ["🔄 刷新记录", "↩️ 返回控制台"])
+
+
+class MultiAccountAndTokenTest(unittest.TestCase):
+    def test_colab_token_switches_across_env_changes(self) -> None:
+        import importlib
+        import types
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        bin_dir = os.path.join(repo_root, "bin")
+        if bin_dir not in sys.path:
+            sys.path.insert(0, bin_dir)
+
+        google_mod, auth_mod = types.ModuleType("google"), types.ModuleType("google.auth")
+        trans_mod, req_mod = types.ModuleType("google.auth.transport"), types.ModuleType("google.auth.transport.requests")
+        req_mod.Request = lambda: object()
+        exc_mod = types.ModuleType("google.auth.exceptions")
+        exc_mod.RefreshError = type("RefreshError", (Exception,), {})
+        oauth2_mod, creds_mod = types.ModuleType("google.oauth2"), types.ModuleType("google.oauth2.credentials")
+
+        class FakeCreds:
+            def __init__(self, path: str) -> None:
+                self.scopes = ["https://www.googleapis.com/auth/colaboratory"]
+                self.token = json.loads(pathlib.Path(path).read_text(encoding="utf-8"))["mock_token"]
+            def refresh(self, _req: object) -> None:
+                return None
+
+        creds_mod.Credentials = types.SimpleNamespace(from_authorized_user_file=FakeCreds)
+        google_mod.auth, google_mod.oauth2 = auth_mod, oauth2_mod
+        auth_mod.transport, auth_mod.exceptions = trans_mod, exc_mod
+        trans_mod.requests, oauth2_mod.credentials = req_mod, creds_mod
+        fake_mods = {
+            "google": google_mod, "google.auth": auth_mod, "google.auth.transport": trans_mod,
+            "google.auth.transport.requests": req_mod, "google.auth.exceptions": exc_mod,
+            "google.oauth2": oauth2_mod, "google.oauth2.credentials": creds_mod,
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tok_a, tok_b = os.path.join(tmpdir, "a.json"), os.path.join(tmpdir, "b.json")
+            pathlib.Path(tok_a).write_text(json.dumps({"mock_token": "tok-pro-a"}), encoding="utf-8")
+            pathlib.Path(tok_b).write_text(json.dumps({"mock_token": "tok-ultra-b"}), encoding="utf-8")
+            sys.modules.pop("colab_token", None)
+            with mock.patch.dict(sys.modules, fake_mods), mock.patch.dict(os.environ, {"COLAB_CLI_TOKEN": tok_a}, clear=False):
+                colab_token = importlib.import_module("colab_token")
+                self.assertEqual(colab_token.access_token(), "tok-pro-a")
+                os.environ["COLAB_CLI_TOKEN"] = tok_b
+                if hasattr(colab_token, "token_file"):
+                    self.assertEqual(str(colab_token.token_file()), tok_b)
+                    try:
+                        hdrs = colab_token.headers(token_path=tok_a, project_override="proj-explicit")
+                        self.assertEqual(hdrs["Authorization"], "Bearer tok-pro-a")
+                        self.assertEqual(hdrs["x-goog-user-project"], "proj-explicit")
+                    except TypeError:
+                        pass
+                self.assertEqual(colab_token.access_token(), "tok-ultra-b")
+    def test_idle_account_switch_and_relay_port_cleanup(self) -> None:
+        import shutil
+        import signal as sig_mod
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        ss_out = "\n".join([
+            "State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process",
+            'LISTEN 0 128 127.0.0.1:18090 0.0.0.0:* users:(("sshd-session",pid=4101,fd=9))',
+            'LISTEN 0 128 [::1]:18090 [::]:* users:(("sshd",pid=4102,fd=10))',
+            'LISTEN 0 128 127.0.0.1:1809 0.0.0.0:* users:(("sshd-session",pid=4103,fd=9))',
+            'LISTEN 0 128 0.0.0.0:18090 0.0.0.0:* users:(("sshd-session",pid=4104,fd=9))',
+            'LISTEN 0 128 127.0.0.1:18090 0.0.0.0:* users:(("sshd-session",pid=4105,fd=9))',
+            'LISTEN 0 128 *:18090 *:* users:(("python3",pid=4106,fd=9))',
+        ])
+        ps_map = {
+            "4101": (0, "relay    sshd-session"),
+            "4102": (0, "relay    /usr/sbin/sshd"),
+            "4103": (0, "relay    sshd-session"),
+            "4104": (0, "relay    sshd-session"),
+            "4105": (0, "root     sshd-session"),
+            "4106": (0, "relay    python3"),
+        }
+        killed: list[tuple[int, int]] = []
+
+        def fake_run_cmd(cmd: list[str], env=None, timeout: int = 30) -> tuple[int, str]:
+            if cmd[:2] == ["ss", "-ltnp"]:
+                return 0, ss_out
+            if cmd[:1] == ["ps"]:
+                return ps_map.get(cmd[-1], (1, ""))
+            return 0, ""
+
+        def fake_kill(pid: int, sig: int) -> None:
+            if sig == 0:
+                if pid in (4101, 4104):
+                    raise ProcessLookupError
+                return
+            killed.append((pid, sig))
+
+        with mock.patch.object(tg_bot, "run_cmd", side_effect=fake_run_cmd), mock.patch.object(
+            tg_bot.os, "kill", side_effect=fake_kill
+        ), mock.patch.object(tg_bot.time, "sleep"):
+            self.assertEqual(tg_bot.cleanup_relay_port(22), [])
+            self.assertEqual(tg_bot.cleanup_relay_port(1022), [])
+            cleaned = tg_bot.cleanup_relay_port(18090)
+        self.assertEqual(cleaned, [4101, 4102, 4104])
+        self.assertIn((4101, sig_mod.SIGTERM), killed)
+        self.assertIn((4104, sig_mod.SIGTERM), killed)
+        self.assertIn((4102, sig_mod.SIGTERM), killed)
+        self.assertIn((4102, sig_mod.SIGKILL), killed)
+        self.assertTrue(all(pid in (4101, 4102, 4104) for pid, _ in killed))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _write_two_account_fixture(os.path.join(tmpdir, "profiles.json"))
+            for sub in ("want", "bound", "dead", "logs", "state"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+                if sub in ("want", "bound", "dead"):
+                    pathlib.Path(tmpdir, sub, "pro-slot-01").write_text("stale", encoding="utf-8")
+            for sl in ("pro-slot-01", "ultra-slot-01"):
+                os.makedirs(os.path.join(tmpdir, "state", sl), exist_ok=True)
+                pathlib.Path(tmpdir, "state", sl, "stop-pending").write_text("1", encoding="utf-8")
+            pathlib.Path(tmpdir, "bound", "ultra-slot-01").write_text("runtimes/old-ultra-01", encoding="utf-8")
+            pathlib.Path(tmpdir, "dead", "ultra-slot-01").write_text("1", encoding="utf-8")
+            log_file = os.path.join(tmpdir, "logs", "snipe.log")
+            p_data = json.loads(pathlib.Path(tmpdir, "profiles.json").read_text(encoding="utf-8"))
+            p_data["profiles"]["hooked-l4"]["log_file"] = log_file
+            pathlib.Path(tmpdir, "profiles.json").write_text(json.dumps(p_data), encoding="utf-8")
+
+            cb = {"id": "cb1", "data": "acct:secondary_ultra", "message": {"message_id": 77, "chat": {"id": "1"}}}
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+                mock.patch.object(tg_bot, "cleanup_relay_port", return_value=[]) as m_clean,
+                mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "90.0"}),
+                mock.patch.object(tg_bot, "edit_message_text") as m_edit,
+                mock.patch.object(tg_bot, "answer_callback_query"),
+            ):
+                tg_bot.handle_callback_action(cb, "tok", "1")
+                _, active_prof, _ = tg_bot.get_active_profile()
+                timeline = tg_bot.build_timeline_text(active_prof)
+
+            m_clean.assert_called_once_with(18090)
+            for sub in ("want", "bound", "dead"):
+                self.assertFalse(os.path.exists(os.path.join(tmpdir, sub, "pro-slot-01")))
+            self.assertFalse(os.path.exists(os.path.join(tmpdir, "bound", "ultra-slot-01")))
+            self.assertFalse(os.path.exists(os.path.join(tmpdir, "dead", "ultra-slot-01")))
+            self.assertFalse(os.path.exists(os.path.join(tmpdir, "state", "pro-slot-01", "stop-pending")))
+            self.assertFalse(os.path.exists(os.path.join(tmpdir, "state", "ultra-slot-01", "stop-pending")))
+            self.assertEqual(active_prof["account"], "secondary_ultra")
+            self.assertEqual(active_prof["slot"], "ultra-slot-01")
+            self.assertEqual(active_prof["tier"], "Ultra")
+            self.assertEqual(active_prof["quota_project"], "proj-ultra-222")
+            self.assertIn("👤 已切换账号", timeline)
+            self.assertIn("Ultra", m_edit.call_args.args[4])
+
+    def test_busy_account_handover_and_anti_leak_gate(self) -> None:
+        import shutil
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _write_two_account_fixture(os.path.join(tmpdir, "profiles.json"))
+            os.makedirs(os.path.join(tmpdir, "logs"), exist_ok=True)
+            log_file = os.path.join(tmpdir, "logs", "snipe.log")
+            p_data = json.loads(pathlib.Path(tmpdir, "profiles.json").read_text(encoding="utf-8"))
+            p_data["profiles"]["hooked-l4"]["log_file"] = log_file
+            pathlib.Path(tmpdir, "profiles.json").write_text(json.dumps(p_data), encoding="utf-8")
+
+            cb_select = {"id": "cb2", "data": "acct:secondary_ultra", "message": {"message_id": 88, "chat": {"id": "1"}}}
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(True, "ok")),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [{"name": "runtimes/r-pro"}], "")),
+                mock.patch.object(tg_bot, "edit_message_text") as m_edit,
+                mock.patch.object(tg_bot, "answer_callback_query"),
+            ):
+                tg_bot.handle_callback_action(cb_select, "tok", "1")
+                self.assertEqual(tg_bot.get_active_account()[0], "primary_pro")
+                mk = m_edit.call_args.kwargs["reply_markup"]["inline_keyboard"]
+                self.assertEqual([r[0]["callback_data"] for r in mk], ["acct_up:secondary_ultra", "acct_down:secondary_ultra", "refresh"])
+
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "execute_down", return_value=("err", "部分释放失败", ["delete failed"])),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "start_sniper_for_profile") as m_up,
+            ):
+                ok, prof_after, note, _ = tg_bot.execute_account_handover("secondary_ultra", auto_up=True)
+                self.assertFalse(ok)
+                self.assertEqual(prof_after["account"], "primary_pro")
+                self.assertEqual(tg_bot.get_active_account()[0], "primary_pro")
+                self.assertIn("阻断", note)
+                m_up.assert_not_called()
+
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "execute_down", return_value=("down ok", "r-pro", [])),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "start_sniper_for_profile", return_value=("up msg", "🚀 已启动抢 L4 部署")) as m_up,
+            ):
+                ok, prof_after, _, _ = tg_bot.execute_account_handover("ultra", auto_up=True)
+                self.assertTrue(ok)
+                self.assertEqual(prof_after["account"], "secondary_ultra")
+                self.assertEqual(prof_after["slot"], "ultra-slot-01")
+                self.assertEqual(tg_bot.get_active_account()[0], "secondary_ultra")
+                m_up.assert_called_once()
+                self.assertEqual(m_up.call_args.args[0]["slot"], "ultra-slot-01")
+
+    def test_deploy_cli_and_sniper_print_config_across_accounts(self) -> None:
+        import shutil
+        import subprocess as sp
+        import post_boot_hook
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        _fx_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(_fx_tmp.cleanup)
+        p_json = _write_two_account_fixture(os.path.join(_fx_tmp.name, "profiles.json"))
+        snipe_sh = os.path.join(repo_root, "scripts", "snipe.sh")
+
+        with mock.patch.object(post_boot_hook, "PROFILES_PATH", p_json):
+            rt, force, acct, port = post_boot_hook.parse_cli_args(["runtimes/abc"])
+        self.assertEqual((rt, force, acct, port), ("runtimes/abc", False, "primary_pro", 18090))
+        rt2, force2, acct2, port2 = post_boot_hook.parse_cli_args(
+            ["runtimes/xyz", "--force", "--account", "secondary_ultra", "--local-port", "18095"]
+        )
+        self.assertEqual((rt2, force2, acct2, port2), ("runtimes/xyz", True, "secondary_ultra", 18095))
+        with self.assertRaises(SystemExit):
+            post_boot_hook.parse_cli_args(["runtimes/xyz", "--local-port", "1022"])
+        with self.assertRaises(SystemExit):
+            post_boot_hook.parse_cli_args(["runtimes/xyz", "--account", ".."])
+
+        tf_pro, qp_pro, tier_pro = post_boot_hook.resolve_account_credentials("primary_pro", p_json)
+        self.assertEqual((qp_pro, tier_pro), ("proj-pro-111", "Pro"))
+        self.assertTrue(tf_pro.endswith("/primary_pro/.config/colab-cli/token.json"))
+        tf_ult, qp_ult, tier_ult = post_boot_hook.resolve_account_credentials("secondary_ultra", p_json)
+        self.assertEqual((qp_ult, tier_ult), ("proj-ultra-222", "Ultra"))
+        self.assertTrue(tf_ult.endswith("/secondary_ultra/.config/colab-cli/token.json"))
+        with self.assertRaises(RuntimeError):
+            post_boot_hook.resolve_account_credentials("../bad", p_json)
+        with self.assertRaises(RuntimeError):
+            post_boot_hook.resolve_account_credentials("..", p_json)
+        with self.assertRaises(RuntimeError):
+            post_boot_hook.resolve_account_credentials("nobody", p_json)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            shutil.copyfile(p_json, os.path.join(tmpdir, "profiles.json"))
+            env = {k: v for k, v in os.environ.items() if k not in ("COLAB_ACCOUNT", "COLAB_PROFILE")}
+            env["KA_DIR"] = tmpdir
+            out_pro = sp.check_output(["bash", snipe_sh, "--print-config"], env=env, text=True)
+            self.assertIn("ACCT=primary_pro\n", out_pro)
+            self.assertIn("SLOT=pro-slot-01\n", out_pro)
+
+            tg_bot.set_active_account(
+                "ultra",
+                profiles_path=os.path.join(tmpdir, "profiles.json"),
+                account_state_path=os.path.join(tmpdir, "state", "tg_bot_account"),
+            )
+            out_ult = sp.check_output(["bash", snipe_sh, "--print-config"], env=env, text=True)
+            self.assertIn("ACCT=secondary_ultra\n", out_ult)
+            self.assertIn("TIER=Ultra\n", out_ult)
+            self.assertIn("SLOT=ultra-slot-01\n", out_ult)
+            self.assertIn("LOCAL_PORT=18090\n", out_ult)
+
+
+    def test_gate_c_partial_release_and_inflight_resweep(self) -> None:
+        import shutil
+        import time as time_mod
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _write_two_account_fixture(os.path.join(tmpdir, "profiles.json"))
+            for sub in ("want", "bound", "dead", "logs", "state"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            os.makedirs(os.path.join(tmpdir, "state", "pro-slot-01"), exist_ok=True)
+            pathlib.Path(tmpdir, "bound", "pro-slot-01").write_text("runtimes/r-keep", encoding="utf-8")
+            pathlib.Path(tmpdir, "state", "pro-slot-01", "stop-pending").write_text("1", encoding="utf-8")
+            prof = {
+                "id": "hooked-l4", "name": "Hooked-Workload", "account": "primary_pro", "tier": "Pro",
+                "slot": "pro-slot-01", "gpu": "L4", "local_port": 18090,
+                "sniper_service": "kestrel-sniper@pro-slot-01.service",
+                "log_file": os.path.join(tmpdir, "logs", "snipe.log"),
+            }
+
+            def partial_del_cmd(cmd: list[str], env=None, timeout: int = 30) -> tuple[int, str]:
+                if "delete_runtime" in cmd:
+                    return (0, "{}") if "r-1" in cmd[-1] else (1, "HTTP 503 backend error")
+                return 0, ""
+
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "run_cmd", side_effect=partial_del_cmd),
+                mock.patch.object(
+                    tg_bot, "list_account_runtimes",
+                    return_value=(True, [{"name": "runtimes/r-1"}, {"name": "runtimes/r-2"}], ""),
+                ),
+                mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "80.0"}),
+            ):
+                _, rt_desc, warnings = tg_bot.execute_down(prof, "", "")
+                self.assertEqual(rt_desc, "部分释放失败")
+                self.assertTrue(bool(warnings))
+                self.assertTrue(os.path.isfile(os.path.join(tmpdir, "bound", "pro-slot-01")))
+                self.assertTrue(os.path.isfile(os.path.join(tmpdir, "state", "pro-slot-01", "stop-pending")))
+
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="deactivating"),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+                mock.patch.object(tg_bot, "execute_down", return_value=("msg", "无活跃实例", [])),
+            ):
+                self.assertTrue(tg_bot.check_account_busy(prof)["busy"])
+                ok, _, note, _ = tg_bot.execute_account_handover("secondary_ultra", auto_up=False)
+                self.assertFalse(ok)
+                self.assertIn("deactivating", note)
+                self.assertEqual(tg_bot.get_active_account()[0], "primary_pro")
+
+            inflight_p = pathlib.Path(tmpdir, "state", "pro-slot-01", "create-inflight")
+            inflight_p.write_text(f"{int(time_mod.time())} primary_pro req-1\n", encoding="utf-8")
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "INFLIGHT_RESWEEP_DELAYS", (0.0, 0.0)),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(
+                    tg_bot, "list_account_runtimes",
+                    side_effect=[(True, [], ""), (True, [], ""), (True, [{"name": "runtimes/r-late"}], "")],
+                ),
+                mock.patch.object(tg_bot, "run_cmd", return_value=(0, "{}")),
+                mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "79.0"}),
+            ):
+                busy_res = tg_bot.check_account_busy(prof)
+                self.assertTrue(busy_res["busy"])
+                self.assertTrue(busy_res["inflight"])
+                _, rt_desc2, warns2 = tg_bot.execute_down(prof, "", "")
+                self.assertEqual(rt_desc2, "r-late")
+                self.assertEqual(warns2, [])
+                self.assertFalse(inflight_p.exists())
+                self.assertFalse(os.path.exists(os.path.join(tmpdir, "state", "pro-slot-01", "stop-pending")))
+
+            # Late async create_runtime (>5s): 3 empty sweeps preserve create-inflight and trigger reaper;
+            # 4th poll via _run_inflight_reaper_once deletes late runtime & removes create-inflight.
+            tg_bot.set_active_account(
+                "primary_pro",
+                profiles_path=os.path.join(tmpdir, "profiles.json"),
+                account_state_path=os.path.join(tmpdir, "state", "tg_bot_account"),
+            )
+            inflight_p.write_text(f"{int(time_mod.time())} primary_pro req-2\n", encoding="utf-8")
+            del_calls: list[list[str]] = []
+
+            def track_del_cmd(cmd: list[str], env=None, timeout: int = 30) -> tuple[int, str]:
+                if "delete_runtime" in cmd:
+                    del_calls.append(cmd)
+                return 0, "{}"
+
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "INFLIGHT_RESWEEP_DELAYS", (0.0, 0.0)),
+                mock.patch.object(tg_bot, "INFLIGHT_REAPER_POLL_SEC", 0.0),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(
+                    tg_bot, "list_account_runtimes",
+                    side_effect=[
+                        (True, [], ""),
+                        (True, [], ""),
+                        (True, [], ""),
+                        (True, [{"name": "runtimes/r-delayed"}], ""),
+                    ],
+                ),
+                mock.patch.object(tg_bot, "run_cmd", side_effect=track_del_cmd),
+                mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "78.0"}),
+                mock.patch.object(tg_bot, "_spawn_inflight_reaper", wraps=tg_bot._spawn_inflight_reaper) as m_spawn,
+            ):
+                ok_ho, new_prof, _, _ = tg_bot.execute_account_handover("secondary_ultra", auto_up=False)
+                self.assertTrue(ok_ho)
+                self.assertEqual(new_prof["account"], "secondary_ultra")
+                self.assertTrue(inflight_p.exists())
+                m_spawn.assert_called_once()
+                self.assertEqual(del_calls, [])
+
+                outcome = tg_bot._run_inflight_reaper_once("primary_pro", "pro-slot-01", prof, "", "")
+                self.assertEqual(outcome, "done")
+                self.assertEqual(len(del_calls), 1)
+                self.assertIn("r-delayed", del_calls[0][-1])
+                self.assertFalse(inflight_p.exists())
+                self.assertIn("🧹 已自动回收晚到实例", tg_bot.build_timeline_text(prof))
+
+            # Race guards: (1) superseded create-inflight (new REQ_ID) -> aborted_superseded without deleting new file or runtime;
+            #              (2) active account switched back to primary_pro with sniper active -> aborted_active without deleting runtime.
+            now_ts = int(time_mod.time())
+            old_snap = f"{now_ts} primary_pro req-old"
+            new_snap = f"{now_ts} primary_pro req-new"
+            inflight_p.write_text(new_snap + "\n", encoding="utf-8")
+            del_calls.clear()
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [{"name": "runtimes/r-new"}], "")),
+                mock.patch.object(tg_bot, "run_cmd", side_effect=track_del_cmd),
+            ):
+                res_sup = tg_bot._run_inflight_reaper_once(
+                    "primary_pro", "pro-slot-01", prof, "", "", expected_inflight=old_snap
+                )
+                self.assertEqual(res_sup, "aborted_superseded")
+                self.assertEqual(del_calls, [])
+                self.assertEqual(inflight_p.read_text(encoding="utf-8").strip(), new_snap)
+
+            tg_bot.set_active_account(
+                "primary_pro",
+                profiles_path=os.path.join(tmpdir, "profiles.json"),
+                account_state_path=os.path.join(tmpdir, "state", "tg_bot_account"),
+            )
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="active"),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [{"name": "runtimes/r-new"}], "")),
+                mock.patch.object(tg_bot, "run_cmd", side_effect=track_del_cmd),
+            ):
+                res_act = tg_bot._run_inflight_reaper_once(
+                    "primary_pro", "pro-slot-01", prof, "", "", expected_inflight=new_snap
+                )
+                self.assertEqual(res_act, "aborted_active")
+                self.assertEqual(del_calls, [])
+                self.assertTrue(inflight_p.exists())
+
+            # Missing quota_project on custom account must fail load_accounts_config symmetrically with mcp_acct.sh
+            bad_cfg = os.path.join(tmpdir, "bad_profiles.json")
+            pathlib.Path(bad_cfg).write_text(
+                json.dumps({"accounts": {"custom1": {"tier": "Pro", "slot": "s3"}}, "profiles": {"p": {}}}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(RuntimeError):
+                tg_bot.load_accounts_config(bad_cfg)
+
+    def test_gate_c_stale_bound_env_isolation_fatal_and_mcp_acct(self) -> None:
+        import subprocess as sp
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        mcp_acct_sh = os.path.join(repo_root, "bin", "mcp_acct.sh")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for sub in ("want", "bound", "dead"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            prof = {
+                "id": "hooked-l4", "name": "Hooked-Workload", "account": "primary_pro", "tier": "Pro",
+                "slot": "pro-slot-01", "gpu": "L4", "local_port": 18090,
+            }
+            pathlib.Path(tmpdir, "bound", "pro-slot-01").write_text("runtimes/r-stale", encoding="utf-8")
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "_load_colab_mcp", side_effect=AssertionError("must not call MCP")),
+            ):
+                self.assertTrue(tg_bot.fetch_hw_stats(prof)["offline"])
+
+            pathlib.Path(tmpdir, "want", "pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmpdir, "dead", "pro-slot-01").write_text("1", encoding="utf-8")
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "check_health", return_value=(True, "ok")),
+                mock.patch.object(tg_bot, "_load_colab_mcp", side_effect=AssertionError("must not call MCP when dead")),
+            ):
+                self.assertTrue(tg_bot.fetch_hw_stats(prof)["offline"])
+
+            os.unlink(os.path.join(tmpdir, "dead", "pro-slot-01"))
+            clean_env: dict[str, str] = {}
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot.os, "environ", new=clean_env),
+                mock.patch.object(tg_bot, "_load_colab_mcp", side_effect=SystemExit("no Colab CLI login")),
+            ):
+                st_exit = tg_bot.fetch_hw_stats(prof)
+                self.assertFalse(st_exit["ok"])
+                self.assertIn("MCP init failed", st_exit["error"])
+                self.assertEqual(clean_env, {})
+
+        ev = tg_bot.extract_timeline_events([
+            "[2026-12-10 20:10:00 CST] [deploy] FATAL (primary_pro/Pro): RuntimeError: quota exceeded"
+        ])
+        self.assertEqual(len(ev), 1)
+        self.assertIn("❌ 部署异常（quota exceeded）", ev[0][1])
+
+        bad_proc = sp.run(["bash", mcp_acct_sh, "..", "list_runtimes"], capture_output=True, text=True)
+        self.assertEqual(bad_proc.returncode, 2)
+        unk_proc = sp.run(["bash", mcp_acct_sh, "nobody999", "list_runtimes"], capture_output=True, text=True)
+        self.assertEqual(unk_proc.returncode, 2)
+
+class MultiSlotAndRaceEngineTest(unittest.TestCase):
+    def test_zero_legacy_slot_codenames_and_callback_data_byte_budget(self) -> None:
+        import subprocess as sp
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        _fx_tmp2 = tempfile.TemporaryDirectory()
+        self.addCleanup(_fx_tmp2.cleanup)
+        fx_p2 = _write_two_account_fixture(os.path.join(_fx_tmp2.name, "profiles.json"))
+        _, cat = tg_bot.load_hardware_catalog(fx_p2)
+        _, accts = tg_bot.load_accounts_config(fx_p2)
+        prof = {"id": "hooked-l4", "name": "Hooked-Workload", "account": "primary_pro", "tier": "Pro", "spec_id": "l4", "spec_short": "L4"}
+        sample_slots = [
+            {"slot": "pro-slot-01", "tier": "Pro", "spec_short": "L4", "local_port": 18090, "state": "online"},
+            {"slot": "ultra-slot-04", "tier": "Ultra", "spec_short": "A100-80G", "local_port": 0, "state": "sniping"},
+        ]
+        markups = [
+            tg_bot.build_panel_markup(prof),
+            tg_bot.build_launch_menu_markup(prof),
+            tg_bot.build_launch_race_menu_markup(list(cat.keys()), cat),
+            tg_bot.build_launch_acct_specs_markup("primary_pro", list(cat.keys()), cat),
+            tg_bot.build_launch_acct_specs_markup("secondary_ultra", list(cat.keys()), cat),
+            tg_bot.build_launch_deploy_choice_markup("primary_pro", "a100-hm"),
+            tg_bot.build_specs_markup(list(cat.keys()), cat, "l4"),
+            tg_bot.build_down_menu_markup(sample_slots),
+            tg_bot.build_slot_down_confirm_markup("ultra-slot-04"),
+            tg_bot.build_accounts_markup(accts, "primary_pro"),
+        ]
+        for mk in markups:
+            for row in mk["inline_keyboard"]:
+                for btn in row:
+                    cb = btn["callback_data"]
+                    self.assertLessEqual(len(cb.encode("utf-8")), 64, f"callback too long: {cb}")
+                    self.assertLessEqual(len(("cb:" + cb).encode("utf-8")), 64, f"cb-prefixed too long: {cb}")
+
+        # Verify keepalive.sh dynamic slot discovery & acct_of/project_of
+        import shutil
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _write_two_account_fixture(os.path.join(tmpdir, "profiles.json"))
+            for sub in ("want", "state/ultra-slot-03"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            pathlib.Path(tmpdir, "want", "pro-slot-02").write_text("", encoding="utf-8")
+            pathlib.Path(tmpdir, "state", "ultra-slot-03", "stop-pending").write_text("1", encoding="utf-8")
+            ka_sh = os.path.join(repo_root, "keepalive.sh")
+            # Extract registry + discover_machines lines safely without entering infinite loop
+            probe_cmd = (
+                f"KA='{tmpdir}'; BASE_MACHINES='pro-slot-01 ultra-slot-01'; "
+                "eval \"$(sed -n '/^acct_of()/,/^discover_machines$/p' '" + ka_sh + "' | sed '$d')\"; "
+                "discover_machines; "
+                "echo M=$MACHINES; echo A=$(acct_of pro-slot-02)/$(acct_of ultra-slot-03); "
+                "echo P=$(project_of primary_pro)/$(project_of secondary_ultra)"
+            )
+            out = sp.check_output(["bash", "-c", probe_cmd], text=True)
+            self.assertIn("M=pro-slot-01 ultra-slot-01 pro-slot-02 ultra-slot-03", out)
+            self.assertIn("A=primary_pro/secondary_ultra", out)
+            self.assertIn("P=proj-pro-111/proj-ultra-222", out)
+
+    def test_11_specs_tier_filtering_intersection_proto3_and_vram_gate(self) -> None:
+        import shutil
+        import post_boot_hook
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _write_two_account_fixture(os.path.join(tmpdir, "profiles.json"))
+            with mock.patch.object(tg_bot, "KA_DIR", tmpdir):
+                _, cat = tg_bot.load_hardware_catalog()
+                _, accts = tg_bot.load_accounts_config()
+                self.assertEqual(len(cat), 11)
+                pro_specs = tg_bot.get_account_eligible_specs("primary_pro", accts["primary_pro"], cat)
+                ult_specs = tg_bot.get_account_eligible_specs("secondary_ultra", accts["secondary_ultra"], cat)
+                common_specs = tg_bot.compute_visible_specs(["primary_pro", "secondary_ultra"], accts, cat)
+                self.assertEqual(len(pro_specs), 10)
+                self.assertNotIn("h100", pro_specs)
+                self.assertEqual(len(ult_specs), 11)
+                self.assertIn("h100", ult_specs)
+                self.assertEqual(common_specs, pro_specs)
+
+                # Live Google Colab MCP list_runtime_specs ('key' dict + Proto3 omitted 'eligible')
+                base_10 = [
+                    {"key": {"variant": v, "accelerator": a, "shape": s}, "eligible": True}
+                    for v, a, s in (
+                        ("VARIANT_GPU", "L4", "SHAPE_STANDARD"), ("VARIANT_GPU", "G4", "SHAPE_STANDARD"),
+                        ("VARIANT_GPU", "A100", "SHAPE_STANDARD"), ("VARIANT_GPU", "A100", "SHAPE_HIGHMEM"),
+                        ("VARIANT_GPU", "T4", "SHAPE_STANDARD"), ("VARIANT_GPU", "T4", "SHAPE_HIGHMEM"),
+                        ("VARIANT_TPU", "V6E1", "SHAPE_STANDARD"), ("VARIANT_TPU", "V5E1", "SHAPE_STANDARD"),
+                        ("VARIANT_CPU", "NONE", "SHAPE_HIGHMEM"), ("VARIANT_CPU", "NONE", "SHAPE_STANDARD"),
+                    )
+                ]
+                h100_key = {"variant": "VARIANT_GPU", "accelerator": "H100", "shape": "SHAPE_STANDARD"}
+                live_pro = {"runtimeSpecs": base_10 + [{"key": h100_key}]}
+                live_ult = {"runtimeSpecs": base_10 + [{"key": h100_key, "eligible": True}]}
+                self.assertEqual(len(tg_bot.parse_runtime_specs_payload(live_pro, cat)), 10)
+                self.assertNotIn("h100", tg_bot.parse_runtime_specs_payload(live_pro, cat))
+                self.assertEqual(len(tg_bot.parse_runtime_specs_payload(live_ult, cat)), 11)
+                self.assertEqual(
+                    tg_bot.parse_runtime_specs_payload({"runtimeSpecs": [{"runtimeSpec": {"variant": "VARIANT_CPU", "shape": "SHAPE_STANDARD"}, "eligible": True}]}, cat),
+                    ["cpu"],
+                )
+                with mock.patch.object(tg_bot, "MCP_ACCT", os.path.join(repo_root, "bin", "mcp_acct.sh")), mock.patch.object(tg_bot, "run_cmd", side_effect=lambda c, timeout=20: (0, json.dumps(live_pro if c[1] == "primary_pro" else live_ult))):
+                    self.assertEqual(len(tg_bot.refresh_account_runtime_specs("primary_pro", cat)), 10)
+                    self.assertEqual(len(tg_bot.refresh_account_runtime_specs("secondary_ultra", cat)), 11)
+                with mock.patch.object(tg_bot, "is_tier_static_eligible", side_effect=AssertionError("static fallback triggered")):
+                    self.assertEqual(len(tg_bot.get_account_eligible_specs("primary_pro", accts["primary_pro"], cat)), 10)
+                    self.assertEqual(len(tg_bot.get_account_eligible_specs("secondary_ultra", accts["secondary_ultra"], cat)), 11)
+
+                import subprocess as sp
+                snipe_sh = os.path.join(repo_root, "scripts", "snipe.sh")
+                cap_f, mock_mcp = os.path.join(tmpdir, "cap.jsonl"), os.path.join(tmpdir, "mock_spec.sh")
+                for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/races"):
+                    os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+                pathlib.Path(mock_mcp).write_text("\n".join([
+                    "#!/bin/bash",
+                    'if [ "$2" = "list_runtimes" ]; then',
+                    '  [ "${MOCK_CPU_OMIT:-0}" = "1" ] && echo \'{"runtimes":[{"name":"runtimes/rt-cpu-omit","runtimeSpec":{"variant":"VARIANT_CPU","shape":"SHAPE_STANDARD"}}]}\' || echo \'{"runtimes":[]}\'; exit 0; fi',
+                    f'if [ "$2" = "create_runtime" ]; then printf "%s\\n" "$3" >> {cap_f!r}; echo \'{{"name":"runtimes/rt-ok"}}\'; exit 0; fi',
+                ]) + "\n", encoding="utf-8")
+                os.chmod(mock_mcp, 0o755)
+                s_env = dict(os.environ, KA_DIR=tmpdir, MCP_ACCT_BIN=mock_mcp, SNIPE_INTERVAL="1", DISABLE_SYSTEMD_STOP="1", DISABLE_SYSTEMD_RUN="1")
+                for sid in ("cpu", "v6e1"):
+                    for fn in ("want/pro-slot-03", "bound/pro-slot-03"):
+                        os.path.exists(os.path.join(tmpdir, fn)) and os.unlink(os.path.join(tmpdir, fn))
+                    self.assertEqual(sp.run(["bash", snipe_sh, "--slot", "pro-slot-03"], env=dict(s_env, COLAB_SPEC=sid), capture_output=True, text=True, timeout=10).returncode, 0)
+                caps = pathlib.Path(cap_f).read_text(encoding="utf-8").splitlines()
+                self.assertIn('"accelerator":"NONE"', caps[0])
+                self.assertEqual(json.loads(caps[0])["runtime"]["runtimeSpec"], {"variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD"})
+                self.assertIn('"shape":"SHAPE_STANDARD"', caps[1])
+                self.assertEqual(json.loads(caps[1])["runtime"]["runtimeSpec"], {"variant": "VARIANT_TPU", "accelerator": "V6E1", "shape": "SHAPE_STANDARD"})
+                for fn in ("want/pro-slot-03", "bound/pro-slot-03"):
+                    os.path.exists(os.path.join(tmpdir, fn)) and os.unlink(os.path.join(tmpdir, fn))
+                self.assertEqual(sp.run(["bash", snipe_sh, "--slot", "pro-slot-03"], env=dict(s_env, COLAB_SPEC="cpu", MOCK_CPU_OMIT="1"), capture_output=True, text=True, timeout=10).returncode, 0)
+                self.assertEqual(pathlib.Path(tmpdir, "bound", "pro-slot-03").read_text(encoding="utf-8").strip(), "runtimes/rt-cpu-omit")
+
+                # Bidirectional COLAB_SPEC override over stale tasks/<slot>.json: l4(deploy,18090,old-race) -> v6e1 -> g4
+                for fn in ("want/pro-slot-03", "bound/pro-slot-03"):
+                    os.path.exists(os.path.join(tmpdir, fn)) and os.unlink(os.path.join(tmpdir, fn))
+                t_p3 = pathlib.Path(tmpdir, "state", "tasks", "pro-slot-03.json")
+                t_p3.write_text(json.dumps({
+                    "slot": "pro-slot-03", "account": "primary_pro", "spec_id": "l4", "spec_label": "L4",
+                    "variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD",
+                    "supports_deploy": True, "deploy_mode": "deploy", "local_port": 18090,
+                    "race_id": "old-race", "race_peers": ["ultra-slot-01"],
+                }), encoding="utf-8")
+                cfg_v6 = dict(
+                    ln.split("=", 1) for ln in sp.check_output(
+                        ["bash", snipe_sh, "--slot", "pro-slot-03", "--print-config"],
+                        env=dict(s_env, COLAB_SPEC="v6e1"), text=True,
+                    ).strip().splitlines() if "=" in ln
+                )
+                self.assertEqual((cfg_v6["SUPPORTS_DEPLOY"], cfg_v6["DEPLOY_MODE"], cfg_v6["LOCAL_PORT"], cfg_v6["RACE_ID"]), ("0", "keepalive_only", "0", ""))
+                self.assertEqual(sp.run(["bash", snipe_sh, "--slot", "pro-slot-03"], env=dict(s_env, COLAB_SPEC="v6e1"), capture_output=True, text=True, timeout=10).returncode, 0)
+                t_v6 = json.loads(t_p3.read_text(encoding="utf-8"))
+                self.assertEqual((t_v6["spec_id"], t_v6["spec_label"], t_v6["deploy_mode"], t_v6["local_port"], t_v6["race_id"]), ("v6e1", "TPU-v6e1", "keepalive_only", 0, ""))
+                cfg_g4 = dict(
+                    ln.split("=", 1) for ln in sp.check_output(
+                        ["bash", snipe_sh, "--slot", "pro-slot-03", "--print-config"],
+                        env=dict(s_env, COLAB_SPEC="g4"), text=True,
+                    ).strip().splitlines() if "=" in ln
+                )
+                self.assertEqual((cfg_g4["SUPPORTS_DEPLOY"], cfg_g4["DEPLOY_MODE"], cfg_g4["LOCAL_PORT"]), ("1", "deploy", "18090"))
+
+                # Race conflict card when active spec is Ultra-only H100
+                tg_bot.set_active_spec("h100")
+                res_race = tg_bot.start_race_task(profile={"id": "hooked-l4", "account": "secondary_ultra"})
+                self.assertEqual(res_race["status"], "conflict_spec")
+                cbs = [r[0]["callback_data"] for r in res_race["markup"]["inline_keyboard"]]
+                self.assertIn("ln_race:l4:d", cbs)
+
+        parsed_cli = post_boot_hook.parse_cli_args(
+            ["runtimes/r1", "--account", "secondary_ultra", "--slot", "ultra-slot-02", "--spec-label", "G4", "--local-port", "18091"]
+        )
+        rt, force, acct, port = parsed_cli
+        self.assertEqual((rt, force, acct, port, parsed_cli.slot, parsed_cli.spec_label), ("runtimes/r1", False, "secondary_ultra", 18091, "ultra-slot-02", "G4"))
+
+        fake_mcp = mock.Mock()
+        fake_mcp.call_reattaching.return_value = {"stdout": "VRAM_PROBE_OK:Tesla T4, 15360\n", "executionError": None}
+        with self.assertRaises(RuntimeError):
+            post_boot_hook.verify_deploy_vram(fake_mcp, "runtimes/r1/sessions/kestrel-hook")
+        fake_mcp.call.assert_called_once_with("delete_session", {"name": "runtimes/r1/sessions/kestrel-hook"})
+
+        fake_mcp_ok = mock.Mock()
+        fake_mcp_ok.call_reattaching.return_value = {"stdout": "VRAM_PROBE_OK:NVIDIA L4, 23034\n", "executionError": None}
+        self.assertEqual(post_boot_hook.verify_deploy_vram(fake_mcp_ok, "runtimes/r1/sessions/s"), ("NVIDIA L4", 23034))
+
+
+    def test_slot_pool_and_port_pool_allocation_across_same_and_cross_account(self) -> None:
+        import shutil
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _write_two_account_fixture(os.path.join(tmpdir, "profiles.json"))
+            for sub in ("want", "bound", "dead", "logs", "state/tasks"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            pathlib.Path(tmpdir, "want", "pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmpdir, "bound", "pro-slot-01").write_text("runtimes/r-pro-1", encoding="utf-8")
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "_get_listening_ports", return_value=set()),
+                mock.patch.object(tg_bot, "run_cmd", return_value=(0, "")),
+            ):
+                tg_bot.write_slot_task("pro-slot-01", {
+                    "slot": "pro-slot-01", "account": "primary_pro", "tier": "Pro",
+                    "spec_id": "l4", "spec_label": "L4", "deploy_mode": "deploy",
+                    "local_port": 18090, "status": "online", "runtime_name": "runtimes/r-pro-1",
+                })
+                prof = tg_bot.get_active_profile()[1]
+                r_pro2 = tg_bot.launch_slot_task("primary_pro", "g4", "deploy", profile=prof)
+                self.assertTrue(r_pro2["ok"])
+                self.assertEqual((r_pro2["slot"], r_pro2["port"]), ("pro-slot-02", 18091))
+                pathlib.Path(tmpdir, "want", "pro-slot-02").write_text("", encoding="utf-8")
+
+                r_ult1 = tg_bot.launch_slot_task("secondary_ultra", "h100", "deploy", profile=prof)
+                self.assertTrue(r_ult1["ok"])
+                self.assertEqual((r_ult1["slot"], r_ult1["port"]), ("ultra-slot-01", 18092))
+                pathlib.Path(tmpdir, "want", "ultra-slot-01").write_text("", encoding="utf-8")
+
+                r_ult_ka = tg_bot.launch_slot_task("secondary_ultra", "v6e1", "keepalive_only", profile=prof)
+                self.assertTrue(r_ult_ka["ok"])
+                self.assertEqual((r_ult_ka["slot"], r_ult_ka["port"]), ("ultra-slot-02", 0))
+
+
+    def test_sniper_race_winner_tiebreak_self_destruct_sibling_skip_and_quota_exit_75(self) -> None:
+        import shutil
+        import subprocess as sp
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        snipe_sh = os.path.join(repo_root, "scripts", "snipe.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _write_two_account_fixture(os.path.join(tmpdir, "profiles.json"))
+            for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/races"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            mock_mcp = os.path.join(tmpdir, "mock_mcp.sh")
+            del_log = os.path.join(tmpdir, "deletes.log")
+            pathlib.Path(mock_mcp).write_text(
+                "\n".join([
+                    "#!/bin/bash",
+                    "ACCT=$1; TOOL=$2; ARGS=${3:-}; MODE=${MOCK_MODE:-race_win}",
+                    'if [ "$TOOL" = "list_runtimes" ]; then',
+                    '  if [ "$MODE" = "sibling_quota" ]; then',
+                    '    echo \'{"runtimes":[{"name":"runtimes/rt-sib-g4","runtimeSpec":{"variant":"VARIANT_GPU","accelerator":"G4","shape":"SHAPE_STANDARD"}}]}\'',
+                    '  else echo \'{"runtimes":[]}\'; fi; exit 0; fi',
+                    'if [ "$TOOL" = "create_runtime" ]; then',
+                    '  if [ "$MODE" = "race_win" ]; then',
+                    '    if [ "$ACCT" = "secondary_ultra" ]; then echo \'{"name":"runtimes/rt-v6e-win"}\'; exit 0; fi',
+                    '    sleep 1.2; echo "Precondition check failed" >&2; exit 1',
+                    '  elif [ "$MODE" = "tie_break" ]; then',
+                    '    sleep 0.2; echo "{\\"name\\":\\"runtimes/rt-tie-${ACCT}\\"}"; exit 0',
+                    '  elif [ "$MODE" = "sibling_quota" ]; then',
+                    '    echo "ToolError: FAILED_PRECONDITION: You already have too many active runtimes" >&2; exit 1',
+                    '  fi; fi',
+                    f'if [ "$TOOL" = "delete_runtime" ]; then echo "$ACCT $ARGS" >> {del_log!r}; exit 0; fi',
+                    "exit 0",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(mock_mcp, 0o755)
+            b_env = dict(os.environ, KA_DIR=tmpdir, MCP_ACCT_BIN=mock_mcp, SNIPE_INTERVAL="1", DISABLE_SYSTEMD_STOP="1", DISABLE_SYSTEMD_RUN="1", RACE_REAPER_DELAYS="0")
+
+            for sl, ac, tr, pr in (("pro-slot-01", "primary_pro", "Pro", "ultra-slot-01"), ("ultra-slot-01", "secondary_ultra", "Ultra", "pro-slot-01")):
+                pathlib.Path(tmpdir, "state", "tasks", f"{sl}.json").write_text(json.dumps({
+                    "slot": sl, "profile_id": "hooked-l4", "account": ac, "tier": tr, "spec_id": "v6e1",
+                    "spec_label": "TPU-v6e1", "variant": "VARIANT_TPU", "accelerator": "V6E1", "shape": "SHAPE_STANDARD",
+                    "supports_deploy": False, "deploy_mode": "keepalive_only", "local_port": 0, "race_id": "race-a", "race_peers": [pr],
+                }), encoding="utf-8")
+            p1 = sp.Popen(["bash", snipe_sh, "--slot", "pro-slot-01"], env=dict(b_env, MOCK_MODE="race_win"))
+            p2 = sp.Popen(["bash", snipe_sh, "--slot", "ultra-slot-01"], env=dict(b_env, MOCK_MODE="race_win"))
+            self.assertEqual(p2.wait(timeout=10), 0)
+            self.assertEqual(p1.wait(timeout=10), 0)
+            self.assertEqual(pathlib.Path(tmpdir, "bound", "ultra-slot-01").read_text(encoding="utf-8").strip(), "runtimes/rt-v6e-win")
+            self.assertFalse(os.path.exists(os.path.join(tmpdir, "bound", "pro-slot-01")))
+            self.assertEqual(pathlib.Path(tmpdir, "state", "tg_bot_account").read_text(encoding="utf-8").strip(), "secondary_ultra")
+
+            for fn in ("want/ultra-slot-01", "bound/ultra-slot-01"):
+                os.unlink(os.path.join(tmpdir, fn))
+            for sl, ac, tr, pr in (("pro-slot-01", "primary_pro", "Pro", "ultra-slot-01"), ("ultra-slot-01", "secondary_ultra", "Ultra", "pro-slot-01")):
+                pathlib.Path(tmpdir, "state", "tasks", f"{sl}.json").write_text(json.dumps({
+                    "slot": sl, "profile_id": "hooked-l4", "account": ac, "tier": tr, "spec_id": "t4",
+                    "spec_label": "T4", "variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD",
+                    "supports_deploy": False, "deploy_mode": "keepalive_only", "local_port": 0, "race_id": "race-tie", "race_peers": [pr],
+                }), encoding="utf-8")
+            t1 = sp.Popen(["bash", snipe_sh, "--slot", "pro-slot-01"], env=dict(b_env, MOCK_MODE="tie_break"))
+            t2 = sp.Popen(["bash", snipe_sh, "--slot", "ultra-slot-01"], env=dict(b_env, MOCK_MODE="tie_break"))
+            self.assertEqual(t1.wait(timeout=10), 0)
+            self.assertEqual(t2.wait(timeout=10), 0)
+            self.assertEqual(len(os.listdir(os.path.join(tmpdir, "bound"))), 1)
+            dels = pathlib.Path(del_log).read_text(encoding="utf-8").strip().splitlines()
+            self.assertEqual(len(dels), 1)
+
+            pathlib.Path(tmpdir, "bound", "ultra-slot-01").write_text("runtimes/rt-sib-g4\n", encoding="utf-8")
+            pathlib.Path(tmpdir, "state", "tasks", "ultra-slot-02.json").write_text(json.dumps({
+                "slot": "ultra-slot-02", "profile_id": "hooked-l4", "account": "secondary_ultra", "tier": "Ultra",
+                "spec_id": "g4", "spec_label": "G4", "variant": "VARIANT_GPU", "accelerator": "G4",
+                "shape": "SHAPE_STANDARD", "supports_deploy": True, "deploy_mode": "deploy", "local_port": 18091,
+            }), encoding="utf-8")
+            q_proc = sp.run(["bash", snipe_sh, "--slot", "ultra-slot-02"], env=dict(b_env, MOCK_MODE="sibling_quota"))
+            self.assertEqual(q_proc.returncode, 75)
+            self.assertEqual(json.loads(pathlib.Path(tmpdir, "state", "tasks", "ultra-slot-02.json").read_text(encoding="utf-8"))["status"], "quota_capped")
+
+
+    def test_multi_slot_concurrent_hw_cards_and_tagged_logs_merge(self) -> None:
+        import shutil
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _write_two_account_fixture(os.path.join(tmpdir, "profiles.json"))
+            for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01", "state/ultra-slot-02"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            pathlib.Path(tmpdir, "bound", "pro-slot-01").write_text("runtimes/r-l4", encoding="utf-8")
+            pathlib.Path(tmpdir, "want", "pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmpdir, "state", "pro-slot-01", "mcp_session").write_text("runtimes/r-l4/sessions/pro-slot-01", encoding="utf-8")
+            pathlib.Path(tmpdir, "bound", "ultra-slot-02").write_text("runtimes/r-tpu", encoding="utf-8")
+            pathlib.Path(tmpdir, "want", "ultra-slot-02").write_text("", encoding="utf-8")
+            pathlib.Path(tmpdir, "state", "ultra-slot-02", "mcp_session").write_text("runtimes/r-tpu/sessions/ultra-slot-02", encoding="utf-8")
+
+            gpu_payload = json.dumps({
+                "gpu": [{"name": "NVIDIA L4", "temp": "36", "pstate": "P0", "util": "22", "mem_used": "9000", "mem_total": "23028", "mem_free": "14028", "power": "30.1", "power_limit": "72.0"}],
+                "mem": {"total": "52Gi", "used": "10Gi", "free": "2Gi", "cache": "40Gi", "avail": "41Gi"},
+                "disk": {"size": "236G", "used": "50G", "avail": "186G", "pct": "21%"},
+                "cpu": {"cores": 12, "load1": "0.85"}, "has_tpu": False, "gpu_rc": 0,
+            })
+            tpu_payload = json.dumps({
+                "gpu": [], "mem": {"total": "172Gi", "used": "6Gi", "free": "160Gi", "cache": "6Gi", "avail": "165Gi"},
+                "disk": {"size": "225G", "used": "25G", "avail": "200G", "pct": "11%"},
+                "cpu": {"cores": 44, "load1": "0.42"}, "has_tpu": True, "gpu_rc": 127,
+            })
+
+            def fake_mcp_factory(timeout=25.0, token_file=None, quota_project=None):
+                m = mock.Mock()
+                out_str = tpu_payload if quota_project == "proj-ultra-222" else gpu_payload
+                m.call.return_value = {"stdout": tg_bot.HW_STAT_MARKER + out_str + "\n", "executionError": None}
+                return m
+
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(True, "ok")),
+                mock.patch.object(tg_bot, "_load_colab_mcp", side_effect=fake_mcp_factory),
+            ):
+                tg_bot.write_slot_task("pro-slot-01", {"slot": "pro-slot-01", "account": "primary_pro", "tier": "Pro", "spec_id": "l4", "spec_label": "L4", "deploy_mode": "deploy", "local_port": 18090, "status": "online", "runtime_name": "runtimes/r-l4"})
+                tg_bot.write_slot_task("ultra-slot-02", {"slot": "ultra-slot-02", "account": "secondary_ultra", "tier": "Ultra", "spec_id": "v6e1", "spec_label": "TPU-v6e1", "deploy_mode": "keepalive_only", "local_port": 0, "status": "online", "runtime_name": "runtimes/r-tpu"})
+                prof = tg_bot.get_active_profile()[1]
+                all_hw = tg_bot.fetch_all_hw_stats(prof)
+                hw_html = tg_bot.build_hw_text(prof, all_hw)
+                self.assertIn("多槽位硬件占用（在线 2 张）", hw_html)
+                self.assertIn("[pro-slot-01] Pro · L4 · :18090", hw_html)
+                self.assertIn("NVIDIA L4", hw_html)
+                self.assertIn("[ultra-slot-02] Ultra · TPU-v6e1 · 纯保活", hw_html)
+                self.assertIn("TPU 运行时", hw_html)
+                self.assertIn("44 核 · 1m 负载 0.42", hw_html)
+
+                pathlib.Path(tmpdir, "logs", "sniper_pro-slot-01.log").write_text("\n".join([
+                    "[2026-12-10 21:00:01 CST] [pro-slot-01] attempt=1 create_runtime L4 failed (rc=1): Precondition",
+                    "[2026-12-10 21:00:16 CST] [pro-slot-01] attempt=2 create_runtime L4 failed (rc=1): Precondition",
+                    "[2026-12-10 21:00:31 CST] [pro-slot-01] attempt=3 ACQUIRED L4 runtime: runtimes/r-l4",
+                ]) + "\n", encoding="utf-8")
+                pathlib.Path(tmpdir, "logs", "sniper_ultra-slot-02.log").write_text("\n".join([
+                    "[2026-12-10 21:00:10 CST] [ultra-slot-02] RACE_WINNER=secondary_ultra/Ultra acquired TPU-v6e1: runtimes/r-tpu",
+                    "[2026-12-10 21:00:11 CST] [ultra-slot-02] keepalive-only runtime ready (TPU-v6e1); skipping model deploy",
+                ]) + "\n", encoding="utf-8")
+                tl_html = tg_bot.build_timeline_text(prof)
+                self.assertIn("[pro-slot-01] ⏳ 抢卡尝试 2 次（暂缺卡）", tl_html)
+                self.assertIn("[pro-slot-01] ✅ 抢到显卡，接入保活", tl_html)
+                self.assertIn("[ultra-slot-02] 🏆 竞速胜出（secondary_ultra/Ultra）", tl_html)
+                self.assertIn("[ultra-slot-02] 🟢 纯保活实例就绪（TPU-v6e1）", tl_html)
+
+
+    def test_same_account_single_slot_down_protects_siblings_vs_execute_all_down(self) -> None:
+        import shutil
+        import time as time_mod
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _write_two_account_fixture(os.path.join(tmpdir, "profiles.json"))
+            for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/ultra-slot-02"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            pathlib.Path(tmpdir, "bound", "ultra-slot-01").write_text("runtimes/rt-ult-keep", encoding="utf-8")
+            pathlib.Path(tmpdir, "want", "ultra-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmpdir, "bound", "pro-slot-01").write_text("runtimes/rt-pro-keep", encoding="utf-8")
+            pathlib.Path(tmpdir, "want", "pro-slot-01").write_text("", encoding="utf-8")
+            inf_u2 = pathlib.Path(tmpdir, "state", "ultra-slot-02", "create-inflight")
+            snap_u2 = f"{int(time_mod.time())} secondary_ultra req-u2 VARIANT_GPU L4"
+            inf_u2.write_text(snap_u2 + "\n", encoding="utf-8")
+
+            del_calls: list[tuple[str, str]] = []
+            cleaned_ports: list[int] = []
+
+            def track_cmd(cmd: list[str], env=None, timeout: int = 30) -> tuple[int, str]:
+                if "delete_runtime" in cmd:
+                    del_calls.append((cmd[1], cmd[3]))
+                return 0, "{}"
+
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "INFLIGHT_RESWEEP_DELAYS", (0.0,)),
+                mock.patch.object(tg_bot, "INFLIGHT_REAPER_POLL_SEC", 0.0),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(True, "ok")),
+                mock.patch.object(tg_bot, "cleanup_relay_port", side_effect=lambda pt: cleaned_ports.append(pt) or []),
+                mock.patch.object(tg_bot, "run_cmd", side_effect=track_cmd),
+                mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "95.0"}),
+                mock.patch.object(
+                    tg_bot, "list_account_runtimes",
+                    side_effect=[
+                        (True, [{"name": "runtimes/rt-ult-keep"}], ""),
+                        (True, [{"name": "runtimes/rt-ult-keep"}], ""),
+                        (True, [{"name": "runtimes/rt-ult-keep"}, {"name": "runtimes/rt-ult-late"}], ""),
+                    ],
+                ),
+            ):
+                tg_bot.write_slot_task("ultra-slot-01", {"slot": "ultra-slot-01", "account": "secondary_ultra", "tier": "Ultra", "spec_label": "G4", "local_port": 18090, "status": "online", "runtime_name": "runtimes/rt-ult-keep"})
+                tg_bot.write_slot_task("ultra-slot-02", {"slot": "ultra-slot-02", "account": "secondary_ultra", "tier": "Ultra", "spec_label": "L4", "local_port": 18091, "status": "sniping"})
+                tg_bot.write_slot_task("pro-slot-01", {"slot": "pro-slot-01", "account": "primary_pro", "tier": "Pro", "spec_label": "L4", "local_port": 18092, "status": "online", "runtime_name": "runtimes/rt-pro-keep"})
+                prof = tg_bot.get_active_profile()[1]
+
+                tg_bot.execute_slot_down("ultra-slot-02", profile=prof)
+                self.assertEqual(cleaned_ports, [18091])
+                self.assertEqual(del_calls, [])
+                self.assertTrue(os.path.isfile(os.path.join(tmpdir, "bound", "ultra-slot-01")))
+                self.assertTrue(inf_u2.exists())
+
+                out = tg_bot._run_inflight_reaper_once("secondary_ultra", "ultra-slot-02", prof, expected_inflight=snap_u2)
+                self.assertEqual(out, "done")
+                self.assertEqual(len(del_calls), 1)
+                self.assertIn("rt-ult-late", del_calls[0][1])
+                self.assertNotIn("rt-ult-keep", del_calls[0][1])
+                self.assertTrue(os.path.isfile(os.path.join(tmpdir, "bound", "ultra-slot-01")))
+
+            del_calls.clear()
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "cleanup_relay_port", return_value=[]),
+                mock.patch.object(tg_bot, "run_cmd", side_effect=track_cmd),
+                mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "94.0"}),
+                mock.patch.object(
+                    tg_bot, "list_account_runtimes",
+                    side_effect=lambda a, *_: (True, [{"name": "runtimes/rt-pro-keep"}] if a == "primary_pro" else [{"name": "runtimes/rt-ult-keep"}], ""),
+                ),
+            ):
+                _, desc_all, warns_all = tg_bot.execute_all_down(profile=prof)
+                self.assertEqual(warns_all, [])
+                self.assertIn("rt-pro-kee", desc_all)
+                self.assertIn("rt-ult-kee", desc_all)
+                self.assertEqual(len(del_calls), 2)
+                self.assertFalse(os.path.exists(os.path.join(tmpdir, "bound", "ultra-slot-01")))
+                self.assertFalse(os.path.exists(os.path.join(tmpdir, "bound", "pro-slot-01")))
+
+
+    def test_gate_c_cross_account_port_isolation_and_secondary_slot_busy_guard(self) -> None:
+        import shutil
+        import subprocess as sp
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _write_two_account_fixture(os.path.join(tmpdir, "profiles.json"))
+            for sub in ("want", "bound", "dead", "logs", "state/tasks"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            pathlib.Path(tmpdir, "want", "ultra-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmpdir, "bound", "ultra-slot-01").write_text("runtimes/r-ult-18090", encoding="utf-8")
+            cleaned_ports: list[int] = []
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "check_health", side_effect=lambda pt, timeout=3.0: (pt == 18090, "ok")),
+                mock.patch.object(tg_bot, "list_account_runtimes", side_effect=lambda a, *_: (True, [] if a == "primary_pro" else [{"name": "runtimes/r-ult-18090"}], "")),
+                mock.patch.object(tg_bot, "cleanup_relay_port", side_effect=lambda pt: cleaned_ports.append(pt) or []),
+            ):
+                tg_bot.write_slot_task("ultra-slot-01", {
+                    "slot": "ultra-slot-01", "account": "secondary_ultra", "tier": "Ultra",
+                    "spec_label": "L4", "deploy_mode": "deploy", "local_port": 18090,
+                    "status": "online", "runtime_name": "runtimes/r-ult-18090",
+                })
+                pro_prof = tg_bot.get_active_profile()[1]
+                busy_pro = tg_bot.check_account_busy(pro_prof)
+                self.assertFalse(busy_pro["busy"])
+                self.assertFalse(busy_pro["health_ok"])
+                new_prof, _, _ = tg_bot._perform_idle_account_switch(pro_prof, "secondary_ultra")
+                self.assertEqual(new_prof["account"], "secondary_ultra")
+                self.assertNotIn(18090, cleaned_ports)
+
+            cleaned_ports.clear()
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "systemctl_is_active", side_effect=lambda u: "active" if "pro-slot-02" in u else "inactive"),
+                mock.patch.object(tg_bot, "check_health", side_effect=lambda pt, timeout=3.0: (pt == 18090, "ok")),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+            ):
+                tg_bot.set_active_account("primary_pro")
+                tg_bot.write_slot_task("pro-slot-02", {
+                    "slot": "pro-slot-02", "account": "primary_pro", "tier": "Pro",
+                    "spec_label": "L4", "deploy_mode": "deploy", "local_port": 18091, "status": "sniping",
+                })
+                pro_prof2 = tg_bot.get_active_profile()[1]
+                self.assertTrue(tg_bot.check_account_busy(pro_prof2)["busy"])
+
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "check_health", side_effect=lambda pt, timeout=3.0: (pt == 18090, "ok")),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+                mock.patch.object(tg_bot, "run_cmd", return_value=(0, "")),
+                mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "88.0"}),
+                mock.patch.object(tg_bot, "cleanup_relay_port", side_effect=lambda pt: cleaned_ports.append(pt) or []),
+            ):
+                ok_ho, ho_prof, _, _ = tg_bot.execute_account_handover("secondary_ultra", auto_up=False)
+                self.assertTrue(ok_ho)
+                self.assertEqual(ho_prof["account"], "secondary_ultra")
+                self.assertEqual(cleaned_ports, [18091])
+
+            pathlib.Path(tmpdir, "want", "team.alpha_1-02").write_text("", encoding="utf-8")
+            pathlib.Path(tmpdir, "want", "bad..slot-01").write_text("", encoding="utf-8")
+            ka_sh = os.path.join(repo_root, "keepalive.sh")
+            probe_cmd = (
+                f"KA='{tmpdir}'; BASE_MACHINES='pro-slot-01 ultra-slot-01'; "
+                "eval \"$(sed -n '/^declare -A FAILS/,/^discover_machines$/p' '" + ka_sh + "' | sed '$d')\"; "
+                "discover_machines; echo M=$MACHINES"
+            )
+            m_out = sp.check_output(["bash", "-c", probe_cmd], text=True)
+            self.assertIn("team.alpha_1-02", m_out)
+            self.assertNotIn("bad..slot-01", m_out)
+
+
+    def test_gate_c_protective_stop_zombie_freedom_deploy_failed_port_guard_and_hw_html_budget(self) -> None:
+        import shutil
+        import subprocess as sp
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        ka_sh = os.path.join(repo_root, "keepalive.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _write_two_account_fixture(os.path.join(tmpdir, "profiles.json"))
+            for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            pathlib.Path(tmpdir, "want", "pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmpdir, "bound", "pro-slot-01").write_text("runtimes/r-low-cu", encoding="utf-8")
+            pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").write_text(json.dumps({
+                "slot": "pro-slot-01", "account": "primary_pro", "status": "online", "local_port": 18090, "runtime_name": "runtimes/r-low-cu"
+            }), encoding="utf-8")
+
+            pstop_cmd = (
+                f"KA='{tmpdir}'; D='{tmpdir}'; KA_STOP_CMD='true'; LOG='{tmpdir}/ka.log'; TG_NOTIFY=/bin/true; "
+                "log(){ echo \"$*\" >> \"$LOG\"; }; notify_tg(){ :; }; gate_stop_identity(){ return 0; }; do_stop_machine(){ return 0; }; "
+                "M='pro-slot-01'; M_ACCT='primary_pro'; M_WANT=\"$KA/want/$M\"; M_BOUND=\"$KA/bound/$M\"; "
+                "M_STATE=\"$KA/state/$M\"; M_STOP_PENDING=\"$M_STATE/stop-pending\"; M_IDENTITY_ALERT=\"$M_STATE/identity-alert\"; "
+                "eval \"$(sed -n '/^protective_stop_machine()/,/^echo \\$\\$ > /p' '" + ka_sh + "' | sed '$d')\"; "
+                "protective_stop_machine 'CU 3.0 < 5'"
+            )
+            sp.check_call(["bash", "-c", pstop_cmd])
+            self.assertFalse(os.path.exists(os.path.join(tmpdir, "want", "pro-slot-01")))
+            self.assertFalse(os.path.exists(os.path.join(tmpdir, "bound", "pro-slot-01")))
+            t_after = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+            self.assertEqual(t_after["status"], "stopped")
+            self.assertEqual(t_after["last_error"], "protective_stop_low_cu")
+
+            for idx in range(1, 5):
+                sl = f"pro-slot-0{idx}"
+                pathlib.Path(tmpdir, "bound", sl).write_text(f"runtimes/r-stale-{idx}", encoding="utf-8")
+                pathlib.Path(tmpdir, "state", "tasks", f"{sl}.json").write_text(
+                    json.dumps({"slot": sl, "account": "primary_pro", "status": "online", "local_port": 18089 + idx}),
+                    encoding="utf-8",
+                )
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "_get_listening_ports", return_value=set()),
+            ):
+                self.assertEqual(tg_bot.allocate_slot_for_account("primary_pro"), "pro-slot-01")
+                self.assertEqual(tg_bot.allocate_local_port("deploy"), 18090)
+
+                tg_bot.write_slot_task("pro-slot-01", {"slot": "pro-slot-01", "account": "primary_pro", "status": "deploy_failed", "local_port": 18090})
+                with mock.patch.object(tg_bot, "systemctl_is_active", side_effect=lambda u: "activating" if "pro-slot-01" in u else "inactive"):
+                    self.assertIn(18090, tg_bot._collect_claimed_ports())
+                    self.assertEqual(tg_bot.allocate_local_port("deploy"), 18091)
+
+        one_st = {
+            "ok": True,
+            "gpu": [{"name": "NVIDIA RTX Pro 6000 <Blackwell>", "temp": "41", "pstate": "P0", "util": "88", "mem_used": "64120", "mem_total": "97887", "mem_free": "33767", "power": "265.4", "power_limit": "300.0"}],
+            "mem": {"total": "172Gi", "used": "48Gi", "free": "10Gi", "cache": "114Gi", "avail": "120Gi"},
+            "disk": {"size": "236G", "used": "98G", "avail": "138G", "pct": "42%"},
+            "cpu": {"cores": 24, "load1": "3.14"},
+        }
+        many_slots = [
+            {"slot": f"ultra-slot-{i:02d}", "tier": "Ultra", "spec_short": "G4", "local_port": 18090 + (i % 8), "stats": one_st}
+            for i in range(1, 13)
+        ]
+        hw_12 = tg_bot.build_hw_text({"name": "Hooked-Workload"}, {"ok": True, "slots": many_slots, "sampled_at": "23:55:00"})
+        self.assertLessEqual(len(hw_12), tg_bot.MAX_MSG_LEN)
+        self.assertIn("个在线槽位已折叠</i>", hw_12)
+        for tag in ("b", "code", "i"):
+            self.assertEqual(hw_12.count(f"<{tag}>"), hw_12.count(f"</{tag}>"), f"unbalanced <{tag}>")
+
+
+    def test_gate_c_same_account_bound_claim_lock_and_reaper_post_list_toctou(self) -> None:
+        import shutil
+        import subprocess as sp
+        import time as time_mod
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        snipe_sh = os.path.join(repo_root, "scripts", "snipe.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _write_two_account_fixture(os.path.join(tmpdir, "profiles.json"))
+            for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/races", "state/ultra-slot-01"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            mock_mcp = os.path.join(tmpdir, "mock_mcp_gc.sh")
+            del_log = os.path.join(tmpdir, "deletes_gc.log")
+            order_log = os.path.join(tmpdir, "order_gc.log")
+            pathlib.Path(mock_mcp).write_text(
+                "\n".join([
+                    "#!/bin/bash",
+                    "ACCT=$1; TOOL=$2; ARGS=${3:-}; MODE=${MOCK_MODE:-dual_claim}",
+                    'if [ "$TOOL" = "list_runtimes" ]; then',
+                    '  if [ "$MODE" = "dual_claim" ]; then',
+                    '    echo \'{"runtimes":[{"name":"runtimes/rt-shared-t4","runtimeSpec":{"variant":"VARIANT_GPU","accelerator":"T4","shape":"SHAPE_STANDARD"}}]}\'',
+                    '  elif [ "$MODE" = "reaper_toctou" ]; then',
+                    '    if [ "$ACCT" = "secondary_ultra" ]; then',
+                    f'      echo "list_runtimes_entered" >> {order_log!r}',
+                    # Simulate sibling ultra-slot-02 binding rt-sib-new DURING the slow list_runtimes RPC!
+                    f'      printf "runtimes/rt-sib-new\\n" > {os.path.join(tmpdir, "bound", "ultra-slot-02")!r}',
+                    '      echo \'{"runtimes":[{"name":"runtimes/rt-sib-new"},{"name":"runtimes/rt-loser-orphan"}]}\'',
+                    '    else echo \'{"runtimes":[]}\'; fi',
+                    '  fi; exit 0; fi',
+                    'if [ "$TOOL" = "create_runtime" ]; then',
+                    '  if [ "$MODE" = "dual_claim" ]; then echo \'{"name":"runtimes/rt-created-2nd"}\'; exit 0; fi',
+                    '  echo \'{"name":"runtimes/rt-pro-win"}\'; exit 0; fi',
+                    f'if [ "$TOOL" = "delete_runtime" ]; then echo "$ACCT $ARGS" >> {del_log!r}; exit 0; fi',
+                    "exit 0",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(mock_mcp, 0o755)
+            b_env = dict(os.environ, KA_DIR=tmpdir, MCP_ACCT_BIN=mock_mcp, SNIPE_INTERVAL="1", DISABLE_SYSTEMD_STOP="1", DISABLE_SYSTEMD_RUN="1")
+
+            # (a) Same-account dual slots simultaneously see uncommitted rt-shared-t4 -> bound_claim.lock ensures 0 double-bind
+            for sl in ("ultra-slot-01", "ultra-slot-02"):
+                pathlib.Path(tmpdir, "state", "tasks", f"{sl}.json").write_text(json.dumps({
+                    "slot": sl, "profile_id": "hooked-l4", "account": "secondary_ultra", "tier": "Ultra",
+                    "spec_id": "t4", "spec_label": "T4", "variant": "VARIANT_GPU", "accelerator": "T4",
+                    "shape": "SHAPE_STANDARD", "supports_deploy": False, "deploy_mode": "keepalive_only", "local_port": 0,
+                }), encoding="utf-8")
+            c1 = sp.Popen(["bash", snipe_sh, "--slot", "ultra-slot-01"], env=dict(b_env, MOCK_MODE="dual_claim", SNIPE_PRE_CLAIM_SLEEP="0.25"))
+            c2 = sp.Popen(["bash", snipe_sh, "--slot", "ultra-slot-02"], env=dict(b_env, MOCK_MODE="dual_claim", SNIPE_PRE_CLAIM_SLEEP="0.25"))
+            self.assertEqual(c1.wait(timeout=12), 0)
+            self.assertEqual(c2.wait(timeout=12), 0)
+            b_u1 = pathlib.Path(tmpdir, "bound", "ultra-slot-01").read_text(encoding="utf-8").strip()
+            b_u2 = pathlib.Path(tmpdir, "bound", "ultra-slot-02").read_text(encoding="utf-8").strip()
+            self.assertNotEqual(b_u1, b_u2)
+            self.assertEqual({b_u1, b_u2}, {"runtimes/rt-shared-t4", "runtimes/rt-created-2nd"})
+
+            # (b) Winner stops peer FIRST, then reads create-inflight & runs reaper; post-list_runtimes TOCTOU spares sibling bound mid-RPC
+            for fn in ("want/ultra-slot-01", "want/ultra-slot-02", "bound/ultra-slot-01", "bound/ultra-slot-02"):
+                if os.path.exists(os.path.join(tmpdir, fn)):
+                    os.unlink(os.path.join(tmpdir, fn))
+            pathlib.Path(tmpdir, "state", "ultra-slot-01", "create-inflight").write_text(
+                f"{int(time_mod.time())} secondary_ultra req-peer-1 VARIANT_GPU T4\n", encoding="utf-8"
+            )
+            pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").write_text(json.dumps({
+                "slot": "pro-slot-01", "profile_id": "hooked-l4", "account": "primary_pro", "tier": "Pro",
+                "spec_id": "t4", "spec_label": "T4", "variant": "VARIANT_GPU", "accelerator": "T4",
+                "shape": "SHAPE_STANDARD", "supports_deploy": False, "deploy_mode": "keepalive_only",
+                "local_port": 0, "race_id": "race-toctou", "race_peers": ["ultra-slot-01"],
+            }), encoding="utf-8")
+            pathlib.Path(tmpdir, "state", "tasks", "ultra-slot-01.json").write_text(json.dumps({
+                "slot": "ultra-slot-01", "profile_id": "hooked-l4", "account": "secondary_ultra", "tier": "Ultra",
+                "spec_id": "t4", "spec_label": "T4", "status": "sniping", "race_id": "race-toctou",
+            }), encoding="utf-8")
+            stop_hook = f'echo "peer_stopped:$1" >> {order_log!r}'
+            w_proc = sp.run(
+                ["bash", snipe_sh, "--slot", "pro-slot-01"],
+                env=dict(b_env, MOCK_MODE="reaper_toctou", RACE_REAPER_DELAYS="0", SNIPE_RUN_REAPER_SYNC="1", SNIPE_PEER_STOP_CMD=stop_hook),
+            )
+            self.assertEqual(w_proc.returncode, 0)
+            ord_lines = pathlib.Path(order_log).read_text(encoding="utf-8").splitlines()
+            self.assertEqual(ord_lines[0], "peer_stopped:ultra-slot-01")
+            self.assertEqual(ord_lines[1], "list_runtimes_entered")
+            dels = pathlib.Path(del_log).read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(dels), 1)
+            self.assertIn("rt-loser-orphan", dels[0])
+            self.assertNotIn("rt-sib-new", dels[0])
+            self.assertEqual(pathlib.Path(tmpdir, "bound", "ultra-slot-02").read_text(encoding="utf-8").strip(), "runtimes/rt-sib-new")
+
+
+    def test_gate_c_r2_python_reaper_post_list_lock_and_race_existing_rt_no_fratricide(self) -> None:
+        import shutil
+        import subprocess as sp
+        import time as time_mod
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        snipe_sh = os.path.join(repo_root, "scripts", "snipe.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _write_two_account_fixture(os.path.join(tmpdir, "profiles.json"))
+            for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/races", "state/ultra-slot-01", "state/ultra-slot-02"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+
+            inf_u2 = f"{int(time_mod.time())} secondary_ultra req-u2 VARIANT_GPU L4"
+            pathlib.Path(tmpdir, "state", "ultra-slot-02", "create-inflight").write_text(inf_u2 + "\n", encoding="utf-8")
+            pathlib.Path(tmpdir, "state", "tasks", "ultra-slot-02.json").write_text(
+                json.dumps({"slot": "ultra-slot-02", "account": "secondary_ultra", "status": "sniping", "spec_label": "L4", "local_port": 0}),
+                encoding="utf-8",
+            )
+            del_calls_1a: list[str] = []
+
+            def fake_list_1a(acct: str, token: str = "", chat_id: str = ""):
+                pathlib.Path(tmpdir, "bound", "ultra-slot-01").write_text("runtimes/rt-sib-just-landed\n", encoding="utf-8")
+                return True, [{"name": "runtimes/rt-sib-just-landed"}], ""
+
+            def fake_cmd_1a(cmd, timeout=60):
+                if len(cmd) >= 4 and cmd[2] == "delete_runtime":
+                    del_calls_1a.append(cmd[3])
+                return 0, ""
+
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "INFLIGHT_RESWEEP_DELAYS", ()),
+                mock.patch.object(tg_bot, "INFLIGHT_REAPER_POLL_SEC", 0),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "list_account_runtimes", side_effect=fake_list_1a),
+                mock.patch.object(tg_bot, "run_cmd", side_effect=fake_cmd_1a),
+            ):
+                prof = tg_bot.load_profiles_config()[1]["hooked-l4"]
+                msg, _, warns = tg_bot.execute_slot_down("ultra-slot-02", profile=prof)
+                self.assertEqual(warns, [])
+                self.assertIn("已关停槽位", msg)
+                self.assertEqual(del_calls_1a, [])
+                self.assertTrue(os.path.isfile(os.path.join(tmpdir, "state", "ultra-slot-02", "create-inflight")))
+
+            os.unlink(os.path.join(tmpdir, "bound", "ultra-slot-01"))
+            del_calls_1b: list[str] = []
+            orig_collect = tg_bot.collect_protected_runtimes
+            collect_n = {"n": 0}
+
+            def hooked_collect(exclude_slot: str = ""):
+                collect_n["n"] += 1
+                if collect_n["n"] == 3:
+                    pathlib.Path(tmpdir, "bound", "ultra-slot-01").write_text("runtimes/rt-late-sibling\n", encoding="utf-8")
+                return orig_collect(exclude_slot=exclude_slot)
+
+            def fake_cmd_1b(cmd, timeout=60):
+                if len(cmd) >= 4 and cmd[2] == "delete_runtime":
+                    del_calls_1b.append(json.loads(cmd[3])["name"])
+                return 0, ""
+
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(
+                    tg_bot, "list_account_runtimes",
+                    return_value=(True, [{"name": "runtimes/rt-late-sibling"}, {"name": "runtimes/rt-u2-orphan"}], ""),
+                ),
+                mock.patch.object(tg_bot, "collect_protected_runtimes", side_effect=hooked_collect),
+                mock.patch.object(tg_bot, "run_cmd", side_effect=fake_cmd_1b),
+            ):
+                out_1b = tg_bot._run_inflight_reaper_once("secondary_ultra", "ultra-slot-02", prof, expected_inflight=inf_u2)
+                self.assertEqual(out_1b, "done")
+                self.assertEqual(del_calls_1b, ["runtimes/rt-u2-orphan"])
+
+            os.unlink(os.path.join(tmpdir, "bound", "ultra-slot-01"))
+            mock_mcp = os.path.join(tmpdir, "mock_mcp_r2.sh")
+            del_log = os.path.join(tmpdir, "del_r2.log")
+            create_cnt = os.path.join(tmpdir, "create_cnt.txt")
+            pathlib.Path(mock_mcp).write_text(
+                "\n".join([
+                    "#!/bin/bash",
+                    "ACCT=$1; TOOL=$2; ARGS=${3:-}; MODE=${MOCK_MODE:-2a}",
+                    'if [ "$TOOL" = "list_runtimes" ]; then',
+                    '  if [ "$MODE" = "2a" ]; then',
+                    '    echo \'{"runtimes":[{"name":"runtimes/rt-u1-inflight","runtimeSpec":{"variant":"VARIANT_GPU","accelerator":"T4","shape":"SHAPE_STANDARD"}}]}\'',
+                    '  elif [ "$MODE" = "2b" ]; then',
+                    f'    printf "pro-slot-01\\n" > {os.path.join(tmpdir, "state", "races", "race-frat-b.winner")!r}',
+                    '    echo \'{"runtimes":[{"name":"runtimes/rt-preexisting-t4","runtimeSpec":{"variant":"VARIANT_GPU","accelerator":"T4","shape":"SHAPE_STANDARD"}}]}\'',
+                    '  else echo \'{"runtimes":[]}\'; fi; exit 0; fi',
+                    'if [ "$TOOL" = "create_runtime" ]; then',
+                    '  if [ "$MODE" = "2a" ]; then',
+                    f'    printf "pro-slot-01\\n" > {os.path.join(tmpdir, "state", "races", "race-frat-a.winner")!r}',
+                    '    echo \'{"name":"runtimes/rt-u2-self"}\'; exit 0; fi',
+                    '  if [ "$MODE" = "2c" ]; then',
+                    f'    N=$(cat {create_cnt!r} 2>/dev/null || echo 0); N=$((N + 1)); echo "$N" > {create_cnt!r}',
+                    '    if [ "$N" -eq 1 ]; then',
+                    f'      printf "runtimes/rt-stolen\\n" > {os.path.join(tmpdir, "bound", "ultra-slot-01")!r}',
+                    '      echo \'{"name":"runtimes/rt-stolen"}\'; exit 0; fi',
+                    '    echo \'{"name":"runtimes/rt-u2-retry-ok"}\'; exit 0; fi; fi',
+                    f'if [ "$TOOL" = "delete_runtime" ]; then echo "$ACCT $ARGS" >> {del_log!r}; exit 0; fi',
+                    "exit 0",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            os.chmod(mock_mcp, 0o755)
+            b_env = dict(os.environ, KA_DIR=tmpdir, MCP_ACCT_BIN=mock_mcp, SNIPE_INTERVAL="1", DISABLE_SYSTEMD_STOP="1", DISABLE_SYSTEMD_RUN="1")
+
+            pathlib.Path(tmpdir, "state", "ultra-slot-01", "create-inflight").write_text(
+                f"{int(time_mod.time())} secondary_ultra req-u1 VARIANT_GPU T4\n", encoding="utf-8"
+            )
+            base_u2 = {
+                "slot": "ultra-slot-02", "profile_id": "hooked-l4", "account": "secondary_ultra", "tier": "Ultra",
+                "spec_id": "t4", "spec_label": "T4", "variant": "VARIANT_GPU", "accelerator": "T4",
+                "shape": "SHAPE_STANDARD", "supports_deploy": False, "deploy_mode": "keepalive_only", "local_port": 0,
+            }
+            pathlib.Path(tmpdir, "state", "tasks", "ultra-slot-02.json").write_text(
+                json.dumps(dict(base_u2, race_id="race-frat-a", race_peers=["pro-slot-01"])), encoding="utf-8"
+            )
+            r_2a = sp.run(["bash", snipe_sh, "--slot", "ultra-slot-02"], env=dict(b_env, MOCK_MODE="2a"), capture_output=True, text=True, timeout=12)
+            self.assertEqual(r_2a.returncode, 0)
+            dels_2a = pathlib.Path(del_log).read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(dels_2a), 1)
+            self.assertIn("runtimes/rt-u2-self", dels_2a[0])
+            self.assertNotIn("rt-u1-inflight", dels_2a[0])
+
+            os.unlink(os.path.join(tmpdir, "state", "ultra-slot-01", "create-inflight"))
+            pathlib.Path(del_log).write_text("", encoding="utf-8")
+            pathlib.Path(tmpdir, "state", "tasks", "ultra-slot-02.json").write_text(
+                json.dumps(dict(base_u2, race_id="race-frat-b", race_peers=["pro-slot-01"])), encoding="utf-8"
+            )
+            r_2b = sp.run(["bash", snipe_sh, "--slot", "ultra-slot-02"], env=dict(b_env, MOCK_MODE="2b"), capture_output=True, text=True, timeout=12)
+            self.assertEqual(r_2b.returncode, 0)
+            self.assertIn("skipping delete_runtime for non-self-created runtime", r_2b.stdout)
+            self.assertEqual(pathlib.Path(del_log).read_text(encoding="utf-8").strip(), "")
+
+            pathlib.Path(tmpdir, "state", "tasks", "ultra-slot-02.json").write_text(json.dumps(base_u2), encoding="utf-8")
+            r_2c = sp.run(["bash", snipe_sh, "--slot", "ultra-slot-02"], env=dict(b_env, MOCK_MODE="2c"), capture_output=True, text=True, timeout=12)
+            self.assertEqual(r_2c.returncode, 0)
+            self.assertEqual(pathlib.Path(tmpdir, "bound", "ultra-slot-02").read_text(encoding="utf-8").strip(), "runtimes/rt-u2-retry-ok")
+
+
+    def test_zero_cu_estimates_clean_labels_and_single_or_same_tier_account_adaptation(self) -> None:
+        import subprocess as sp
+        import post_boot_hook
+
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        ka_sh = os.path.join(repo_root, "keepalive.sh")
+        snipe_sh = os.path.join(repo_root, "scripts", "snipe.sh")
+
+        self.assertEqual(tg_bot.DEFAULT_ACCOUNTS, {})
+        allowed_spec_keys = {"label", "short_label", "variant", "accelerator", "shape", "min_tier"}
+        ex_prof = json.loads(pathlib.Path(repo_root, "profiles.example.json").read_text(encoding="utf-8"))
+        for raw_sc in ex_prof["hardware_catalog"].values():
+            self.assertEqual(set(raw_sc.keys()), allowed_spec_keys)
+            self.assertNotIn("supports_deploy", raw_sc)
+        _fx_tmp3 = tempfile.TemporaryDirectory()
+        self.addCleanup(_fx_tmp3.cleanup)
+        fx_p3 = _write_two_account_fixture(os.path.join(_fx_tmp3.name, "profiles.json"))
+        raw_prof = json.loads(pathlib.Path(fx_p3).read_text(encoding="utf-8"))
+        _, cat = tg_bot.load_hardware_catalog(fx_p3)
+        self.assertEqual(
+            (cat["g4"]["label"], cat["h100"]["label"], cat["v6e1"]["label"], cat["v5e1"]["label"]),
+            ("NVIDIA G4 / RTX PRO 6000 (96GB)", "NVIDIA H100 (80GB)", "TPU v6e-1 (Trillium)", "TPU v5e-1"),
+        )
+        for sid, scfg in cat.items():
+            self.assertEqual(set(scfg.keys()), allowed_spec_keys | {"id"})
+            self.assertNotIn("supports_deploy", scfg)
+            if sid in ("h100", "v6e1", "v5e1"):
+                self.assertNotIn("High-RAM", scfg["label"])
+        sp_txt = tg_bot.build_specs_text(list(cat.keys()), cat, "l4", "Ultra")
+        sp_btns = " ".join(b["text"] for r in tg_bot.build_specs_markup(list(cat.keys()), cat, "l4")["inline_keyboard"] for b in r)
+        for banned in ("支持部署", "仅保活", "(部署)", "(保活)"):
+            self.assertNotIn(banned, sp_txt)
+            self.assertNotIn(banned, sp_btns)
+        self.assertIn("✅ <b>NVIDIA L4 (24GB)</b>\n", sp_txt)
+        self.assertIn("▫️ <b>TPU v6e-1 (Trillium)</b>\n", sp_txt)
+        self.assertIn("13.1/hr", tg_bot.format_cu_line("Pro", {"ok": True, "balance": "150", "rate": "13.1/hr"}))
+
+        pure_prof = {"id": "pure-ka", "name": "Pure Keepalive", "deploy_script": ""}
+        gen_prof = {"id": "gen-hook", "name": "Custom Task", "deploy_script": "/opt/hook.py", "compatible_specs": []}
+        hooked_prof = tg_bot.load_profiles_config(fx_p3)[1]["hooked-l4"]
+        for s_chk in ("l4", "t4", "v6e1", "cpu"):
+            self.assertFalse(tg_bot.profile_supports_spec_deploy(pure_prof, s_chk))
+            self.assertTrue(tg_bot.profile_supports_spec_deploy(gen_prof, s_chk))
+        self.assertTrue(tg_bot.profile_supports_spec_deploy(hooked_prof, "l4"))
+        self.assertFalse(tg_bot.profile_supports_spec_deploy(hooked_prof, "t4"))
+        self.assertFalse(tg_bot.profile_supports_spec_deploy(hooked_prof, "v6e1"))
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            custom_tok = os.path.join(tmpdir, "custom_creds", "alice_tok.json")
+            os.makedirs(os.path.dirname(custom_tok), exist_ok=True)
+            pathlib.Path(tmpdir, "state", "pro-slot-01", "account").write_text("old_pro\n", encoding="utf-8")
+            pathlib.Path(tmpdir, "state", "tasks", "bob_ultra-slot-01.json").write_text(json.dumps({"slot": "bob_ultra-slot-01", "account": "bob_ultra", "status": "stopped"}), encoding="utf-8")
+            pathlib.Path(tmpdir, "want", "gone_acct-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmpdir, "dead", "gone_acct-slot-01").write_text("1", encoding="utf-8")
+            pathlib.Path(tmpdir, "state", "tasks", "gone_acct-slot-01.json").write_text(json.dumps({"slot": "gone_acct-slot-01", "account": "gone_acct", "status": "dead"}), encoding="utf-8")
+
+            cfg_1p = {"default": "pure-ka", "hardware_catalog": raw_prof["hardware_catalog"], "accounts": {
+                "alice_pro": {"tier": "Pro", "slot_prefix": "pro-slot", "slot": "alice-main", "quota_project": "proj-alice", "token_file": custom_tok}
+            }, "profiles": {"pure-ka": {"name": "Pure Keepalive", "gpu": "L4"}, "gen-hook": {"name": "Custom Hook", "gpu": "T4", "deploy_script": "/opt/hook.py"}}}
+            p_path = os.path.join(tmpdir, "profiles.json")
+            pathlib.Path(p_path).write_text(json.dumps(cfg_1p, ensure_ascii=False), encoding="utf-8")
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir), mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "_get_listening_ports", return_value=set()),
+                mock.patch.object(tg_bot, "run_cmd", return_value=(0, "")),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+                mock.patch.object(tg_bot, "get_cu_usage", side_effect=lambda a, *_: {"ok": True, "balance": "88.5", "rate": "0/hr"}) as m_cu,
+            ):
+                def_a, accts = tg_bot.load_accounts_config()
+                self.assertEqual((def_a, list(accts.keys())), ("alice_pro", ["alice_pro"]))
+                self.assertEqual(tg_bot.account_of_slot("pro-slot-01", accts), "alice_pro")
+                self.assertEqual(tg_bot.account_slot_candidates("alice_pro", accts["alice_pro"])[0], "alice-main")
+                st_list = tg_bot.discover_slot_states()
+                self.assertEqual([(s["slot"], s["tier"]) for s in st_list], [("gone_acct-slot-01", "Custom")])
+                _, prof, all_p = tg_bot.get_active_profile()
+                panel = tg_bot.build_panel_text(prof)
+                self.assertEqual([c.args[0] for c in m_cu.call_args_list], ["alice_pro"])
+                self.assertIn("• Pro：<b>88.5 CU</b>", panel)
+                self.assertNotIn("Ultra", panel)
+                self.assertEqual([b["callback_data"] for r in tg_bot.build_launch_menu_markup(prof)["inline_keyboard"] for b in r], ["up", "ln_acct:alice_pro", "refresh"])
+                self.assertEqual(tg_bot.start_race_task(profile=prof)["status"], "single_account")
+                r1 = tg_bot.launch_slot_task("alice_pro", "l4", "deploy", profile=prof)
+                self.assertEqual((r1["slot"], r1["deploy_mode"], r1["port"]), ("alice-main", "keepalive_only", 0))
+                pathlib.Path(tmpdir, "want", "alice-main").write_text("", encoding="utf-8")
+                r_hook = tg_bot.launch_slot_task("alice_pro", "v6e1", "deploy", profile=all_p["gen-hook"])
+                self.assertEqual((r_hook["slot"], r_hook["deploy_mode"], r_hook["port"]), ("pro-slot-01", "deploy", 18090))
+
+            with mock.patch.object(post_boot_hook, "PROFILES_PATH", p_path), mock.patch.dict(os.environ, {"COLAB_ACCOUNT": ""}, clear=False):
+                self.assertEqual(post_boot_hook.parse_cli_args(["runtimes/r1"]).account, "alice_pro")
+            ka_out = sp.check_output(["bash", "-c", f"KA={tmpdir!r}; eval \"$(sed -n '/^load_base_machines()/,/^discover_machines$/p' {ka_sh!r} | sed '$d')\"; eval \"$(sed -n '/^cu_balance()/,/^}}/p' {ka_sh!r})\"; discover_machines; echo M=$MACHINES A=$(acct_of pro-slot-01) TF=$(token_file_of alice_pro) CU=$(cu_balance alice_pro)"], text=True)
+            self.assertIn("M=alice-main", ka_out)
+            self.assertIn(f"A=alice_pro TF={custom_tok} CU=", ka_out)
+            sn_pure = sp.check_output(["bash", snipe_sh, "--print-config"], env=dict(os.environ, KA_DIR=tmpdir), text=True)
+            self.assertIn("ACCT=alice_pro\nTIER=Pro\nSLOT=alice-main\nSPEC_ID=l4\nSPEC_LABEL=L4\nVARIANT=VARIANT_GPU\nGPU=L4\nSHAPE=SHAPE_STANDARD\nSUPPORTS_DEPLOY=0\nDEPLOY_MODE=keepalive_only\nLOCAL_PORT=0", sn_pure)
+            sn_hook = sp.check_output(["bash", snipe_sh, "--print-config"], env=dict(os.environ, KA_DIR=tmpdir, COLAB_PROFILE="gen-hook", COLAB_SPEC="t4"), text=True)
+            self.assertIn("SUPPORTS_DEPLOY=1\nDEPLOY_MODE=deploy\nLOCAL_PORT=18090", sn_hook)
+
+        # (2) Single Ultra, (3) Pro + Ultra, (4) Dual Pro sharing slot_prefix + dynamic each-1 spec, (5) Empty intersection anti-dead-loop
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for sub in ("want", "bound", "dead", "logs", "state/tasks"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            p_path = os.path.join(tmpdir, "profiles.json")
+            cfg_1u = dict(raw_prof)
+            cfg_1u.pop("default_account", None)
+            cfg_1u["accounts"] = {"bob_ultra": {"tier": "Ultra", "quota_project": "proj-bob"}}
+            pathlib.Path(p_path).write_text(json.dumps(cfg_1u, ensure_ascii=False), encoding="utf-8")
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir), mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+                mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "420.0", "rate": "0/hr"}),
+            ):
+                def_u, accts_u = tg_bot.load_accounts_config()
+                self.assertEqual((def_u, list(accts_u.keys())), ("bob_ultra", ["bob_ultra"]))
+                self.assertEqual(len(tg_bot.get_account_eligible_specs("bob_ultra", accts_u["bob_ultra"], cat)), 11)
+                p_txt_u = tg_bot.build_panel_text(tg_bot.get_active_profile()[1])
+                self.assertIn("• Ultra：<b>420.0 CU</b>", p_txt_u)
+                self.assertNotIn("• Pro：", p_txt_u)
+            sn_cfg = sp.check_output(["bash", snipe_sh, "--print-config"], env=dict(os.environ, KA_DIR=tmpdir), text=True)
+            self.assertIn("ACCT=bob_ultra\nTIER=Ultra\nSLOT=bob_ultra-slot-01", sn_cfg)
+
+            cfg_pu = dict(raw_prof, default_account="pro_u", accounts={
+                "pro_u": {"tier": "Pro", "quota_project": "p-pu1"},
+                "ult_u": {"tier": "Ultra", "quota_project": "p-pu2"},
+            })
+            pathlib.Path(p_path).write_text(json.dumps(cfg_pu, ensure_ascii=False), encoding="utf-8")
+            with mock.patch.object(tg_bot, "KA_DIR", tmpdir), mock.patch.object(tg_bot, "PROFILES_FILE", p_path):
+                _, ac_pu = tg_bot.load_accounts_config()
+                self.assertEqual(len(tg_bot.compute_visible_specs(list(ac_pu.keys()), ac_pu, cat)), 10)
+
+            cfg_2p = dict(raw_prof, accounts={
+                "pro_a": {"tier": "Pro", "slot_prefix": "pro-slot", "quota_project": "p-a"},
+                "pro_b": {"tier": "Pro", "slot_prefix": "pro-slot", "quota_project": "p-b"},
+            })
+            pathlib.Path(p_path).write_text(json.dumps(cfg_2p, ensure_ascii=False), encoding="utf-8")
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir), mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "_get_listening_ports", return_value=set()),
+                mock.patch.object(tg_bot, "run_cmd", return_value=(0, "")),
+            ):
+                _, ac_2p = tg_bot.load_accounts_config()
+                self.assertEqual((ac_2p["pro_a"]["slot"], ac_2p["pro_b"]["slot"]), ("pro-slot-01", "pro-slot-02"))
+                tg_bot.set_active_spec("v6e1")
+                _, prof_2p, _ = tg_bot.get_active_profile()
+                mk_2p = tg_bot.build_launch_menu_markup(prof_2p)["inline_keyboard"]
+                texts_2p = [b["text"] for r in mk_2p for b in r]
+                self.assertTrue(any("各抢 1 张 TPU-v6e1" in t for t in texts_2p))
+                self.assertTrue(any("Pro (pro_a)" in t for t in texts_2p) and any("Pro (pro_b)" in t for t in texts_2p))
+                race_2p = tg_bot.start_race_task("l4", profile=prof_2p)
+                self.assertEqual((race_2p["status"], race_2p["slots"]), ("ok", ["pro-slot-01", "pro-slot-02"]))
+                combo_2p = tg_bot.start_dual_l4_combo(profile=prof_2p, spec_id="l4")
+                self.assertEqual([x[1] for x in combo_2p["plan"]], ["pro-slot-01", "pro-slot-02"])
+
+                # Disjoint specs -> common == [] -> conflict card has ZERO ln_race buttons
+                pathlib.Path(tmpdir, "state", "runtime_specs_pro_a.json").write_text(json.dumps({"fetched_at": 9999999999, "eligible_specs": ["t4"]}), encoding="utf-8")
+                pathlib.Path(tmpdir, "state", "runtime_specs_pro_b.json").write_text(json.dumps({"fetched_at": 9999999999, "eligible_specs": ["v6e1"]}), encoding="utf-8")
+                no_common = tg_bot.start_race_task("t4", profile=prof_2p)
+                self.assertEqual(no_common["status"], "conflict_spec")
+                nc_cbs = [b["callback_data"] for r in no_common["markup"]["inline_keyboard"] for b in r]
+                self.assertFalse(any(cb.startswith("ln_race") for cb in nc_cbs))
+                self.assertIn("ln_acct:pro_a", nc_cbs)
+
+                # Probe 1: shared slot_prefix isolation when pro_b is online on pro-slot-02 while pro_a is idle
+                for fn in os.listdir(os.path.join(tmpdir, "want")):
+                    os.unlink(os.path.join(tmpdir, "want", fn))
+                for fn in os.listdir(os.path.join(tmpdir, "state", "tasks")):
+                    os.unlink(os.path.join(tmpdir, "state", "tasks", fn))
+                tg_bot.set_active_account("pro_a")
+                pathlib.Path(tmpdir, "want", "pro-slot-02").write_text("", encoding="utf-8")
+                pathlib.Path(tmpdir, "bound", "pro-slot-02").write_text("runtimes/rt-prob", encoding="utf-8")
+                pathlib.Path(tmpdir, "state", "tasks", "pro-slot-02.json").write_text(
+                    json.dumps({"slot": "pro-slot-02", "account": "pro_b", "status": "online", "deploy_mode": "keepalive_only", "local_port": 0}),
+                    encoding="utf-8",
+                )
+                with mock.patch.object(tg_bot, "list_account_runtimes", side_effect=lambda a, *_: (True, [{"name": "runtimes/rt-prob"}] if a == "pro_b" else [], "")), mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "90.0", "rate": "0/hr"}):
+                    _, prof_a_idle, _ = tg_bot.get_active_profile()
+                    self.assertFalse(tg_bot.check_account_busy(prof_a_idle)["busy"])
+                    ok_ho, _, _, _ = tg_bot.execute_account_handover("pro_b")
+                    self.assertTrue(ok_ho)
+                    self.assertTrue(os.path.isfile(os.path.join(tmpdir, "want", "pro-slot-02")))
+                    self.assertEqual(pathlib.Path(tmpdir, "bound", "pro-slot-02").read_text(encoding="utf-8").strip(), "runtimes/rt-prob")
+
+            # Probe 3: COLAB_PROFILE=pure-ka overrides historical hooked-l4 task without inheriting deploy_script
+            cfg_p3 = dict(cfg_2p)
+            cfg_p3["profiles"] = dict(raw_prof["profiles"], **{"pure-ka": {"name": "Pure Keepalive", "gpu": "L4"}})
+            pathlib.Path(p_path).write_text(json.dumps(cfg_p3, ensure_ascii=False), encoding="utf-8")
+            pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").write_text(
+                json.dumps({"slot": "pro-slot-01", "profile_id": "hooked-l4", "account": "pro_a", "spec_id": "l4", "supports_deploy": True, "deploy_mode": "deploy", "deploy_script": "/opt/kestrel/examples/post_boot_hook.py", "local_port": 18090, "status": "stopped"}),
+                encoding="utf-8",
+            )
+            sn_override = sp.check_output(["bash", snipe_sh, "--slot", "pro-slot-01", "--print-config"], env=dict(os.environ, KA_DIR=tmpdir, COLAB_PROFILE="pure-ka"), text=True)
+            self.assertIn("PROFILE_ID=pure-ka", sn_override)
+            self.assertIn("SUPPORTS_DEPLOY=0\nDEPLOY_MODE=keepalive_only\nLOCAL_PORT=0", sn_override)
+            self.assertIn("\nDEPLOY_PY=\n", sn_override)
+
+            # Probe 2: empty accounts ({}) graceful degradation across get_active_profile / panel / launch / help / down
+            for sub_clean in ("want", "bound", "state/tasks"):
+                for fn in os.listdir(os.path.join(tmpdir, sub_clean)):
+                    os.unlink(os.path.join(tmpdir, sub_clean, fn))
+            cfg_empty = dict(raw_prof, accounts={})
+            cfg_empty.pop("default_account", None)
+            pathlib.Path(p_path).write_text(json.dumps(cfg_empty, ensure_ascii=False), encoding="utf-8")
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir), mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "run_cmd", return_value=(0, "")),
+            ):
+                self.assertEqual(tg_bot.load_accounts_config(), ("", {}))
+                _, prof_empty, _ = tg_bot.get_active_profile()
+                p_empty_txt = tg_bot.build_panel_text(prof_empty)
+                self.assertIn("尚未在 <code>profiles.json</code> 配置 Colab 账号", p_empty_txt)
+                self.assertIn("尚未在 <code>profiles.json</code> 配置 Colab 账号", tg_bot.build_launch_menu_text(prof_empty))
+                self.assertIn("Colab 多槽位控制台", tg_bot.handle_help(prof_empty))
+                d_msg, d_rt, _ = tg_bot.execute_all_down(profile=prof_empty)
+                self.assertEqual(d_rt, "无活跃实例")
+                self.assertIn("尚未在 <code>profiles.json</code> 配置 Colab 账号", d_msg)
+
+
+class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
+    def test_cli_help_flags_and_token_print_refusal(self) -> None:
+        import subprocess as sp
+
+        help_cmds = [
+            ["bash", os.path.join(_REPO_ROOT, "bin", "kestrel-login"), "--help"],
+            ["bash", os.path.join(_REPO_ROOT, "bin", "mcp_acct.sh"), "--help"],
+            ["bash", os.path.join(_REPO_ROOT, "install.sh"), "--help"],
+            ["bash", os.path.join(_REPO_ROOT, "keepalive.sh"), "--help"],
+            ["bash", os.path.join(_REPO_ROOT, "scripts", "snipe.sh"), "--help"],
+            ["bash", os.path.join(_REPO_ROOT, "scripts", "release-check.sh"), "--help"],
+            [sys.executable, os.path.join(_REPO_ROOT, "scripts", "tg_bot.py"), "--help"],
+            [sys.executable, os.path.join(_REPO_ROOT, "examples", "post_boot_hook.py"), "--help"],
+            [sys.executable, os.path.join(_REPO_ROOT, "bin", "colab_mcp.py"), "--help"],
+            [sys.executable, os.path.join(_REPO_ROOT, "bin", "colab_token.py"), "--help"],
+        ]
+        for cmd in help_cmds:
+            proc = sp.run(cmd, capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, f"--help failed for {cmd}: {proc.stderr or proc.stdout}")
+
+        refuse = sp.run(
+            [sys.executable, os.path.join(_REPO_ROOT, "bin", "colab_token.py")],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertNotEqual(refuse.returncode, 0)
+        self.assertIn("refusing to print credentials", refuse.stderr)
+
+    def test_kestrel_login_isolation_and_validation(self) -> None:
+        import stat
+        import subprocess as sp
+
+        login_bin = os.path.join(_REPO_ROOT, "bin", "kestrel-login")
+        for bad_id in ("", "..", "../escape", "bad/slash"):
+            args = ["bash", login_bin] if not bad_id else ["bash", login_bin, bad_id]
+            proc = sp.run(args, capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 2)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = dict(os.environ, KESTREL_HOME=tmpdir, KESTREL_LOGIN_DRY_RUN="1")
+            proc = sp.run(["bash", login_bin, "primary_pro"], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            cfg_dir = os.path.join(tmpdir, "accounts", "primary_pro", ".config", "colab-cli")
+            self.assertTrue(os.path.isdir(cfg_dir))
+            self.assertEqual(stat.S_IMODE(os.stat(cfg_dir).st_mode), 0o700)
+            self.assertIn(f"TOKEN_FILE={cfg_dir}/token.json", proc.stdout)
+
+    def test_install_sh_systemd_rendering_with_spaces_and_keepalive_once(self) -> None:
+        import shutil
+        import stat
+        import subprocess as sp
+
+        with tempfile.TemporaryDirectory() as base_tmp:
+            spaced_ka = os.path.join(base_tmp, "kestrel space home")
+            units_dir = os.path.join(base_tmp, "systemd units")
+            os.makedirs(spaced_ka, exist_ok=True)
+            for item in ("install.sh", "keepalive.sh", ".env.example", "profiles.example.json", "requirements.txt"):
+                shutil.copy2(os.path.join(_REPO_ROOT, item), os.path.join(spaced_ka, item))
+            for sub in ("bin", "scripts", "deploy"):
+                shutil.copytree(os.path.join(_REPO_ROOT, sub), os.path.join(spaced_ka, sub))
+
+            proc = sp.run(
+                ["bash", os.path.join(spaced_ka, "install.sh"), "--no-venv", "--skip-pip", "--systemd", "--systemd-dir", units_dir],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(spaced_ka, ".env")).st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(spaced_ka, "profiles.json")).st_mode), 0o600)
+            for unit_name in ("kestrel-keepalive.service", "kestrel-bot.service", "kestrel-sniper@.service"):
+                u_txt = pathlib.Path(units_dir, unit_name).read_text(encoding="utf-8")
+                self.assertIn(f'Environment="KESTREL_HOME={spaced_ka}"', u_txt)
+                self.assertIn(f'"{spaced_ka}/', u_txt)
+                self.assertNotIn("@KESTREL_", u_txt)
+
+            once_proc = sp.run(
+                ["bash", os.path.join(spaced_ka, "keepalive.sh"), "--once"],
+                env=dict(os.environ, KESTREL_HOME=spaced_ka),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(once_proc.returncode, 0, once_proc.stderr or once_proc.stdout)
+
+    def test_non_systemd_local_pid_fallback_and_specs_command_alias(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p_path = _write_two_account_fixture(os.path.join(tmpdir, "profiles.json"))
+            for sub in ("want", "bound", "dead", "logs", "state/tasks", "scripts"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            fake_snipe = os.path.join(tmpdir, "scripts", "snipe.sh")
+            pathlib.Path(fake_snipe).write_text("#!/bin/bash\nsleep 30\n", encoding="utf-8")
+            os.chmod(fake_snipe, 0o755)
+
+            def fake_run_cmd(cmd: list[str], env=None, timeout: int = 30) -> tuple[int, str]:
+                if cmd[:2] == ["systemctl", "start"]:
+                    return 5, f"Failed to start {cmd[2]}: Unit {cmd[2]} not found."
+                if cmd[:2] == ["systemctl", "stop"]:
+                    return 5, f"Unit {cmd[2]} not loaded."
+                if cmd[:2] == ["systemctl", "is-active"]:
+                    return 1, "System has not been booted with systemd as init system (PID 1)."
+                if cmd[:2] == ["systemctl", "is-enabled"]:
+                    return 1, "not-found"
+                return 0, ""
+
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "SNIPE_SCRIPT", fake_snipe),
+                mock.patch.object(tg_bot, "run_cmd", side_effect=fake_run_cmd),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "_get_listening_ports", return_value=set()),
+                mock.patch.object(tg_bot, "send_message") as m_send,
+            ):
+                _, prof, _ = tg_bot.get_active_profile()
+                res = tg_bot.launch_slot_task("primary_pro", "l4", "keepalive_only", profile=prof)
+                self.assertTrue(res["ok"], res)
+                slot = str(res["slot"])
+                pid_file = os.path.join(tmpdir, "state", slot, "sniper.pid")
+                self.assertTrue(os.path.isfile(pid_file))
+                self.assertEqual(tg_bot.systemctl_is_active(tg_bot.sniper_unit_for_slot(slot)), "active")
+                stop_err = tg_bot._stop_systemd_unit(tg_bot.sniper_unit_for_slot(slot))
+                self.assertEqual(stop_err, "")
+                self.assertFalse(os.path.exists(pid_file))
+
+                tg_bot.handle_text_action("/specs", "tok", "123")
+                self.assertTrue(m_send.called)
+
+    def test_colab_mcp_sse_stream_reattach_and_post_boot_hook_main(self) -> None:
+        import colab_mcp
+        import post_boot_hook
+        import requests
+
+        with mock.patch("colab_token.headers", return_value={"Authorization": "Bearer fake", "x-goog-user-project": "proj-1"}):
+            client = colab_mcp.ColabMCP(timeout=5.0)
+
+        sse_resp = mock.Mock()
+        sse_resp.status_code = 200
+        sse_resp.headers = {"content-type": "text/event-stream; charset=utf-8"}
+        sse_resp.text = (
+            'event: message\n'
+            'data: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n'
+            'data: {"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"stdout":"hello\\n"}}}\n'
+        )
+        attempts = {"n": 0}
+
+        def fake_post(*_a, **_kw):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                raise requests.exceptions.ReadTimeout("stream dropped")
+            return sse_resp
+
+        client.session.post = fake_post  # type: ignore[method-assign]
+        out = client.call_reattaching("execute_code", {"session": "s", "code": "print('hello')", "executionId": "e1"}, attempts=3)
+        self.assertEqual(out, {"stdout": "hello\n"})
+        self.assertEqual(attempts["n"], 2)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p_path = _write_two_account_fixture(os.path.join(tmpdir, "profiles.json"))
+            log_p = os.path.join(tmpdir, "hook.log")
+            fake_mcp_inst = mock.Mock()
+            fake_mcp_inst.call.side_effect = [
+                {"sessions": []},
+                {"name": "runtimes/rt-hook/sessions/kestrel-hook"},
+            ]
+            fake_mcp_inst.call_reattaching.return_value = {"stdout": "KESTREL_HOOK_OK gpu=L4\n", "executionError": None}
+            with (
+                mock.patch.object(post_boot_hook, "PROFILES_PATH", p_path),
+                mock.patch("colab_mcp.ColabMCP", return_value=fake_mcp_inst),
+            ):
+                rc = post_boot_hook.main(["runtimes/rt-hook", "--account", "primary_pro", "--slot", "pro-slot-01", "--local-port", "18090", "--log-file", log_p])
+            self.assertEqual(rc, 0)
+            call_args = fake_mcp_inst.call_reattaching.call_args.args
+            self.assertEqual(call_args[0], "execute_code")
+            self.assertEqual(call_args[1]["session"], "runtimes/rt-hook/sessions/kestrel-hook")
+            self.assertTrue(call_args[1]["executionId"])
+            self.assertIn("STAGE=ready", pathlib.Path(log_p).read_text(encoding="utf-8"))
+
+
+if __name__ == "__main__":
+    unittest.main()

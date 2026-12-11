@@ -1,0 +1,124 @@
+{
+  "default": "keepalive-only",
+  "default_account": "primary_pro",
+  "default_spec": "l4",
+  "max_slots_per_account": 4,
+  "port_pool": [18090, 18091, 18092, 18093, 18094, 18095, 18096, 18097, 18098, 18099],
+  "accounts": {
+    "primary_pro": {
+      "tier": "Pro",
+      "slot_prefix": "pro-slot",
+      "slot": "pro-slot-01",
+      "quota_project": "your-gcp-project-id",
+      "max_slots": 4
+    }
+  },
+  "hardware_catalog": {
+    "l4": {
+      "label": "NVIDIA L4 (24GB)",
+      "short_label": "L4",
+      "variant": "VARIANT_GPU",
+      "accelerator": "L4",
+      "shape": "SHAPE_STANDARD",
+      "min_tier": "Pro"
+    },
+    "g4": {
+      "label": "NVIDIA G4 / RTX PRO 6000 (96GB)",
+      "short_label": "G4",
+      "variant": "VARIANT_GPU",
+      "accelerator": "G4",
+      "shape": "SHAPE_STANDARD",
+      "min_tier": "Pro"
+    },
+    "a100": {
+      "label": "NVIDIA A100 (40GB · Standard)",
+      "short_label": "A100",
+      "variant": "VARIANT_GPU",
+      "accelerator": "A100",
+      "shape": "SHAPE_STANDARD",
+      "min_tier": "Pro"
+    },
+    "a100-hm": {
+      "label": "NVIDIA A100 (80GB · High-RAM)",
+      "short_label": "A100-80G",
+      "variant": "VARIANT_GPU",
+      "accelerator": "A100",
+      "shape": "SHAPE_HIGHMEM",
+      "min_tier": "Pro"
+    },
+    "h100": {
+      "label": "NVIDIA H100 (80GB)",
+      "short_label": "H100",
+      "variant": "VARIANT_GPU",
+      "accelerator": "H100",
+      "shape": "SHAPE_STANDARD",
+      "min_tier": "Ultra"
+    },
+    "t4": {
+      "label": "NVIDIA T4 (16GB · Standard)",
+      "short_label": "T4",
+      "variant": "VARIANT_GPU",
+      "accelerator": "T4",
+      "shape": "SHAPE_STANDARD",
+      "min_tier": "Free"
+    },
+    "t4-hm": {
+      "label": "NVIDIA T4 (16GB · High-RAM)",
+      "short_label": "T4-HM",
+      "variant": "VARIANT_GPU",
+      "accelerator": "T4",
+      "shape": "SHAPE_HIGHMEM",
+      "min_tier": "Pro"
+    },
+    "v6e1": {
+      "label": "TPU v6e-1 (Trillium)",
+      "short_label": "TPU-v6e1",
+      "variant": "VARIANT_TPU",
+      "accelerator": "V6E1",
+      "shape": "SHAPE_STANDARD",
+      "min_tier": "Pro"
+    },
+    "v5e1": {
+      "label": "TPU v5e-1",
+      "short_label": "TPU-v5e1",
+      "variant": "VARIANT_TPU",
+      "accelerator": "V5E1",
+      "shape": "SHAPE_STANDARD",
+      "min_tier": "Pro"
+    },
+    "cpu-hm": {
+      "label": "CPU (High-RAM)",
+      "short_label": "CPU-HM",
+      "variant": "VARIANT_CPU",
+      "accelerator": "NONE",
+      "shape": "SHAPE_HIGHMEM",
+      "min_tier": "Pro"
+    },
+    "cpu": {
+      "label": "CPU (Standard)",
+      "short_label": "CPU",
+      "variant": "VARIANT_CPU",
+      "accelerator": "NONE",
+      "shape": "SHAPE_STANDARD",
+      "min_tier": "Free"
+    }
+  },
+  "profiles": {
+    "keepalive-only": {
+      "name": "Kestrel · Colab 算力控制台",
+      "gpu": "L4",
+      "shape": "SHAPE_STANDARD",
+      "deploy_script": "",
+      "desc": "Pure runtime sniping + MCP kernel heartbeat keepalive"
+    },
+    "gpu-post-boot": {
+      "name": "GPU Post-Boot Hook",
+      "gpu": "L4",
+      "shape": "SHAPE_STANDARD",
+      "local_port": 18090,
+      "deploy_script": "examples/post_boot_hook.py",
+      "compatible_specs": ["l4", "g4", "a100", "a100-hm", "h100"],
+      "desc": "Run examples/post_boot_hook.py over Colab MCP after GPU allocation"
+    }
+  }
+}
