@@ -314,17 +314,115 @@ def http_req(url, method="GET", body_obj=None, timeout=15.0):
             e.close()
 
 
-def profile_in_payload(raw_txt, want_pid):
+def parse_yaml_sections(yaml_txt):
+    sections = {"models": {}, "profiles": {}}
+    sec, cur_k = "", ""
+    for raw_ln in (yaml_txt or "").splitlines():
+        s_ln = raw_ln.strip()
+        if not s_ln or s_ln.startswith("#"):
+            continue
+        if not raw_ln.startswith(" "):
+            sec = s_ln[:-1] if s_ln in ("models:", "profiles:") else ""
+            cur_k = ""
+        elif sec and raw_ln.startswith("  ") and not raw_ln.startswith("   ") and s_ln.endswith(":"):
+            rk = s_ln[:-1].strip()
+            cur_k = json.loads(rk) if rk.startswith('"') else rk
+            sections[sec][cur_k] = [raw_ln.rstrip()]
+        elif sec and cur_k and raw_ln.startswith("    "):
+            sections[sec][cur_k].append(raw_ln.rstrip())
+    return (
+        {k: "\n".join(v) for k, v in sections["models"].items()},
+        {k: "\n".join(v) for k, v in sections["profiles"].items()},
+    )
+
+
+def top_yaml_scalars(yaml_txt):
+    return [
+        ln.strip()
+        for ln in (yaml_txt or "").splitlines()
+        if ln.strip() and not ln.lstrip().startswith("#") and not ln.startswith(" ") and ln.strip() not in ("models:", "profiles:")
+    ]
+
+
+def is_rollback_equiv(cur_txt, rb_txt, pid, mid):
+    c_m, c_p = parse_yaml_sections(cur_txt)
+    r_m, r_p = parse_yaml_sections(rb_txt)
+    return (
+        top_yaml_scalars(cur_txt) == top_yaml_scalars(rb_txt)
+        and pid in c_p
+        and c_p.get(pid) == r_p.get(pid)
+        and mid in c_m
+        and c_m.get(mid) == r_m.get(mid)
+    )
+
+
+def parse_api_profiles(raw_txt):
     try:
         obj = json.loads(raw_txt)
     except Exception:
-        return False
-    src = obj.get("profiles", obj) if isinstance(obj, dict) else obj
+        return False, set(), "", False
+    if isinstance(obj, dict):
+        has_act = "active" in obj
+        ra = obj.get("active")
+        act = ra.strip() if isinstance(ra, str) else (str(ra) if ra else "")
+        src = obj.get("profiles", obj if not has_act else {})
+    elif isinstance(obj, list):
+        has_act, act, src = False, "", obj
+    else:
+        return False, set(), "", False
     if isinstance(src, dict):
-        return want_pid in src
-    if isinstance(src, list):
-        return any((isinstance(x, dict) and x.get("name") == want_pid) or x == want_pid for x in src)
-    return False
+        pids = {str(k) for k in src.keys()}
+    elif isinstance(src, list):
+        pids = {str(x["name"]) for x in src if isinstance(x, dict) and x.get("name")} | {
+            str(x) for x in src if isinstance(x, str) and x
+        }
+    else:
+        pids = set()
+    return True, pids, act, has_act
+
+
+def arm_reload_barrier(root_url):
+    try:
+        st, body = http_req(root_url + "/api/profiles", timeout=2.0)
+    except Exception:
+        return False
+    if st != 200:
+        return False
+    ok, old_pids, cur_act, has_act = parse_api_profiles(body)
+    if not ok:
+        return False
+    if cur_act:
+        return True
+    if not has_act or not old_pids:
+        return False
+    p0 = sorted(old_pids)[0]
+    try:
+        st_put, _ = http_req(root_url + "/api/profiles/active", method="PUT", body_obj={"name": p0}, timeout=5.0)
+        if st_put not in (200, 204):
+            return False
+        st2, body2 = http_req(root_url + "/api/profiles", timeout=2.0)
+        ok2, _, cur_act2, _ = parse_api_profiles(body2) if st2 == 200 else (False, set(), "", False)
+        return bool(ok2 and cur_act2)
+    except Exception:
+        return False
+
+
+def wait_reload_barrier(root_url, desired_yaml, want_pid, armed_active, timeout_s=10.0):
+    exp_pids = set(parse_yaml_sections(desired_yaml)[1].keys()) or {want_pid}
+    dl = time.monotonic() + max(0.5, min(10.0, float(timeout_s)))
+    while time.monotonic() < dl:
+        try:
+            st_ls, body_ls = http_req(root_url + "/api/profiles", timeout=2.0)
+            if st_ls == 404:
+                return
+            if st_ls == 200:
+                ok, got_pids, cur_act, _ = parse_api_profiles(body_ls)
+                if ok and got_pids == exp_pids and (not armed_active or not cur_act):
+                    return
+        except Exception:
+            pass
+        time.sleep(0.08)
+    raise RuntimeError("timed out waiting for llama-swap config reload")
 
 
 def is_live_tunnel_pid(pid):
@@ -381,14 +479,20 @@ except Exception:
     was_alive = False
 
 prof_hdr = f"  {json.dumps(P['profile'], ensure_ascii=False)}:"
-desired_yaml = P["yaml"]
+cur_txt = pathlib.Path(cfg_p).read_text(encoding="utf-8") if os.path.isfile(cfg_p) else None
+rb_target = P["yaml"]
 if P["restore"] and os.path.isfile(bak_p):
     prev_txt = pathlib.Path(bak_p).read_text(encoding="utf-8")
     if any(ln.rstrip() == prof_hdr for ln in prev_txt.splitlines()):
-        desired_yaml = prev_txt
+        rb_target = prev_txt
 
-cur_txt = pathlib.Path(cfg_p).read_text(encoding="utf-8") if os.path.isfile(cfg_p) else None
+if P["restore"] and cur_txt is not None and is_rollback_equiv(cur_txt, rb_target, P["profile"], P["model"]):
+    desired_yaml = cur_txt
+else:
+    desired_yaml = rb_target if P["restore"] else P["yaml"]
+
 cfg_changed = cur_txt != desired_yaml
+armed_active = arm_reload_barrier(base) if (was_alive and cfg_changed) else False
 if cfg_changed:
     if not P["restore"] and cur_txt is not None:
         awrite(bak_p, cur_txt)
@@ -416,15 +520,7 @@ if not was_alive:
     if not alive:
         raise RuntimeError("llama-swap failed to listen on " + P["listen"])
 elif cfg_changed:
-    dl_reload = time.monotonic() + 10.0
-    while time.monotonic() < dl_reload:
-        try:
-            st_ls, body_ls = http_req(base + "/api/profiles", timeout=2.0)
-            if st_ls == 404 or (st_ls == 200 and profile_in_payload(body_ls, P["profile"])):
-                break
-        except Exception:
-            pass
-        time.sleep(0.15)
+    wait_reload_barrier(base, desired_yaml, P["profile"], armed_active, 10.0)
 
 st_act, body_act = http_req(
     base + "/api/profiles/active",
@@ -687,52 +783,169 @@ def _config_defines_profile(yaml_content: str, profile_id: str) -> bool:
     return any(ln.rstrip() == header for ln in (yaml_content or "").splitlines())
 
 
-def _sync_local_swap_config(
+def _decode_yaml_header_key(stripped_line: str) -> str:
+    raw_k = stripped_line[:-1].strip()
+    return str(json.loads(raw_k)) if raw_k.startswith('"') else raw_k
+
+
+def _classify_yaml_line(raw_ln: str) -> tuple[str, str]:
+    s_ln = raw_ln.strip()
+    if not s_ln or s_ln.startswith("#"):
+        return "skip", ""
+    if not raw_ln.startswith(" "):
+        return "sec", (s_ln[:-1] if s_ln in ("models:", "profiles:") else "")
+    if raw_ln.startswith("    "):
+        return "body", raw_ln.rstrip()
+    if raw_ln.startswith("  ") and not raw_ln.startswith("   ") and s_ln.endswith(":"):
+        return "key", _decode_yaml_header_key(s_ln)
+    return "other", ""
+
+
+def _parse_yaml_sections(yaml_content: str) -> tuple[dict[str, str], dict[str, str]]:
+    """Return ({model_id: block_str}, {profile_id: block_str}) from a llama-swap YAML text."""
+    sections: dict[str, dict[str, list[str]]] = {"models": {}, "profiles": {}}
+    sec, cur_k = "", ""
+    for raw_ln in (yaml_content or "").splitlines():
+        kind, val = _classify_yaml_line(raw_ln)
+        if kind == "sec":
+            sec, cur_k = val, ""
+        elif kind == "key" and sec:
+            cur_k = val
+            sections[sec][cur_k] = [raw_ln.rstrip()]
+        elif kind == "body" and sec and cur_k:
+            sections[sec][cur_k].append(val)
+    return (
+        {k: "\n".join(v) for k, v in sections["models"].items()},
+        {k: "\n".join(v) for k, v in sections["profiles"].items()},
+    )
+
+
+def _top_yaml_scalars(yaml_content: str) -> list[str]:
+    return [
+        ln.strip()
+        for ln in (yaml_content or "").splitlines()
+        if ln.strip() and not ln.lstrip().startswith("#") and not ln.startswith(" ") and ln.strip() not in ("models:", "profiles:")
+    ]
+
+
+def _is_rollback_target_equivalent(cur_txt: str, rb_txt: str, active_pid: str, active_mid: str) -> bool:
+    cur_m, cur_p = _parse_yaml_sections(cur_txt)
+    rb_m, rb_p = _parse_yaml_sections(rb_txt)
+    return (
+        _top_yaml_scalars(cur_txt) == _top_yaml_scalars(rb_txt)
+        and active_pid in cur_p
+        and cur_p.get(active_pid) == rb_p.get(active_pid)
+        and active_mid in cur_m
+        and cur_m.get(active_mid) == rb_m.get(active_mid)
+    )
+
+
+def _plan_swap_config_sync(
     config_path: str,
     yaml_text: str,
     active_profile_id: str,
+    active_model_id: str,
     restore_prev_backup: bool,
-) -> bool:
-    """Sync config.yaml only when content actually changes; return True if disk file changed."""
+) -> tuple[str, str | None, bool]:
     backup_path = f"{config_path}.prev"
-    desired = yaml_text
+    cur_txt = pathlib.Path(config_path).read_text(encoding="utf-8") if os.path.isfile(config_path) else None
+    rb_target = yaml_text
     if restore_prev_backup and os.path.isfile(backup_path):
         prev_txt = pathlib.Path(backup_path).read_text(encoding="utf-8")
         if _config_defines_profile(prev_txt, active_profile_id):
-            desired = prev_txt
+            rb_target = prev_txt
 
-    cur_txt = pathlib.Path(config_path).read_text(encoding="utf-8") if os.path.isfile(config_path) else None
-    if cur_txt == desired:
-        return False
+    if restore_prev_backup and cur_txt is not None and _is_rollback_target_equivalent(
+        cur_txt, rb_target, active_profile_id, active_model_id
+    ):
+        desired = cur_txt
+    else:
+        desired = rb_target if restore_prev_backup else yaml_text
+    return desired, cur_txt, (cur_txt != desired)
+
+
+def _commit_swap_config_write(config_path: str, desired: str, cur_txt: str | None, restore_prev_backup: bool) -> None:
     if not restore_prev_backup and cur_txt is not None:
-        _atomic_write_text(backup_path, cur_txt)
+        _atomic_write_text(f"{config_path}.prev", cur_txt)
     _atomic_write_text(config_path, desired)
-    return True
 
 
-def _profile_in_api_payload(body: str, profile_id: str) -> bool:
+def _extract_profile_ids(src: object) -> set[str]:
+    if isinstance(src, dict):
+        return {str(k) for k in src.keys()}
+    if isinstance(src, list):
+        named = {str(x["name"]) for x in src if isinstance(x, dict) and x.get("name")}
+        plain = {str(x) for x in src if isinstance(x, str) and x}
+        return named | plain
+    return set()
+
+
+def _parse_api_profiles_state(body: str) -> tuple[bool, set[str], str, bool]:
     try:
         parsed = json.loads(body)
     except Exception:
+        return False, set(), "", False
+    if isinstance(parsed, dict):
+        has_act = "active" in parsed
+        raw_act = parsed.get("active")
+        act = raw_act.strip() if isinstance(raw_act, str) else (str(raw_act) if raw_act else "")
+        src = parsed.get("profiles", parsed if not has_act else {})
+        return True, _extract_profile_ids(src), act, has_act
+    if isinstance(parsed, list):
+        return True, _extract_profile_ids(parsed), "", False
+    return False, set(), "", False
+
+
+def _arm_reload_barrier(root_url: str) -> bool:
+    """Ensure active profile is non-empty before writing config.yaml so reload-to-null is observable."""
+    try:
+        st, body = _http_call(f"{root_url}/api/profiles", method="GET", timeout=2.0)
+    except Exception:
         return False
-    src = parsed.get("profiles", parsed) if isinstance(parsed, dict) else parsed
-    if isinstance(src, dict):
-        return profile_id in src
-    if isinstance(src, list):
-        return any((isinstance(x, dict) and x.get("name") == profile_id) or x == profile_id for x in src)
-    return False
+    if st != 200:
+        return False
+    ok, old_pids, cur_act, has_act = _parse_api_profiles_state(body)
+    if not ok:
+        return False
+    if cur_act:
+        return True
+    if not has_act or not old_pids:
+        return False
+    p0 = sorted(old_pids)[0]
+    try:
+        st_put, _ = _http_call(f"{root_url}/api/profiles/active", method="PUT", json_body={"name": p0}, timeout=5.0)
+        if st_put not in (200, 204):
+            return False
+        st2, body2 = _http_call(f"{root_url}/api/profiles", method="GET", timeout=2.0)
+        ok2, _, cur_act2, _ = _parse_api_profiles_state(body2) if st2 == 200 else (False, set(), "", False)
+        return bool(ok2 and cur_act2)
+    except Exception:
+        return False
 
 
-def _wait_profile_loaded(root_url: str, active_profile_id: str, timeout: float) -> None:
+def _is_reload_barrier_satisfied(body: str, expected_pids: set[str], armed_active: bool) -> bool:
+    ok, got_pids, cur_act, _ = _parse_api_profiles_state(body)
+    return bool(ok and got_pids == expected_pids and (not armed_active or not cur_act))
+
+
+def _wait_config_reload_barrier(
+    root_url: str,
+    desired_yaml: str,
+    active_profile_id: str,
+    armed_active: bool,
+    timeout: float,
+) -> None:
+    expected_pids = set(_parse_yaml_sections(desired_yaml)[1].keys()) or {active_profile_id}
     deadline = time.monotonic() + min(10.0, max(0.5, timeout))
     while time.monotonic() < deadline:
         try:
             st, body = _http_call(f"{root_url}/api/profiles", method="GET", timeout=2.0)
-            if st == 404 or (st == 200 and _profile_in_api_payload(body, active_profile_id)):
+            if st == 404 or (st == 200 and _is_reload_barrier_satisfied(body, expected_pids, armed_active)):
                 return
         except Exception:
             pass
-        time.sleep(0.1)
+        time.sleep(0.08)
+    raise RuntimeError("timed out waiting for llama-swap config reload")
 
 
 def switch_local_llama_swap(
@@ -744,11 +957,15 @@ def switch_local_llama_swap(
     timeout: float = 180.0,
     restore_prev_backup: bool = False,
 ) -> None:
-    """Sync config.yaml when changed, switch PUT /api/profiles/active {"name": ...}, and verify upstream /health."""
-    cfg_changed = _sync_local_swap_config(config_path, yaml_text, active_profile_id, restore_prev_backup)
+    """Sync config.yaml with deterministic reload barrier, PUT /api/profiles/active {"name": ...}, and verify /health."""
     root = base_url.rstrip("/")
+    desired, cur_txt, cfg_changed = _plan_swap_config_sync(
+        config_path, yaml_text, active_profile_id, active_model_id, restore_prev_backup
+    )
     if cfg_changed:
-        _wait_profile_loaded(root, active_profile_id, timeout)
+        armed_active = _arm_reload_barrier(root)
+        _commit_swap_config_write(config_path, desired, cur_txt, restore_prev_backup)
+        _wait_config_reload_barrier(root, desired, active_profile_id, armed_active, timeout)
 
     st_prof, body_prof = _http_call(
         f"{root}/api/profiles/active",

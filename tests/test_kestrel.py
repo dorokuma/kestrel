@@ -3448,13 +3448,14 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                     proc.wait(timeout=5)
 
     def _verify_remote_sandbox_prepull_and_cutover(
-        self, llama_swap_hook: object, sample_mounts: str, yaml_txt: str, port: int
+        self, llama_swap_hook: object, sample_mounts: str, yaml_txt: str, port: int, set_watched_cfg: object
     ) -> None:
         import hashlib
         import subprocess as sp
         import time
 
         hook = llama_swap_hook  # type: ignore[assignment]
+        bind_watch = set_watched_cfg  # type: ignore[assignment]
         with tempfile.TemporaryDirectory() as sdir:
             shm_link = os.path.join(sdir, "sneaky_shm")
             os.symlink("/dev/shm", shm_link)
@@ -3512,6 +3513,7 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             fake_swap_bin = os.path.join(sdir, "llama-swap")
             pathlib.Path(fake_swap_bin).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             os.chmod(fake_swap_bin, 0o755)
+            bind_watch(os.path.join(sdir, "config.yaml"))
             decoy = sp.Popen(
                 [sys.executable, "-c", "import time; time.sleep(20)", "llama-swap", "-listen", listen_addr],
                 stdin=sp.DEVNULL,
@@ -3558,6 +3560,7 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
         import http.server
         import socketserver
         import threading
+        import time
         import llama_swap_hook
 
         sample_mounts = (
@@ -3613,7 +3616,49 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
         self.assertIn("\\npwn: 1", yaml_coder)
 
         swap_calls: list[tuple[str, str]] = []
-        known_profiles = {"p-coder", "p-reason", "p-bad"}
+        state_lock = threading.Lock()
+        swap_state: dict[str, object] = {"active": None, "profiles": set(), "watch_path": "", "paused": False}
+        watch_sig: dict[str, tuple[int, int]] = {"last": (0, 0)}
+        stop_watch = threading.Event()
+
+        def _set_watched_cfg(path: str) -> None:
+            with state_lock:
+                swap_state["watch_path"] = path
+                if os.path.isfile(path):
+                    st = os.stat(path)
+                    watch_sig["last"] = (st.st_ino, st.st_mtime_ns)
+                    txt = pathlib.Path(path).read_text(encoding="utf-8")
+                    swap_state["profiles"] = set(llama_swap_hook._parse_yaml_sections(txt)[1].keys())
+                else:
+                    watch_sig["last"] = (0, 0)
+                    swap_state["profiles"] = set()
+                swap_state["active"] = None
+
+        def _async_watch_loop() -> None:
+            while not stop_watch.is_set():
+                time.sleep(0.02)
+                with state_lock:
+                    wp = str(swap_state["watch_path"])
+                    paused = bool(swap_state["paused"])
+                if paused or not wp or not os.path.isfile(wp):
+                    continue
+                try:
+                    st = os.stat(wp)
+                    cur_sig = (st.st_ino, st.st_mtime_ns)
+                    if cur_sig == watch_sig["last"]:
+                        continue
+                    watch_sig["last"] = cur_sig
+                    snap_txt = pathlib.Path(wp).read_text(encoding="utf-8")
+                except OSError:
+                    continue
+                # Simulate llama-swap -watch-config 0.25s async debounce + ProxyManager rebuild resetting active=None
+                time.sleep(0.25)
+                new_pids = set(llama_swap_hook._parse_yaml_sections(snap_txt)[1].keys())
+                with state_lock:
+                    swap_state["profiles"] = new_pids
+                    swap_state["active"] = None
+
+        threading.Thread(target=_async_watch_loop, daemon=True).start()
 
         class _MockLlamaSwap(http.server.BaseHTTPRequestHandler):
             def do_PUT(self) -> None:
@@ -3626,8 +3671,11 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                     return
                 pname = str(body["name"])
                 swap_calls.append(("PUT", f"{self.path}:{pname}"))
-                code = 200 if pname in known_profiles else 404
-                self.send_response(code)
+                with state_lock:
+                    ok_p = pname in swap_state["profiles"]  # type: ignore[operator]
+                    if ok_p:
+                        swap_state["active"] = pname
+                self.send_response(200 if ok_p else 404)
                 self.end_headers()
                 self.wfile.write(b'{"ok":true}')
 
@@ -3639,9 +3687,11 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                     self.wfile.write(b'{"running":[]}')
                     return
                 if self.path == "/api/profiles":
+                    with state_lock:
+                        payload = {"active": swap_state["active"], "profiles": sorted(swap_state["profiles"])}  # type: ignore[arg-type]
                     self.send_response(200)
                     self.end_headers()
-                    self.wfile.write(json.dumps({"profiles": sorted(known_profiles)}).encode("utf-8"))
+                    self.wfile.write(json.dumps(payload).encode("utf-8"))
                     return
                 code = 503 if "broken-model" in self.path else 200
                 self.send_response(code)
@@ -3655,36 +3705,69 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             port = int(httpd.server_address[1])
             threading.Thread(target=httpd.serve_forever, daemon=True).start()
             try:
+                base_u = f"http://127.0.0.1:{port}"
                 with tempfile.TemporaryDirectory() as tmpdir:
                     cfg_p = os.path.join(tmpdir, "config.yaml")
                     pathlib.Path(cfg_p).write_text("# bootstrap-v0\n", encoding="utf-8")
-                    # Round A: initial write of static routing table & activate p-coder
-                    llama_swap_hook.switch_local_llama_swap(f"http://127.0.0.1:{port}", cfg_p, yaml_coder, "p-coder", "qwen-coder", timeout=5.0)
+                    _set_watched_cfg(cfg_p)
+
+                    # Round A: initial write waits for 0.25s async reload then activates p-coder
+                    llama_swap_hook.switch_local_llama_swap(base_u, cfg_p, yaml_coder, "p-coder", "qwen-coder", timeout=5.0)
                     self.assertEqual(pathlib.Path(f"{cfg_p}.prev").read_text(encoding="utf-8"), "# bootstrap-v0\n")
                     inode_a = os.stat(cfg_p).st_ino
+
                     # Round A -> B: unchanged static routing table MUST NOT rewrite config.yaml
-                    llama_swap_hook.switch_local_llama_swap(f"http://127.0.0.1:{port}", cfg_p, yaml_reason, "p-reason", "r1-reason", timeout=5.0)
+                    llama_swap_hook.switch_local_llama_swap(base_u, cfg_p, yaml_reason, "p-reason", "r1-reason", timeout=5.0)
                     self.assertEqual(os.stat(cfg_p).st_ino, inode_a)
                     self.assertIn(("PUT", "/api/profiles/active:p-reason"), swap_calls)
-                    # Legacy {"profile": ...} payload MUST return HTTP 400 on upstream protocol check
+
+                    # Parameter edit on existing profile (same profile ID set!) MUST arm & wait past 0.25s async reset to None
+                    with state_lock:
+                        swap_state["active"] = None
+                    profs_tuned = json.loads(json.dumps(profs))
+                    profs_tuned["p-coder"]["llama_swap"]["cmd"] += " --ctx-size 16384"
+                    yaml_tuned, _ = llama_swap_hook.generate_llama_swap_config("p-coder", profs_tuned)
+                    llama_swap_hook.switch_local_llama_swap(base_u, cfg_p, yaml_tuned, "p-coder", "qwen-coder", timeout=5.0)
+                    time.sleep(0.35)
+                    st_chk, body_chk = llama_swap_hook._http_call(f"{base_u}/api/profiles", method="GET", timeout=2.0)
+                    self.assertEqual((st_chk, json.loads(body_chk)["active"]), (200, "p-coder"))
+
+                    # Legacy {"profile": ...} returns HTTP 400; unknown profile returns HTTP 404 RuntimeError
                     st_bad_body, _ = llama_swap_hook._http_call(
-                        f"http://127.0.0.1:{port}/api/profiles/active", method="PUT", json_body={"profile": "p-coder"}, timeout=5.0
+                        f"{base_u}/api/profiles/active", method="PUT", json_body={"profile": "p-coder"}, timeout=5.0
                     )
                     self.assertEqual(st_bad_body, 400)
-                    # Unknown profile 404 MUST raise RuntimeError (never swallowed)
                     with self.assertRaisesRegex(RuntimeError, "HTTP 404"):
-                        llama_swap_hook.switch_local_llama_swap(f"http://127.0.0.1:{port}", cfg_p, yaml_reason, "p-nonexistent", "r1-reason", timeout=5.0)
-                    # Round B -> C fails at upstream health -> rollback to B keeps B in config.yaml and re-activates p-reason
-                    with self.assertRaises(RuntimeError):
-                        llama_swap_hook.switch_local_llama_swap(f"http://127.0.0.1:{port}", cfg_p, yaml_bad, "p-bad", "broken-model", timeout=5.0)
-                    llama_swap_hook.switch_local_llama_swap(
-                        f"http://127.0.0.1:{port}", cfg_p, yaml_reason, "p-reason", "r1-reason", timeout=5.0, restore_prev_backup=True
-                    )
-                    self.assertIn('"p-reason":', pathlib.Path(cfg_p).read_text(encoding="utf-8"))
-                    self.assertEqual(swap_calls[-2:], [("PUT", "/api/profiles/active:p-reason"), ("GET", "/upstream/r1-reason/health")])
+                        llama_swap_hook.switch_local_llama_swap(base_u, cfg_p, yaml_tuned, "p-nonexistent", "r1-reason", timeout=5.0)
 
-                self._verify_remote_sandbox_prepull_and_cutover(llama_swap_hook, sample_mounts, yaml_coder, port)
+                    # Adding extra broken profile fails at upstream health -> rollback to p-reason skips disk rewrite (equiv!)
+                    profs_extra = json.loads(json.dumps(profs_tuned))
+                    profs_extra["p-extra-bad"] = {"llama_swap": {"model_id": "broken-model-2", "cmd": "llama-server -m /bad2"}}
+                    yaml_extra, _ = llama_swap_hook.generate_llama_swap_config("p-extra-bad", profs_extra)
+                    with self.assertRaises(RuntimeError):
+                        llama_swap_hook.switch_local_llama_swap(base_u, cfg_p, yaml_extra, "p-extra-bad", "broken-model-2", timeout=5.0)
+                    inode_pre_rb = os.stat(cfg_p).st_ino
+                    llama_swap_hook.switch_local_llama_swap(
+                        base_u, cfg_p, yaml_tuned, "p-reason", "r1-reason", timeout=5.0, restore_prev_backup=True
+                    )
+                    self.assertEqual(os.stat(cfg_p).st_ino, inode_pre_rb)
+                    time.sleep(0.35)
+                    _, body_rb = llama_swap_hook._http_call(f"{base_u}/api/profiles", method="GET", timeout=2.0)
+                    self.assertEqual(json.loads(body_rb)["active"], "p-reason")
+
+                    # Hung watcher raises explicit timeout RuntimeError instead of silently continuing
+                    with state_lock:
+                        swap_state["paused"] = True
+                    try:
+                        with self.assertRaisesRegex(RuntimeError, "timed out waiting for llama-swap config reload"):
+                            llama_swap_hook.switch_local_llama_swap(base_u, cfg_p, yaml_coder, "p-coder", "qwen-coder", timeout=0.6)
+                    finally:
+                        with state_lock:
+                            swap_state["paused"] = False
+
+                self._verify_remote_sandbox_prepull_and_cutover(llama_swap_hook, sample_mounts, yaml_coder, port, _set_watched_cfg)
             finally:
+                stop_watch.set()
                 httpd.shutdown()
 
     def test_telegram_switch_command_two_step_callbacks_and_nonblocking_dispatch(self) -> None:
