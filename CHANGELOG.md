@@ -4,6 +4,13 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-11
+
+### Fixed
+- Hardened OAuth credential locking, atomic `0600` token persistence, and Streamable HTTP Colab MCP transport across `bin/colab_token.py`, `bin/colab_mcp.py`, and `bin/colab_keyring.py`: added `<token>.lock` `flock` serialization with 5-minute expiry caching, per-invocation isolated `.cli-home-<uid>-<rand>` XDG scratch directories, automatic `HTTP 401` force-refresh retry, explicit UTF-8 multi-line SSE framing with immediate terminal close, accurate transient vs. permanent `ToolError.reattach` classification, and safe non-executing `.env` parsing plus `curl -K -` credential masking in `bin/tg_notify.sh`.
+- Closed multi-slot race conditions and signal-window edge cases in `keepalive.sh`, `scripts/snipe.sh`, and `scripts/tg_bot.py`: moved daemon state/lock files under `$KA/state/`, added `/proc/<pid>/cmdline` + non-zombie PID-recycling verification, masked `SIGTERM`/`SIGINT` across post-`create_runtime` winner/loser election, preserved `create-inflight` snapshots across `/down` unit shutdown with final-sweep expiration and `NOT_FOUND` tolerance, unified deterministic 28-character `slot_prefix` collision disambiguation, made `_TasksFileLock` thread-safe and re-entrant, guaranteed 64-byte `callback_data` digests (`ln_sp_h` / `ln_go_h`), and added HTML-entity/tag-safe Telegram message sanitization and truncation.
+- Hardened `scripts/hot_swap.py`, `examples/llama_swap_hook.py`, and `examples/post_boot_hook.py` for long-lived Colab runtimes: replaced raw remote `Popen` launches with zombie-free double-fork daemons and `<pid> <starttime>` PID-reuse guards, added dead prepull worker detection, fast `tunnel.err` exit checks, bounded `llama-swap.tgz` streaming verification, cross-hook cleanup between `llama-swap` and custom hooks, `profile_snapshot` rollback resilience when `profiles.json` is edited or deleted on disk, active-profile precedence on shared `model_id` entries, and temporary MCP session/socket cleanup.
+
 ## [0.2.1] - 2026-12-11
 
 ### Added

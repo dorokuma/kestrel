@@ -1,5 +1,6 @@
 #!/bin/bash
-# Isolate Colab CLI OAuth login per account under accounts/<account_id>/.config/colab-cli/token.json.
+# Isolate Colab CLI OAuth login per account under accounts/<account_id>/.config/colab-cli/token.json
+# (or a custom accounts[ACCT].token_file configured in profiles.json).
 set -euo pipefail
 set +x
 
@@ -32,7 +33,19 @@ fi
 ORIG_HOME="${HOME:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_KA="$(cd "$SCRIPT_DIR/.." && pwd)"
-KA="${KESTREL_HOME:-${KA_DIR:-$DEFAULT_KA}}"
+RAW_KA="${KESTREL_HOME:-${KA_DIR:-$DEFAULT_KA}}"
+
+resolve_bootstrap_py() {
+  if command -v python3 >/dev/null 2>&1; then
+    command -v python3
+  else
+    printf 'python3'
+  fi
+}
+
+BOOT_PY="$(resolve_bootstrap_py)"
+KA="$("$BOOT_PY" -c 'import os, sys; print(os.path.abspath(os.path.expanduser(sys.argv[1])))' "$RAW_KA")"
+
 BIN_DIR="$SCRIPT_DIR"
 if [ -f "$KA/bin/colab_keyring.py" ]; then
   BIN_DIR="$KA/bin"
@@ -46,7 +59,7 @@ resolve_py_bin() {
   elif [ -x "$DEFAULT_KA/.venv/bin/python" ]; then
     printf '%s' "$DEFAULT_KA/.venv/bin/python"
   else
-    command -v python3 || echo python3
+    printf '%s' "$BOOT_PY"
   fi
 }
 
@@ -82,14 +95,35 @@ resolve_colab_bin() {
   return 1
 }
 
+PY_BIN="$(resolve_py_bin)"
+PROFILES_JSON="${KA_PROFILES_FILE:-$KA/profiles.json}"
 ACCT_HOME="$KA/accounts/$ACCT"
 ACCT_XDG="$ACCT_HOME/.config"
 ACCT_CFG="$ACCT_XDG/colab-cli"
-TOKEN_TARGET="$ACCT_CFG/token.json"
-CLI_HOME="$ACCT_HOME/.cli-home-$(id -u)"
-mkdir -p "$ACCT_CFG"
-chmod 700 "$ACCT_HOME" "$ACCT_XDG" "$ACCT_CFG"
 
+TOKEN_TARGET="$("$PY_BIN" - "$KA" "$ACCT" "$PROFILES_JSON" <<'PY'
+import json, os, sys
+ka_dir, acct, p_path = sys.argv[1], sys.argv[2], sys.argv[3]
+default_tf = os.path.abspath(os.path.join(ka_dir, "accounts", acct, ".config", "colab-cli", "token.json"))
+if p_path and os.path.isfile(p_path):
+    try:
+        with open(p_path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        accts = raw.get("accounts") if isinstance(raw, dict) else None
+        if isinstance(accts, dict) and isinstance(accts.get(acct), dict):
+            tf = str(accts[acct].get("token_file") or "").strip()
+            if tf and "\n" not in tf and "\r" not in tf:
+                exp = os.path.expanduser(tf)
+                resolved = exp if os.path.isabs(exp) else os.path.join(ka_dir, exp)
+                print(os.path.abspath(resolved))
+                sys.exit(0)
+    except Exception:
+        pass
+print(default_tf)
+PY
+)"
+
+CLI_HOME="$ACCT_HOME/.cli-home-$(id -u)"
 KEYRING_BACKEND="colab_keyring.AccountFileKeyring"
 EFF_PYTHONPATH="${BIN_DIR}${PYTHONPATH:+:$PYTHONPATH}"
 
@@ -99,13 +133,15 @@ if [ "${KESTREL_LOGIN_DRY_RUN:-0}" = "1" ]; then
   exit 0
 fi
 
+mkdir -p "$ACCT_CFG" "$(dirname "$TOKEN_TARGET")"
+chmod 700 "$ACCT_HOME" "$ACCT_XDG" "$ACCT_CFG" "$(dirname "$TOKEN_TARGET")"
+
 CC="$(resolve_colab_bin || true)"
 if [ -z "$CC" ] || [ ! -x "$CC" ]; then
   echo "ERROR: google-colab-cli ('colab') not found. Run ./install.sh first (Python 3.12+)." >&2
   exit 1
 fi
 
-PY_BIN="$(resolve_py_bin)"
 echo "Starting isolated OAuth2 login for account '$ACCT'..."
 echo "Credential path: $TOKEN_TARGET"
-exec "$PY_BIN" "$BIN_DIR/colab_keyring.py" exec "$KA" "$ACCT" "$CC" --auth oauth2 sessions "${@:2}"
+exec "$PY_BIN" "$BIN_DIR/colab_keyring.py" exec --token-file "$TOKEN_TARGET" "$KA" "$ACCT" "$CC" --auth oauth2 sessions "${@:2}"

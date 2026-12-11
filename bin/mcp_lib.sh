@@ -4,8 +4,7 @@
 #  - Direct HTTPS egress to https://colaboratory.googleapis.com/mcp via colab_mcp.py
 #  - Per-slot bound runtime & kernel session files are passed via
 #    $MCP_BOUND_FILE / $MCP_SESSION_FILE before each slot's calls.
-#  - Tokens are held in memory only and never printed. Balance/usage checks stay
-#    on the Colab CLI (the hosted MCP API exposes no usage/balance method).
+#  - Tokens are never printed; balance/usage checks stay on the Colab CLI.
 
 if [ -z "${D:-}" ]; then
   echo "mcp_lib.sh: caller must set D (Kestrel home) before sourcing" >&2
@@ -42,79 +41,166 @@ mcp_log() {
   printf '%s [mcp] %s\n' "$(date '+%F %T')" "$*" >&2
 }
 
+_mcp_is_transient_err_file() {
+  local ef="$1"
+  [ -f "$ef" ] || return 1
+  if grep -qE "^(ERROR: )?(FAILED_PRECONDITION|INVALID_ARGUMENT|PERMISSION_DENIED|NOT_FOUND|ALREADY_EXISTS|UNAUTHENTICATED|RESOURCE_EXHAUSTED):" "$ef" 2>/dev/null; then
+    return 1
+  fi
+  if grep -qE "HTTP (502|503|504)|DEADLINE_EXCEEDED" "$ef" 2>/dev/null; then
+    return 0
+  fi
+  "$MCP_PY" - "$ef" <<'PY' 2>/dev/null
+import pathlib, re, sys
+txt = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+sys.exit(0 if re.search(r"(?<!GPU_)(?<!TPU_)\bUNAVAILABLE\b", txt) else 1)
+PY
+}
+
+_mcp_collect_descendants() {
+  local parent="$1" child
+  for child in $(pgrep -P "$parent" 2>/dev/null || true); do
+    _mcp_collect_descendants "$child"
+    printf '%s\n' "$child"
+  done
+}
+
+_mcp_any_pid_alive() {
+  local p
+  for p in "$@"; do
+    [ -n "$p" ] && kill -0 "$p" 2>/dev/null && return 0
+  done
+  return 1
+}
+
+_mcp_signal_pid_list() {
+  local sig="$1" dpid
+  shift
+  for dpid in "$@"; do
+    if [ -n "$dpid" ]; then
+      kill "-$sig" "$dpid" 2>/dev/null || true
+    fi
+  done
+}
+
+_mcp_kill_remaining_descendants() {
+  local dpid
+  local -a extra=()
+  for dpid in "$@"; do
+    if [ -n "$dpid" ] && kill -0 "$dpid" 2>/dev/null; then
+      mapfile -t extra < <(_mcp_collect_descendants "$dpid")
+      _mcp_signal_pid_list KILL "${extra[@]}"
+    fi
+  done
+}
+
+_mcp_terminate_tree() {
+  local pid="$1" kgrace="${2:-10}"
+  local -a tree=()
+  mapfile -t tree < <(_mcp_collect_descendants "$pid")
+  _mcp_signal_pid_list TERM "${tree[@]}" "$pid"
+  local kdead_ms=$(( $(date +%s%3N) + kgrace * 1000 ))
+  while _mcp_any_pid_alive "$pid" "${tree[@]}" && [ "$(date +%s%3N)" -lt "$kdead_ms" ]; do
+    sleep 0.1
+  done
+  _mcp_kill_remaining_descendants "${tree[@]}" "$pid"
+  _mcp_signal_pid_list KILL "${tree[@]}" "$pid"
+}
+
 # wait_bounded <pid> <timeout-sec> <kill-after-sec> -- wait for a background
-# job (usually a shell function, which `timeout` cannot run); on timeout
-# TERM it, wait kill-after seconds, then KILL. Returns the child's exit
-# code, or 124 on timeout (the `timeout` convention).
-wait_bounded(){
+# job; on timeout terminate its full descendant tree + pid with TERM, wait
+# kill-after seconds, then KILL. Returns child's exit code, or 124 on timeout.
+wait_bounded() {
   local pid="$1" tmo="${2:-60}" kgrace="${3:-10}"
-  local deadline=$(( $(date +%s) + tmo ))
+  local deadline_ms=$(( $(date +%s%3N) + tmo * 1000 ))
   while kill -0 "$pid" 2>/dev/null; do
-    if [ "$(date +%s)" -ge "$deadline" ]; then
-      kill -TERM "$pid" 2>/dev/null || true
-      local kdead=$(( $(date +%s) + kgrace ))
-      while kill -0 "$pid" 2>/dev/null && [ "$(date +%s)" -lt "$kdead" ]; do sleep 1; done
-      kill -KILL "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null
+    if [ "$(date +%s%3N)" -ge "$deadline_ms" ]; then
+      _mcp_terminate_tree "$pid" "$kgrace"
+      wait "$pid" 2>/dev/null || true
       return 124
     fi
-    sleep 1
+    sleep 0.1
   done
-  wait "$pid" 2>/dev/null
+  local wrc=0
+  wait "$pid" 2>/dev/null || wrc=$?
+  return "$wrc"
+}
+
+_mcp_run_child() {
+  "$@" &
+  _MCP_CHILD_PID=$!
+  local _crc=0
+  wait "$_MCP_CHILD_PID" 2>/dev/null || _crc=$?
+  _MCP_CHILD_PID=""
+  return "$_crc"
+}
+
+_mcp_abort_on_sig() {
+  local sig="$1" code="$2"
+  if [ -n "${_MCP_CHILD_PID:-}" ]; then
+    local -a cdesc=()
+    mapfile -t cdesc < <(_mcp_collect_descendants "$_MCP_CHILD_PID")
+    _mcp_signal_pid_list "$sig" "${cdesc[@]}" "$_MCP_CHILD_PID"
+  fi
+  exit "$code"
 }
 
 # mcp_call <tool> [json-args] -- stdout: tool result JSON; non-zero on error.
 mcp_call() {
   local tool="$1" args="${2-}"
-  # NOTE: do NOT write the default as ${2:-{}}: bash parses that as
-  # ${2:-{} + a literal }, appending a stray } to every non-empty args.
   [[ -z "$args" ]] && args="{}"
-  COLAB_QUOTA_PROJECT="$MCP_QUOTA_PROJECT" timeout 700 "$MCP_PY" "$MCP_BIN" call "$tool" "$args"
+  COLAB_QUOTA_PROJECT="$MCP_QUOTA_PROJECT" timeout --foreground 700 "$MCP_PY" "$MCP_BIN" call "$tool" "$args"
 }
 
-# mcp_call_reattach <tool> [json-args] [max-attempts] -- repeat the IDENTICAL
-# call while the endpoint says the work is still in progress (DEADLINE_EXCEEDED
-# / UNAVAILABLE): the server-side work continues and the repeat reattaches to
-# it instead of starting another. Bounded by attempts and a 900s wall clock.
-mcp_call_reattach() {
-  local tool="$1" args="${2-}" attempts="${3:-20}"
+# mcp_call_reattach <tool> [json-args] [max-attempts]
+mcp_call_reattach() (
+  tool="$1"
+  args="${2-}"
+  attempts="${3:-20}"
   [[ -z "$args" ]] && args="{}"
-  local t0 i out rc errf
-  errf=$(mktemp /tmp/kestrel_mcp_err.XXXX)
+  _MCP_CHILD_PID=""
+  outf=$(mktemp /tmp/kestrel_mcp_out.XXXXXX)
+  errf=$(mktemp /tmp/kestrel_mcp_err.XXXXXX)
+  # shellcheck disable=SC2064
+  trap "rm -f '$outf' '$errf'" EXIT
+  trap '_mcp_abort_on_sig TERM 143' TERM
+  trap '_mcp_abort_on_sig INT 130' INT
   t0=$(date +%s)
   for ((i=1; i<=attempts; i++)); do
-    out=$(mcp_call "$tool" "$args" 2>"$errf"); rc=$?
+    rc=0
+    _mcp_run_child mcp_call "$tool" "$args" >"$outf" 2>"$errf" || rc=$?
     if [[ $rc -eq 0 ]]; then
-      printf '%s' "$out"
-      rm -f "$errf"
-      return 0
+      cat "$outf"
+      exit 0
     fi
-    if { grep -qE "DEADLINE_EXCEEDED|UNAVAILABLE" "$errf" || [[ $rc -eq 124 ]]; } \
+    if [[ $rc -eq 130 || $rc -eq 143 ]]; then
+      exit "$rc"
+    fi
+    if { [[ $rc -eq 124 ]] || _mcp_is_transient_err_file "$errf"; } \
        && [[ $(( $(date +%s) - t0 )) -lt 900 ]]; then
       mcp_log "mcp $tool: reattaching ($i/$attempts)"
-      sleep 15
+      _mcp_run_child sleep 15 || true
       continue
     fi
     cat "$errf" >&2
-    rm -f "$errf"
-    return "${rc:-1}"
+    exit "${rc:-1}"
   done
   mcp_log "mcp $tool: gave up after $attempts reattach attempts"
-  rm -f "$errf"
-  return 1
-}
+  exit 1
+)
 
 # mcp_exec <session> -- Python code on stdin, run in that kernel session.
-# Prints the code's stdout/stderr to stdout. Fails if the call fails or the
-# kernel reports an executionError. A timeout reattaches once with the
-# identical call (same executionId): the code keeps running server-side, so
-# a blind retry would run it twice.
-mcp_exec() {
-  local session="$1"
-  local code_file args_file errf
-  code_file=$(mktemp /tmp/kestrel_mcp_exec_code.XXXX.py)
-  args_file=$(mktemp /tmp/kestrel_mcp_exec_args.XXXX.json)
-  errf=$(mktemp /tmp/kestrel_mcp_exec_err.XXXX)
+mcp_exec() (
+  session="$1"
+  _MCP_CHILD_PID=""
+  code_file=$(mktemp /tmp/kestrel_mcp_exec_code.XXXXXX.py)
+  args_file=$(mktemp /tmp/kestrel_mcp_exec_args.XXXXXX.json)
+  out_file=$(mktemp /tmp/kestrel_mcp_exec_out.XXXXXX.json)
+  errf=$(mktemp /tmp/kestrel_mcp_exec_err.XXXXXX)
+  # shellcheck disable=SC2064
+  trap "rm -f '$code_file' '$args_file' '$out_file' '$errf'" EXIT
+  trap '_mcp_abort_on_sig TERM 143' TERM
+  trap '_mcp_abort_on_sig INT 130' INT
   cat > "$code_file"
   "$MCP_PY" - "$session" "$code_file" "$args_file" <<'PYEOF'
 import json, pathlib, sys, uuid
@@ -123,78 +209,96 @@ code = pathlib.Path(code_file).read_text(encoding="utf-8")
 with open(args_file, "w", encoding="utf-8") as af:
     json.dump({"session": session, "code": code, "executionId": str(uuid.uuid4())}, af)
 PYEOF
-  local args out rc
   args=$(cat "$args_file")
-  out=$(COLAB_QUOTA_PROJECT="$MCP_QUOTA_PROJECT" timeout 320 "$MCP_PY" "$MCP_BIN" call execute_code "$args" 2>"$errf"); rc=$?
-  if [[ $rc -ne 0 ]] && { [[ $rc -eq 124 ]] || grep -qE "DEADLINE_EXCEEDED|UNAVAILABLE" "$errf"; }; then
+  rc=0
+  _mcp_run_child env COLAB_QUOTA_PROJECT="$MCP_QUOTA_PROJECT" timeout --foreground 320 "$MCP_PY" "$MCP_BIN" call execute_code "$args" >"$out_file" 2>"$errf" || rc=$?
+  if [[ $rc -eq 130 || $rc -eq 143 ]]; then
+    exit "$rc"
+  fi
+  if [[ $rc -ne 0 ]] && { [[ $rc -eq 124 ]] || _mcp_is_transient_err_file "$errf"; }; then
     mcp_log "mcp execute_code timed out; reattaching once with the same executionId"
-    out=$(COLAB_QUOTA_PROJECT="$MCP_QUOTA_PROJECT" timeout 320 "$MCP_PY" "$MCP_BIN" call execute_code "$args" 2>"$errf"); rc=$?
+    rc=0
+    _mcp_run_child env COLAB_QUOTA_PROJECT="$MCP_QUOTA_PROJECT" timeout --foreground 320 "$MCP_PY" "$MCP_BIN" call execute_code "$args" >"$out_file" 2>"$errf" || rc=$?
+    if [[ $rc -eq 130 || $rc -eq 143 ]]; then
+      exit "$rc"
+    fi
   fi
   if [[ $rc -ne 0 ]]; then
     cat "$errf" >&2
-    rm -f "$code_file" "$args_file" "$errf"
-    return "$rc"
+    exit "$rc"
   fi
-  rm -f "$code_file" "$args_file" "$errf"
-  "$MCP_PY" -c '
-import json, sys
-r = json.loads(sys.argv[1])
+  "$MCP_PY" - "$out_file" <<'PYEOF'
+import json, pathlib, sys
+raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+r = json.loads(raw) if raw.strip() else {}
 out = (r.get("stdout") or "") + (r.get("stderr") or "")
 sys.stdout.write(out)
 err = r.get("executionError")
 if err:
-    print("execute_code executionError:", json.dumps(err)[:2000], file=sys.stderr)
+    print("execute_code executionError:", json.dumps(err, ensure_ascii=False)[:2000], file=sys.stderr)
     sys.exit(1)
-' "$out"
-}
+PYEOF
+)
 
 # Stop ONLY this runtime, never anything else. Needs MCP_RUNTIME set.
-# Returns the delete_runtime call's status (callers must not fake success).
 mcp_stop_this_vm() {
-  local reason="${1:-unspecified}" rc
+  local reason="${1:-unspecified}" rc=0 del_args stop_log
+  if [ -z "${MCP_RUNTIME:-}" ]; then
+    mcp_log "mcp_stop_this_vm refused: empty MCP_RUNTIME (reason=$reason)"
+    return 1
+  fi
+  mkdir -p "$D/logs"
+  stop_log="$D/logs/mcp_stop.log"
+  del_args=$(MCP_TARGET_RT="$MCP_RUNTIME" "$MCP_PY" -c 'import json, os; print(json.dumps({"name": os.environ["MCP_TARGET_RT"]}))') || return 1
   mcp_log "mcp_stop_this_vm reason=$reason runtime=$MCP_RUNTIME"
-  mcp_call delete_runtime "{\"name\": \"$MCP_RUNTIME\"}" >> "$D/mcp_stop.log" 2>&1; rc=$?
-  echo "$reason $(date '+%F %T %z') rc=$rc" >> "$D/mcp_stop.log"
+  mcp_call delete_runtime "$del_args" >> "$stop_log" 2>&1 || rc=$?
+  echo "$reason $(date '+%F %T %z') rc=$rc" >> "$stop_log"
   return "$rc"
 }
 
-# mcp_list_runtimes -- print runtime resource names (runtimes/...), one per
-# line. Empty output with rc 0 means no runtimes; non-zero means the query
-# itself failed (callers must NOT treat that as "none").
-mcp_list_runtimes() {
-  local out errf
-  errf=$(mktemp /tmp/kestrel_mcp_list.XXXXXX)
-  if ! out=$(mcp_call list_runtimes 2>"$errf"); then
-    cat "$errf" >&2
-    rm -f "$errf"
-    return 1
+# mcp_list_runtimes -- print runtime resource names (runtimes/...), one per line.
+mcp_list_runtimes() (
+  rc=0
+  _MCP_CHILD_PID=""
+  outf=$(mktemp /tmp/kestrel_mcp_list_out.XXXXXX.json)
+  errf=$(mktemp /tmp/kestrel_mcp_list_err.XXXXXX)
+  # shellcheck disable=SC2064
+  trap "rm -f '$outf' '$errf'" EXIT
+  trap '_mcp_abort_on_sig TERM 143' TERM
+  trap '_mcp_abort_on_sig INT 130' INT
+  _mcp_run_child mcp_call list_runtimes >"$outf" 2>"$errf" || rc=$?
+  if [ "$rc" -eq 130 ] || [ "$rc" -eq 143 ]; then
+    exit "$rc"
   fi
-  rm -f "$errf"
-  "$MCP_PY" -c '
-import json, sys
-r = json.loads(sys.argv[1]) or {}
-for rt in r.get("runtimes") or []:
-    if rt.get("name"):
+  if [ "$rc" -ne 0 ]; then
+    cat "$errf" >&2
+    exit 1
+  fi
+  "$MCP_PY" - "$outf" <<'PYEOF'
+import json, pathlib, sys
+raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+r = json.loads(raw) if raw.strip() else {}
+for rt in (r or {}).get("runtimes") or []:
+    if isinstance(rt, dict) and rt.get("name"):
         print(rt["name"])
-' "$out"
-}
+PYEOF
+)
 
-# mcp_runtime_present <runtime-name> -- 0 present, 1 listed but absent,
-# 2 list query failed.
+# mcp_runtime_present <runtime-name> -- 0 present, 1 listed but absent, 2 query failed.
 mcp_runtime_present() {
-  local want="$1" names
-  names=$(mcp_list_runtimes) || return 2
+  local want="$1" names rc=0
+  names=$(mcp_list_runtimes) || rc=$?
+  [ "$rc" -ne 0 ] && return 2
   [ -z "$names" ] && return 1
   printf '%s\n' "$names" | grep -Fxq -- "$want"
 }
 
-# mcp_sanitize_session_id <raw> -- normalize arbitrary slot/session string into
-# a Colab AIP-122 sessionId matching ^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$.
+# mcp_sanitize_session_id <raw> -- normalize into Colab AIP-122 sessionId.
 mcp_sanitize_session_id() {
   local raw="${1-}"
-  "${MCP_PY:-python3}" -c '
-import hashlib, re, sys
-orig = sys.argv[1].strip()
+  MCP_RAW_SID="$raw" "${MCP_PY:-python3}" -c '
+import hashlib, os, re, sys
+orig = os.environ.get("MCP_RAW_SID", "").strip()
 s = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9-]+", "-", orig.lower())).strip("-")
 if not s:
     s = "k-session"
@@ -204,50 +308,60 @@ if len(s) > 63:
     h = hashlib.sha1(orig.encode("utf-8")).hexdigest()[:8]
     s = (s[:54].rstrip("-") or "k") + "-" + h
 sys.stdout.write(s)
-' "$raw"
+'
 }
 
-# mcp_ensure_session -- print the kernel session name for this runtime,
-# creating it (normalized sessionId from $MCP_SESSION_ID) if the local record
-# is missing. Needs the bound runtime in $MCP_BOUND_FILE (or MCP_RUNTIME set).
+mcp_create_named_session() {
+  local runtime="$1" sid="$2" create_args out="" rc=0
+  create_args=$(MCP_RT="$runtime" MCP_SID="$sid" "$MCP_PY" -c 'import json, os; print(json.dumps({"parent": os.environ["MCP_RT"], "sessionId": os.environ["MCP_SID"]}))') || return 1
+  out=$(mcp_call create_session "$create_args") || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    [ -n "$out" ] && printf '%s\n' "$out" >&2
+    return "$rc"
+  fi
+  printf '%s' "$out" | "$MCP_PY" -c 'import json, sys; print(json.load(sys.stdin)["name"])'
+}
+
+mcp_find_existing_session() {
+  local runtime="$1" sid="$2" list_args listed
+  list_args=$(MCP_RT="$runtime" "$MCP_PY" -c 'import json, os; print(json.dumps({"parent": os.environ["MCP_RT"]}))') || return 1
+  listed=$(mcp_call list_sessions "$list_args" 2>/dev/null) || listed=""
+  printf '%s' "$listed" | MCP_RT="$runtime" MCP_SID="$sid" "$MCP_PY" -c '
+import json, os, sys
+raw = sys.stdin.read().strip()
+r = json.loads(raw) if raw else {}
+want = os.environ["MCP_RT"] + "/sessions/" + os.environ["MCP_SID"]
+for s in (r or {}).get("sessions") or []:
+    if isinstance(s, dict) and str(s.get("name") or "") == want:
+        print(s["name"])
+        sys.exit(0)
+' 2>/dev/null || true
+}
+
+# mcp_ensure_session -- print kernel session name for bound runtime, creating if needed.
 mcp_ensure_session() {
-  local runtime session
-  runtime="${MCP_RUNTIME:-$(tr -d '[:space:]' < "$MCP_BOUND_FILE" 2>/dev/null)}"
+  local runtime session=""
+  runtime="${MCP_RUNTIME:-$(tr -d '[:space:]' < "$MCP_BOUND_FILE" 2>/dev/null || true)}"
   if [ -z "$runtime" ]; then
     mcp_log "mcp_ensure_session: no bound runtime"
     return 1
   fi
   if [ -f "$MCP_SESSION_FILE" ]; then
-    session=$(tr -d '[:space:]' < "$MCP_SESSION_FILE" 2>/dev/null)
-    if [ -n "$session" ]; then
+    session=$(tr -d '[:space:]' < "$MCP_SESSION_FILE" 2>/dev/null || true)
+    if [[ "$session" == "$runtime/sessions/"* ]]; then
       printf '%s' "$session"
       return 0
     fi
+    session=""
   fi
-  local raw_sid="${MCP_SESSION_ID:-default-slot-01}"
   local sid
-  sid=$(mcp_sanitize_session_id "$raw_sid")
+  sid=$(mcp_sanitize_session_id "${MCP_SESSION_ID:-default-slot-01}")
   [ -z "$sid" ] && sid="k-session"
-  local listed
-  listed=$(mcp_call list_sessions "{\"parent\": \"$runtime\"}" 2>/dev/null) || listed=""
-  session=$(MCP_SID="$sid" "$MCP_PY" -c '
-import json, os, sys
-r = json.loads(sys.argv[1]) if sys.argv[1] else {}
-want = "/sessions/" + os.environ["MCP_SID"]
-for s in r.get("sessions") or []:
-    if (s.get("name") or "").endswith(want):
-        print(s["name"])
-        sys.exit(0)
-' "$listed" 2>/dev/null)
+  session=$(mcp_find_existing_session "$runtime" "$sid") || return 1
   if [ -z "$session" ]; then
-    local out rc
-    out=$(mcp_call create_session "{\"parent\": \"$runtime\", \"sessionId\": \"$sid\"}"); rc=$?
-    if [ "$rc" -ne 0 ]; then
-      [ -n "$out" ] && printf '%s\n' "$out" >&2
-      return "$rc"
-    fi
-    session=$("$MCP_PY" -c 'import json,sys; print(json.loads(sys.argv[1])["name"])' "$out") || return 1
+    session=$(mcp_create_named_session "$runtime" "$sid") || return $?
   fi
+  mkdir -p "$(dirname "$MCP_SESSION_FILE")"
   printf '%s\n' "$session" > "$MCP_SESSION_FILE"
   chmod 600 "$MCP_SESSION_FILE" 2>/dev/null || true
   printf '%s' "$session"

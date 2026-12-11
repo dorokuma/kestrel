@@ -1807,6 +1807,9 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
                 self.assertTrue(any("Pro (pro_a)" in t for t in texts_2p) and any("Pro (pro_b)" in t for t in texts_2p))
                 race_2p = tg_bot.start_race_task("l4", profile=prof_2p)
                 self.assertEqual((race_2p["status"], race_2p["slots"]), ("ok", ["pro-slot-01", "pro-slot-02"]))
+                self.assertTrue(tg_bot.is_slot_occupied("pro-slot-01"))
+                tg_bot.mark_slot_task_stopped("pro-slot-01")
+                tg_bot.mark_slot_task_stopped("pro-slot-02")
                 combo_2p = tg_bot.start_dual_l4_combo(profile=prof_2p, spec_id="l4")
                 self.assertEqual([x[1] for x in combo_2p["plan"]], ["pro-slot-01", "pro-slot-02"])
 
@@ -1922,9 +1925,17 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             proc = sp.run(["bash", login_bin, "primary_pro"], env=env, capture_output=True, text=True, timeout=10)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             cfg_dir = os.path.join(tmpdir, "accounts", "primary_pro", ".config", "colab-cli")
-            self.assertTrue(os.path.isdir(cfg_dir))
-            self.assertEqual(stat.S_IMODE(os.stat(cfg_dir).st_mode), 0o700)
+            self.assertFalse(os.path.exists(cfg_dir))
             self.assertIn(f"TOKEN_FILE={cfg_dir}/token.json", proc.stdout)
+            custom_tf = os.path.join(tmpdir, "vault", "custom_pro_tok.json")
+            pathlib.Path(tmpdir, "profiles.json").write_text(
+                json.dumps({"accounts": {"primary_pro": {"token_file": "vault/custom_pro_tok.json", "quota_project": "p1"}}}),
+                encoding="utf-8",
+            )
+            proc_custom = sp.run(["bash", login_bin, "primary_pro"], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(proc_custom.returncode, 0, proc_custom.stderr)
+            self.assertIn(f"TOKEN_FILE={custom_tf}", proc_custom.stdout)
+            self.assertFalse(os.path.exists(os.path.dirname(custom_tf)))
 
     def test_install_sh_systemd_rendering_with_spaces_and_keepalive_once(self) -> None:
         import shutil
@@ -2015,16 +2026,23 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
         import requests
 
         with mock.patch("colab_token.headers", return_value={"Authorization": "Bearer fake", "x-goog-user-project": "proj-1"}):
-            client = colab_mcp.ColabMCP(timeout=5.0)
+            client = colab_mcp.ColabMCP(timeout=5.0, retry_base_delay=0.01)
 
-        sse_resp = mock.Mock()
+        sse_lines = [
+            b": heartbeat",
+            b"event: message",
+            b'data: {"jsonrpc":"2.0","method":"notifications/progress"}',
+            b"",
+            b'data: {"jsonrpc":"2.0","id":999,"result":{"structuredContent":{"stdout":"wrong-id\\n"}}}',
+            b"",
+            b'data: {"jsonrpc":"2.0","id":2,"result":{"structuredContent":{"stdout":"hello \xe4\xb8\x96\xe7\x95\x8c\\n"}}}',
+            b"",
+        ]
+        sse_resp = mock.MagicMock()
+        sse_resp.__enter__.return_value = sse_resp
         sse_resp.status_code = 200
-        sse_resp.headers = {"content-type": "text/event-stream; charset=utf-8"}
-        sse_resp.text = (
-            'event: message\n'
-            'data: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n'
-            'data: {"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"stdout":"hello\\n"}}}\n'
-        )
+        sse_resp.headers = {"content-type": "text/event-stream"}
+        sse_resp.iter_lines.return_value = sse_lines
         attempts = {"n": 0}
 
         def fake_post(*_a, **_kw):
@@ -2035,7 +2053,8 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
 
         client.session.post = fake_post  # type: ignore[method-assign]
         out = client.call_reattaching("execute_code", {"session": "s", "code": "print('hello')", "executionId": "e1"}, attempts=3)
-        self.assertEqual(out, {"stdout": "hello\n"})
+        client.close()
+        self.assertEqual(out, {"stdout": "hello 世界\n"})
         self.assertEqual(attempts["n"], 2)
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2155,13 +2174,17 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             pathlib.Path(fake_colab).write_text(
                 "#!/bin/bash\n"
                 "python3 - \"$@\" <<'PY'\n"
-                "import json, os, pathlib, sys\n"
+                "import json, os, pathlib, stat, sys\n"
+                "sc_oauth = os.path.join(os.environ.get('HOME', ''), '.colab-cli-oauth-config.json')\n"
                 f"pathlib.Path({cap_env!r}).write_text(json.dumps({{\n"
                 "  'argv': sys.argv[1:],\n"
                 "  'backend': os.environ.get('PYTHON_KEYRING_BACKEND', ''),\n"
                 "  'pythonpath': os.environ.get('PYTHONPATH', ''),\n"
                 "  'tok': os.environ.get('COLAB_CLI_TOKEN', ''),\n"
                 "  'home': os.environ.get('HOME', ''),\n"
+                "  'xdg_data': os.environ.get('XDG_DATA_HOME', ''),\n"
+                "  'oauth_exists': os.path.isfile(sc_oauth),\n"
+                "  'oauth_mode': stat.S_IMODE(os.stat(sc_oauth).st_mode) if os.path.isfile(sc_oauth) else 0,\n"
                 "}), encoding='utf-8')\n"
                 "PY\n",
                 encoding="utf-8",
@@ -2185,9 +2208,10 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             self.assertEqual(captured["tok"], tok_target)
             self.assertIn(".cli-home-", os.path.basename(captured["home"]))
             self.assertNotEqual(os.path.realpath(captured["home"]), os.path.realpath(os.path.join(tmpdir, "accounts", "primary_pro")))
-            bridged_scratch = os.path.join(captured["home"], ".colab-cli-oauth-config.json")
-            self.assertTrue(os.path.isfile(bridged_scratch))
-            self.assertEqual(stat.S_IMODE(os.stat(bridged_scratch).st_mode), 0o600)
+            self.assertTrue(captured["oauth_exists"])
+            self.assertEqual(captured["oauth_mode"], 0o600)
+            self.assertTrue(captured["xdg_data"].startswith(captured["home"]))
+            self.assertFalse(os.path.exists(captured["home"]))
 
             # Verify tg_bot.get_cu_usage injects AccountFileKeyring + scratch HOME + canonical COLAB_CLI_TOKEN
             seen_env: dict[str, str] = {}
@@ -2307,8 +2331,10 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                 )
                 self.assertEqual(u_res.returncode, 0, u_res.stderr or u_res.stdout)
                 self.assertIn("88.40", u_res.stdout)
-                uid_settings = os.path.join(tmpdir, "accounts", "primary_pro", f".cli-home-{sim_uid}", ".config", "colab-cli", "settings.json")
-                self.assertTrue(os.path.isfile(uid_settings))
+                leftover_scratches = [
+                    fn for fn in os.listdir(os.path.join(tmpdir, "accounts", "primary_pro")) if fn.startswith(".cli-home-")
+                ]
+                self.assertEqual(leftover_scratches, [])
                 self.assertTrue(os.path.isfile(canon_tok))
                 self.assertEqual(stat.S_IMODE(os.stat(canon_tok).st_mode), 0o600)
 
@@ -3545,7 +3571,8 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                         break
                     time.sleep(0.05)
                 self.assertTrue(os.path.isfile(tun_marker))
-                tpid = int(pathlib.Path(sdir, "tunnel.pid").read_text(encoding="utf-8").strip())
+                tpid_parts = pathlib.Path(sdir, "tunnel.pid").read_text(encoding="utf-8").split()
+                tpid = int(tpid_parts[0])
                 self.assertNotEqual(tpid, decoy.pid)
                 os.kill(tpid, 9)
                 try:
@@ -4359,6 +4386,893 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                         self.assertIn("[Qwen-Coder]", tg_bot.build_panel_text(prof))
             finally:
                 httpd.shutdown()
+
+    def test_wave1_colab_token_freshness_locking_and_mcp_401_reattach(self) -> None:
+        import datetime as dt
+        import stat
+        import types
+        import colab_mcp
+        import colab_token
+
+        google_mod, auth_mod = types.ModuleType("google"), types.ModuleType("google.auth")
+        trans_mod, req_mod = types.ModuleType("google.auth.transport"), types.ModuleType("google.auth.transport.requests")
+        req_mod.Request = lambda session=None: ("req", session)  # type: ignore[attr-defined]
+        exc_mod = types.ModuleType("google.auth.exceptions")
+        exc_mod.RefreshError = type("RefreshError", (Exception,), {})  # type: ignore[attr-defined]
+        oauth2_mod, creds_mod = types.ModuleType("google.oauth2"), types.ModuleType("google.oauth2.credentials")
+        google_mod.auth, google_mod.oauth2 = auth_mod, oauth2_mod  # type: ignore[attr-defined]
+        auth_mod.transport, auth_mod.exceptions = trans_mod, exc_mod  # type: ignore[attr-defined]
+        trans_mod.requests, oauth2_mod.credentials = req_mod, creds_mod  # type: ignore[attr-defined]
+        fake_mods = {
+            "google": google_mod, "google.auth": auth_mod, "google.auth.transport": trans_mod,
+            "google.auth.transport.requests": req_mod, "google.auth.exceptions": exc_mod,
+            "google.oauth2": oauth2_mod, "google.oauth2.credentials": creds_mod,
+        }
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing_tf = os.path.join(tmpdir, "missing_token.json")
+            with self.assertRaises(colab_token.ColabTokenError):
+                colab_token.access_token(missing_tf)
+
+            tf = os.path.join(tmpdir, "token.json")
+            future_iso = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=20)).isoformat().replace("+00:00", "Z")
+            pathlib.Path(tf).write_text(
+                json.dumps({"token": "tok-cached", "refresh_token": "1//old", "client_id": "cid", "token_uri": "https://oauth2.googleapis.com/token", "expiry": future_iso, "custom_field": "keep"}),
+                encoding="utf-8",
+            )
+            refreshes = {"n": 0}
+
+            class StubCreds:
+                def __init__(self, *_a: object, **_k: object) -> None:
+                    self.scopes = [colab_token.SCOPE]
+                    self.token = "tok-cached"
+                    self.refresh_token = "1//old"
+                    self.expiry = dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=20)
+
+                def refresh(self, _req: object) -> None:
+                    refreshes["n"] += 1
+                    self.token = "tok-rotated"
+                    self.refresh_token = "1//rotated"
+                    self.expiry = dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1)
+
+            creds_mod.Credentials = types.SimpleNamespace(from_authorized_user_file=StubCreds)  # type: ignore[attr-defined]
+            with mock.patch.dict(sys.modules, fake_mods):
+                self.assertEqual(colab_token.access_token(tf), "tok-cached")
+                self.assertEqual(refreshes["n"], 0)
+                self.assertEqual(colab_token.access_token(tf, force_refresh=True), "tok-rotated")
+                self.assertEqual(refreshes["n"], 1)
+
+            saved = json.loads(pathlib.Path(tf).read_text(encoding="utf-8"))
+            self.assertEqual(saved["token"], "tok-rotated")
+            self.assertEqual(saved["refresh_token"], "1//rotated")
+            self.assertEqual(saved["custom_field"], "keep")
+            self.assertEqual(stat.S_IMODE(os.stat(tf).st_mode), 0o600)
+            self.assertTrue(os.path.isfile(f"{tf}.lock"))
+
+            self.assertFalse(colab_mcp.ToolError("FAILED_PRECONDITION: quota exceeded").reattach)
+            self.assertFalse(colab_mcp.ToolError("GPU_UNAVAILABLE: out of stock").reattach)
+            self.assertTrue(colab_mcp.ToolError("HTTP 503: upstream unavailable").reattach)
+            self.assertTrue(colab_mcp.ToolError("DEADLINE_EXCEEDED: rpc timeout").reattach)
+            self.assertTrue(colab_mcp.ToolError('{"code": 14, "message": "UNAVAILABLE: transport closing"}').reattach)
+
+            hdr_calls: list[bool] = []
+
+            def fake_headers(token_path=None, project_override=None, force_refresh=False):
+                hdr_calls.append(bool(force_refresh))
+                return {"Authorization": f"Bearer {'fresh' if force_refresh else 'stale'}", "x-goog-user-project": project_override or "p1"}
+
+            r401 = mock.MagicMock()
+            r401.__enter__.return_value = r401
+            r401.status_code = 401
+            r401.headers = {"content-type": "application/json"}
+            r401.content = b'{"error":"unauthenticated"}'
+
+            r200 = mock.MagicMock()
+            r200.__enter__.return_value = r200
+            r200.status_code = 200
+            r200.headers = {"content-type": "text/event-stream"}
+            r200.iter_lines.return_value = [
+                b'data: {"jsonrpc":"2.0","id":1,',
+                b'data: "result":{"tools":[{"name":"t_empty","description":""}]}}',
+                b"",
+            ]
+            with mock.patch("colab_token.headers", side_effect=fake_headers):
+                with colab_mcp.ColabMCP(timeout=5.0, token_file=tf, quota_project="qp-test", retry_base_delay=0.0) as mcp_c:
+                    mcp_c.session.post = mock.Mock(side_effect=[r401, r200])  # type: ignore[method-assign]
+                    tools = mcp_c.tools()
+            self.assertEqual(hdr_calls, [False, True])
+            self.assertEqual(tools, [{"name": "t_empty", "description": ""}])
+
+            # Split \r and \n across TCP chunks + \x1c byte in real requests.Response.iter_lines(delimiter=b"\n")
+            class _ChunkedRaw:
+                def __init__(self, chunks: list[bytes]) -> None:
+                    self._it = iter(chunks)
+
+                def stream(self, *_a: object, **_k: object):
+                    return self._it
+
+            real_sse = colab_mcp.requests.Response()
+            real_sse.status_code = 200
+            real_sse.headers["content-type"] = "text/event-stream"
+            real_sse.raw = _ChunkedRaw([
+                b": keepalive\x1cping\r",
+                b'\ndata: {"jsonrpc":"2.0","id":7,\r',
+                b'\ndata: "result":{"val":"a\\u001cb"}}\r\n\r\n',
+            ])
+            self.assertEqual(colab_mcp._read_sse_terminal_message(real_sse, 7)["result"], {"val": "a\x1cb"})
+
+    def test_wave1_tg_notify_safe_dotenv_redaction_and_mcp_session_prefix(self) -> None:
+        import subprocess as sp
+        import time
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pwn_f = os.path.join(tmpdir, "pwned")
+            curl_dump = os.path.join(tmpdir, "curl_dump.json")
+            fake_bin = os.path.join(tmpdir, "fakebin")
+            os.makedirs(fake_bin, exist_ok=True)
+            fake_curl = os.path.join(fake_bin, "curl")
+            pathlib.Path(fake_curl).write_text(
+                f"#!{sys.executable}\nimport json, pathlib, sys\n"
+                f"pathlib.Path({curl_dump!r}).write_text(json.dumps({{'argv': sys.argv[1:], 'stdin': sys.stdin.read()}}), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_curl, 0o755)
+            pathlib.Path(tmpdir, ".env").write_text(
+                f"TG_BOT_TOKEN=9999999:ENV_FILE_BOT_TOKEN_1234567890ABC\nTG_CHAT_ID=88888\nBAD=$(touch {pwn_f})\n",
+                encoding="utf-8",
+            )
+            env = dict(os.environ, KESTREL_HOME=tmpdir, TG_BOT_TOKEN="7777777:CALLER_OVERRIDE_TOKEN_1234567890", PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
+            synth_ya = "ya29" + ".AccessTok123"
+            raw_msg = f"leak hf_abcdef123456 1//0gRefreshTok {synth_ya} eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0 1234567:ABCDEFGHIJKLMNOPQRSTUVWX_12345"
+            r = sp.run(["bash", os.path.join(_REPO_ROOT, "bin", "tg_notify.sh"), raw_msg], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertFalse(os.path.exists(pwn_f))
+            recorded = json.loads(pathlib.Path(curl_dump).read_text(encoding="utf-8"))
+            self.assertNotIn("CALLER_OVERRIDE_TOKEN", " ".join(recorded["argv"]))
+            self.assertIn("7777777:CALLER_OVERRIDE_TOKEN_1234567890", recorded["stdin"])
+            sent_args = " ".join(recorded["argv"])
+            for tok_piece in ("hf_abcdef", "1//0gRefresh", "AccessTok123", "eyJhbGci", "ABCDEFGHIJKLMNOPQRSTUVWX"):
+                self.assertNotIn(tok_piece, sent_args)
+
+            # mcp_acct.sh missing <tool> exits 2; mcp_ensure_session rejects mismatched runtime session & mcp_stop_this_vm writes logs/mcp_stop.log
+            r_no_tool = sp.run(["bash", os.path.join(_REPO_ROOT, "bin", "mcp_acct.sh"), "primary_pro"], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(r_no_tool.returncode, 2)
+
+            fake_mcp = os.path.join(tmpdir, "fake_mcp.py")
+            mcp_calls = os.path.join(tmpdir, "mcp_calls.jsonl")
+            pathlib.Path(fake_mcp).write_text(
+                "import json, pathlib, sys\n"
+                "tool = sys.argv[2]; args = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}\n"
+                f"with open({mcp_calls!r}, 'a', encoding='utf-8') as f: f.write(json.dumps([tool, args]) + '\\n')\n"
+                "if tool == 'list_sessions': print(json.dumps({'sessions': []}))\n"
+                "elif tool == 'create_session': print(json.dumps({'name': args['parent'] + '/sessions/' + args['sessionId']}))\n"
+                "else: print('{}')\n",
+                encoding="utf-8",
+            )
+            sess_f = os.path.join(tmpdir, "mcp_session")
+            pathlib.Path(sess_f).write_text("runtimes/rt-old/sessions/k-pro-slot-01\n", encoding="utf-8")
+            lib_sh = os.path.join(_REPO_ROOT, "bin", "mcp_lib.sh")
+            cmd = (
+                f"D={tmpdir!r}; MCP_PY={sys.executable!r}; MCP_BIN={fake_mcp!r}; "
+                f"MCP_RUNTIME='runtimes/rt-new'; MCP_SESSION_ID='k-pro-slot-01'; MCP_SESSION_FILE={sess_f!r}; "
+                f". {lib_sh!r}; s=$(mcp_ensure_session); echo S=$s; mcp_stop_this_vm 'unit-test-stop'"
+            )
+            out_lib = sp.check_output(["bash", "-c", cmd], text=True, timeout=10)
+            self.assertIn("S=runtimes/rt-new/sessions/k-pro-slot-01", out_lib)
+            self.assertTrue(os.path.isfile(os.path.join(tmpdir, "logs", "mcp_stop.log")))
+
+            # wait_bounded reaps grandchild tree & waits >= 1.0s; mcp_exec exits 143 on SIGTERM without reattaching
+            gpid_f = os.path.join(tmpdir, "grandchild.pid")
+            t_wb0 = time.monotonic()
+            wb_res = sp.run(
+                [
+                    "bash", "-c",
+                    f"D={tmpdir!r}; . {lib_sh!r}; "
+                    f"(trap '' TERM; bash -c 'sleep 30 & echo $! > {gpid_f!r}; wait') & "
+                    "p=$!; wait_bounded \"$p\" 1 1",
+                ],
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(wb_res.returncode, 124)
+            self.assertGreaterEqual(time.monotonic() - t_wb0, 0.95)
+            gpid = int(pathlib.Path(gpid_f).read_text(encoding="utf-8").strip())
+            with self.assertRaises(ProcessLookupError):
+                os.kill(gpid, 0)
+
+            slow_mcp = os.path.join(tmpdir, "slow_mcp.py")
+            exec_cnt_f = os.path.join(tmpdir, "exec_cnt")
+            ready_exec_f = os.path.join(tmpdir, "exec_ready")
+            pathlib.Path(slow_mcp).write_text(
+                "import os, pathlib, sys, time\n"
+                f"p = pathlib.Path({exec_cnt_f!r}); n = int(p.read_text() if p.exists() else '0') + 1; p.write_text(str(n))\n"
+                "sys.stderr.write('HTTP 503: transient\\n'); sys.stderr.flush()\n"
+                f"pathlib.Path({ready_exec_f!r}).write_text(str(os.getpid()))\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            exec_proc = sp.Popen(
+                [
+                    "bash", "-c",
+                    f"D={tmpdir!r}; MCP_PY={sys.executable!r}; MCP_BIN={slow_mcp!r}; . {lib_sh!r}; "
+                    "mcp_exec 'runtimes/r/sessions/s' <<< 'print(1)'",
+                ],
+                start_new_session=True, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE, text=True,
+            )
+            try:
+                for _ in range(40):
+                    if os.path.isfile(ready_exec_f):
+                        break
+                    time.sleep(0.05)
+                os.killpg(exec_proc.pid, 15)
+                exec_proc.communicate(timeout=5)
+                self.assertIn(exec_proc.returncode, (143, -15))
+                self.assertEqual(pathlib.Path(exec_cnt_f).read_text(encoding="utf-8"), "1")
+            finally:
+                if exec_proc.poll() is None:
+                    os.killpg(exec_proc.pid, 9)
+                exec_proc.communicate(timeout=5)
+
+            fast503_mcp = os.path.join(tmpdir, "fast503_mcp.py")
+            reatt_cnt_f = os.path.join(tmpdir, "reatt_cnt")
+            pathlib.Path(fast503_mcp).write_text(
+                "import pathlib, sys\n"
+                f"p = pathlib.Path({reatt_cnt_f!r}); n = int(p.read_text() if p.exists() else '0') + 1; p.write_text(str(n))\n"
+                "sys.stderr.write('HTTP 503: transient\\n'); sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            reatt_proc = sp.Popen(
+                ["bash", "-c", f"D={tmpdir!r}; MCP_PY={sys.executable!r}; MCP_BIN={fast503_mcp!r}; . {lib_sh!r}; mcp_call_reattach list_runtimes '{{}}' 5"],
+                start_new_session=True, stdin=sp.DEVNULL, stdout=sp.PIPE, stderr=sp.PIPE, text=True,
+            )
+            try:
+                for _ in range(40):
+                    if os.path.isfile(reatt_cnt_f):
+                        break
+                    time.sleep(0.05)
+                time.sleep(0.1)
+                os.killpg(reatt_proc.pid, 15)
+                reatt_proc.communicate(timeout=5)
+                self.assertIn(reatt_proc.returncode, (143, -15))
+                self.assertEqual(pathlib.Path(reatt_cnt_f).read_text(encoding="utf-8"), "1")
+            finally:
+                if reatt_proc.poll() is None:
+                    os.killpg(reatt_proc.pid, 9)
+                reatt_proc.communicate(timeout=5)
+
+    def test_wave1_keepalive_custom_slots_disambig_and_midprobe_down_guard(self) -> None:
+        import subprocess as sp
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/train-l4"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            profs = {
+                "accounts": {
+                    "acct_east": {"tier": "Pro", "slot_prefix": "alpha_team_shared_inference_cluster_east", "quota_project": "p-east"},
+                    "acct_west": {"tier": "Pro", "slot_prefix": "alpha_team_shared_inference_cluster_west", "quota_project": "p-west"},
+                },
+                "profiles": {"p1": {"name": "P1", "gpu": "L4"}},
+            }
+            pathlib.Path(tmpdir, "profiles.json").write_text(json.dumps(profs), encoding="utf-8")
+            ka_sh = os.path.join(_REPO_ROOT, "keepalive.sh")
+            base_out = sp.check_output(
+                ["bash", "-c", f"KA={tmpdir!r}; eval \"$(sed -n '/^load_base_machines()/,/^discover_machines$/p' {ka_sh!r} | sed '$d')\"; echo \"$BASE_MACHINES\""],
+                text=True,
+                timeout=10,
+            ).strip().split()
+            self.assertEqual(len(base_out), 2)
+            self.assertNotEqual(base_out[0], base_out[1])
+
+            # Custom non-NN slot 'train-l4' with state/train-l4/account + mid-probe /down guard vs genuine mark_dead
+            pathlib.Path(tmpdir, "state", "train-l4", "account").write_text("acct_east\n", encoding="utf-8")
+            pathlib.Path(tmpdir, "want", "train-l4").write_text("", encoding="utf-8")
+            pathlib.Path(tmpdir, "bound", "train-l4").write_text("runtimes/rt-train\n", encoding="utf-8")
+            pathlib.Path(tmpdir, "state", "train-l4", "mcp_session").write_text("runtimes/rt-train/sessions/k-train-l4\n", encoding="utf-8")
+            task_f = pathlib.Path(tmpdir, "state", "tasks", "train-l4.json")
+            task_f.write_text(json.dumps({"slot": "train-l4", "account": "acct_east", "status": "online", "runtime_name": "runtimes/rt-train"}), encoding="utf-8")
+
+            mode_f = pathlib.Path(tmpdir, "probe_mode")
+            fake_mcp = os.path.join(tmpdir, "fake_mcp.py")
+            pathlib.Path(fake_mcp).write_text(
+                "import json, os, pathlib, sys\n"
+                "tool = sys.argv[2]\n"
+                f"mode = pathlib.Path({str(mode_f)!r}).read_text(encoding='utf-8').strip()\n"
+                "if tool == 'list_sessions': print(json.dumps({'sessions': [{'name': 'runtimes/rt-train/sessions/train-l4'}]}))\n"
+                "elif tool == 'create_session':\n"
+                "    a = json.loads(sys.argv[3]); print(json.dumps({'name': a['parent'] + '/sessions/' + a['sessionId']}))\n"
+                "elif tool == 'execute_code':\n"
+                "    if mode == 'clear_want':\n"
+                f"        pathlib.Path({os.path.join(tmpdir, 'want', 'train-l4')!r}).unlink(missing_ok=True)\n"
+                "    sys.stderr.write('ToolError: FAILED_PRECONDITION: kernel dead\\n'); sys.exit(1)\n"
+                "elif tool == 'list_runtimes':\n"
+                "    rts = [{'name': 'runtimes/rt-train'}] if mode == 'still_listed' else []\n"
+                "    print(json.dumps({'runtimes': rts}))\n"
+                "else: print('{}')\n",
+                encoding="utf-8",
+            )
+            ka_env = dict(os.environ, KESTREL_HOME=tmpdir, MCP_PY=sys.executable, MCP_BIN=fake_mcp, KA_GONE_CONFIRM="1", KA_GONE_PAUSE="0", TG_NOTIFY="/bin/true")
+
+            mode_f.write_text("still_listed", encoding="utf-8")
+            self.assertEqual(sp.run(["bash", ka_sh, "--once"], env=ka_env, capture_output=True, text=True, timeout=15).returncode, 0)
+            self.assertFalse(os.path.exists(os.path.join(tmpdir, "state", "train-l4", "mcp_session")))
+            self.assertTrue(os.path.isfile(os.path.join(tmpdir, "state", "keepalive.lock")))
+            self.assertFalse(os.path.exists(os.path.join(tmpdir, "keepalive.pid")))
+
+            mode_f.write_text("clear_want", encoding="utf-8")
+            self.assertEqual(sp.run(["bash", ka_sh, "--once"], env=ka_env, capture_output=True, text=True, timeout=15).returncode, 0)
+            self.assertFalse(os.path.exists(os.path.join(tmpdir, "dead", "train-l4")))
+            self.assertEqual(json.loads(task_f.read_text(encoding="utf-8"))["status"], "online")
+
+            pathlib.Path(tmpdir, "want", "train-l4").write_text("", encoding="utf-8")
+            mode_f.write_text("gone", encoding="utf-8")
+            self.assertEqual(sp.run(["bash", ka_sh, "--once"], env=ka_env, capture_output=True, text=True, timeout=15).returncode, 0)
+            self.assertTrue(os.path.isfile(os.path.join(tmpdir, "dead", "train-l4")))
+            self.assertEqual(json.loads(task_f.read_text(encoding="utf-8"))["status"], "dead")
+
+    def test_wave1_sniper_sigterm_inflight_utf8_quota_and_check_docs(self) -> None:
+        import signal
+        import subprocess as sp
+        import time
+        import check_docs
+
+        # 1) check_docs.py: visible link label inspected, nested shorter fence respected, path not mistaken for bot command
+        doc_lines = "````markdown\n```bash\nbad -- inside\n```\n````\nVisible [bad -- label](https://example.com/a--b)\n".splitlines()
+        stripped = "\n".join(ln for _, ln in check_docs._strip_fenced_blocks(doc_lines))
+        self.assertNotIn("bad -- inside", stripped)
+        prose_clean = check_docs._strip_inline_non_prose(stripped)
+        self.assertIn("bad -- label", prose_clean)
+        self.assertNotIn("a--b", prose_clean)
+        self.assertFalse(check_docs._has_bot_command_token("installed under /etc/systemd/system/x.service", "/etc"))
+        self.assertTrue(check_docs._has_bot_command_token("run `/switch` now", "/switch"))
+
+        # 2) snipe.sh: UTF-8 multi-byte QUOTA_CAPPED + standalone port_pool allocation + SIGTERM preserves create-inflight
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01", "state/pro-slot-02"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            hook_py = os.path.join(tmpdir, "noop_hook.py")
+            pathlib.Path(hook_py).write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+            os.chmod(hook_py, 0o755)
+            pathlib.Path(tmpdir, "profiles.json").write_text(
+                json.dumps({
+                    "default": "p1",
+                    "default_account": "primary_pro",
+                    "port_pool": [39190, 39191],
+                    "accounts": {"primary_pro": {"tier": "Pro", "slot_prefix": "pro-slot", "quota_project": "p1"}},
+                    "profiles": {"p1": {"name": "P1", "gpu": "L4", "local_port": 39190, "deploy_script": "noop_hook.py", "compatible_specs": ["l4"]}},
+                }),
+                encoding="utf-8",
+            )
+            fake_mcp = os.path.join(tmpdir, "fake_mcp_acct.sh")
+            utf8_err = "ToolError: FAILED_PRECONDITION: 配额已满 — You already have too many active runtimes 🚀 " + ("超限" * 160)
+            pathlib.Path(fake_mcp).write_text(
+                "#!/bin/bash\n"
+                "if [ \"$2\" = \"list_runtimes\" ]; then echo '{\"runtimes\":[]}'; exit 0; fi\n"
+                "if [ \"$2\" = \"create_runtime\" ]; then\n"
+                "  if [ \"${FAKE_MODE:-quota}\" = \"sleep\" ]; then sleep 15; exit 1; fi\n"
+                f"  printf '%s\\n' {utf8_err!r} >&2; exit 1\n"
+                "fi\n"
+                "echo '{}'\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_mcp, 0o755)
+            snipe_sh = os.path.join(_REPO_ROOT, "scripts", "snipe.sh")
+            s_env = dict(os.environ, KESTREL_HOME=tmpdir, MCP_ACCT_BIN=fake_mcp, KA_TG_NOTIFY="/bin/true", SNIPE_INTERVAL="1", DISABLE_SYSTEMD_STOP="1", DISABLE_SYSTEMD_RUN="1")
+
+            r1 = sp.run(["bash", snipe_sh, "--slot", "pro-slot-01"], env=s_env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(r1.returncode, 75, r1.stderr or r1.stdout)
+            t1 = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+            self.assertEqual(t1["status"], "quota_capped")
+            self.assertEqual(t1["local_port"], 39190)
+
+            # Mark pro-slot-01 as active online on 39190; pro-slot-02 standalone deploy allocates 39191 and preserves create-inflight on SIGTERM
+            t1["status"] = "online"
+            pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").write_text(json.dumps(t1), encoding="utf-8")
+            pathlib.Path(tmpdir, "bound", "pro-slot-01").write_text("runtimes/rt-1\n", encoding="utf-8")
+            proc = sp.Popen(["bash", snipe_sh, "--slot", "pro-slot-02"], env=dict(s_env, FAKE_MODE="sleep"), stdout=sp.PIPE, stderr=sp.PIPE, text=True)
+            inf_p = os.path.join(tmpdir, "state", "pro-slot-02", "create-inflight")
+            for _ in range(40):
+                if os.path.isfile(inf_p):
+                    break
+                time.sleep(0.1)
+            self.assertTrue(os.path.isfile(inf_p))
+            proc.send_signal(signal.SIGTERM)
+            proc.communicate(timeout=10)
+            self.assertTrue(os.path.isfile(inf_p))
+            os.unlink(inf_p)
+            self.assertFalse(os.path.exists(os.path.join(tmpdir, "state", "pro-slot-02", "sniper.pid")))
+            t2 = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-02.json").read_text(encoding="utf-8"))
+            self.assertEqual(t2["local_port"], 39191)
+
+            # Tunnel-less deploy profile (local_port: 0) keeps LOCAL_PORT=0 and omits ':0' in notify_tg
+            os.makedirs(os.path.join(tmpdir, "state", "pro-slot-03"), exist_ok=True)
+            tg_rec = os.path.join(tmpdir, "tg_notes.txt")
+            fake_tg = os.path.join(tmpdir, "rec_tg.sh")
+            pathlib.Path(fake_tg).write_text(f"#!/bin/bash\nprintf '%s\\n' \"$1\" >> {tg_rec!r}\n", encoding="utf-8")
+            os.chmod(fake_tg, 0o755)
+            ok_mcp = os.path.join(tmpdir, "ok_mcp.sh")
+            pathlib.Path(ok_mcp).write_text(
+                "#!/bin/bash\n"
+                "if [ \"$2\" = \"list_runtimes\" ]; then echo '{\"runtimes\":[]}'; exit 0; fi\n"
+                "if [ \"$2\" = \"create_runtime\" ]; then echo '{\"name\":\"runtimes/rt-nt\"}'; exit 0; fi\n"
+                "echo '{}'\n",
+                encoding="utf-8",
+            )
+            os.chmod(ok_mcp, 0o755)
+            p_raw = json.loads(pathlib.Path(tmpdir, "profiles.json").read_text(encoding="utf-8"))
+            p_raw["profiles"]["gpu-post-boot"] = {"name": "PostBoot", "gpu": "L4", "local_port": 0, "deploy_script": "noop_hook.py", "compatible_specs": ["l4"]}
+            pathlib.Path(tmpdir, "profiles.json").write_text(json.dumps(p_raw), encoding="utf-8")
+            nt_env = dict(s_env, COLAB_PROFILE="gpu-post-boot", MCP_ACCT_BIN=ok_mcp, KA_TG_NOTIFY=fake_tg)
+            cfg_nt = sp.check_output(["bash", snipe_sh, "--slot", "pro-slot-03", "--print-config"], env=nt_env, text=True, timeout=10)
+            self.assertIn("DEPLOY_MODE=deploy\nLOCAL_PORT=0\n", cfg_nt)
+            r_nt = sp.run(["bash", snipe_sh, "--slot", "pro-slot-03"], env=nt_env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(r_nt.returncode, 0, r_nt.stderr or r_nt.stdout)
+            t3 = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-03.json").read_text(encoding="utf-8"))
+            self.assertEqual((t3["deploy_mode"], t3["local_port"], t3["status"]), ("deploy", 0, "online"))
+            self.assertNotIn(":0", pathlib.Path(tg_rec).read_text(encoding="utf-8"))
+
+    def test_wave2_tg_bot_sanitize_html_truncation_entities_and_64b_callbacks(self) -> None:
+        import tg_bot
+
+        tok_k = "api_" + "token"
+        raw_html = f"<b>Alert</b> <code>{tok_k}=val987654</code> monkey=banana port=&#18090; chat=18090"
+        cleaned = tg_bot.sanitize(raw_html, token="BOT_TOK", chat_id="18090", limit=500)
+        self.assertIn(f"<code>{tok_k}=***</code>", cleaned)
+        self.assertIn("monkey=banana", cleaned)
+        self.assertIn("port=&#18090;", cleaned)
+        self.assertIn("chat=***", cleaned)
+
+        reasons = tg_bot._describe_busy_reasons({"sniper_active": True, "sniper_state": "<activating&busy>", "rt_ok": True})
+        self.assertTrue(any("&lt;activating&amp;busy&gt;" in r for r in reasons), reasons)
+
+        deep_html = "<b>head <code>alpha &amp; omega " + ("x" * 160) + "</code></b>"
+        trunc = tg_bot.truncate_telegram_html(deep_html, limit=56)
+        self.assertLessEqual(len(trunc), 56)
+        self.assertTrue(trunc.endswith("</code></b>\n...(已截断)"), trunc)
+        self.assertNotIn("&am\n", trunc)
+
+        tb_html = "<b>Trace</b> <module 'torch' from '/usr/lib/x.py'> " + ("z" * 80)
+        tb_trunc = tg_bot.truncate_telegram_html(tb_html, limit=62)
+        self.assertIn("&lt;module 'torch'", tb_trunc)
+        self.assertNotIn("</module>", tb_trunc)
+        short_trunc = tg_bot.truncate_telegram_html("<b><code>hello world</code></b>", limit=6)
+        self.assertEqual(short_trunc, "hello ")
+        self.assertNotIn("<", short_trunc)
+        self.assertEqual(tg_bot._esc_clean("<module 'torch'> a < b", limit=40), "&lt;module 'torch'&gt; a &lt; b")
+        self.assertIn("&lt;module &#x27;x&#x27;&gt;" if "&#x27;" in tg_bot.esc("'") else "&lt;module 'x'&gt;", tg_bot.format_log_lines(["[12:00:00] err in <module 'x'>"]))
+
+        long_acct = "acct_alpha_inference_cluster_01"
+        long_spec = "spec_nvidia_rtx_pro_6000_96gb_01"
+        cat = {long_spec: {"id": long_spec, "label": "RTX PRO 6000", "short_label": "G4", "variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD", "min_tier": "Pro"}}
+        accts = {long_acct: {"id": long_acct, "tier": "Pro", "slot_prefix": "pro-slot", "slot": "pro-slot-01", "quota_project": "p1", "token_file": "/tmp/t.json", "max_slots": 4}}
+        prof = {"id": "p1", "name": "Model1", "account": long_acct, "deploy_script": "examples/post_boot_hook.py", "compatible_specs": [long_spec]}
+
+        mk_sp = tg_bot.build_launch_acct_specs_markup(long_acct, [long_spec], cat, prof)
+        cb_sp = mk_sp["inline_keyboard"][0][0]["callback_data"]
+        self.assertTrue(cb_sp.startswith("ln_sp_h:"), cb_sp)
+        self.assertLessEqual(len(("cb:" + cb_sp).encode("utf-8")), 64)
+        self.assertEqual(tg_bot.resolve_launch_pair_digest(cb_sp.split(":")[1], accts, cat), (long_acct, long_spec))
+
+        mk_go = tg_bot.build_launch_deploy_choice_markup(long_acct, long_spec)
+        cb_go = mk_go["inline_keyboard"][0][0]["callback_data"]
+        self.assertTrue(cb_go.startswith("ln_go_h:") and cb_go.endswith(":d"), cb_go)
+        self.assertLessEqual(len(("cb:" + cb_go).encode("utf-8")), 64)
+        _, mk_race = tg_bot.build_race_spec_conflict_card(cat[long_spec], ultra_acct=long_acct, all_accts=accts, has_common=False)
+        self.assertTrue(mk_race["inline_keyboard"][0][0]["callback_data"].startswith("ln_go_h:"))
+
+        launched_args: list[tuple[str, str, str]] = []
+        with (
+            mock.patch.object(tg_bot, "get_active_profile", return_value=("p1", prof, {"p1": prof})),
+            mock.patch.object(tg_bot, "_safe_load_accounts", return_value=accts),
+            mock.patch.object(tg_bot, "load_hardware_catalog", return_value=(long_spec, cat)),
+            mock.patch.object(tg_bot, "answer_callback_query"),
+            mock.patch.object(tg_bot, "_edit_or_send"),
+            mock.patch.object(tg_bot, "_refresh_panel_msg"),
+            mock.patch.object(tg_bot, "launch_slot_task", side_effect=lambda acct, spec_id, deploy_mode="", **_: (launched_args.append((acct, spec_id, deploy_mode)) or {"ok": True, "toast": "ok"})),
+        ):
+            tg_bot.handle_callback_action({"id": "1", "data": "cb:" + cb_sp, "message": {"message_id": 10}}, "T", "C")
+            tg_bot.handle_callback_action({"id": "2", "data": "cb:" + cb_go, "message": {"message_id": 10}}, "T", "C")
+        self.assertEqual(launched_args, [(long_acct, long_spec, "deploy")])
+
+    def test_wave2_tg_bot_pid_recycling_guard_and_reentrant_tasks_lock(self) -> None:
+        import subprocess as sp
+        import threading
+        import hot_swap
+        import tg_bot
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for sub in ("state/pro-slot-01", "state/tasks", "logs"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            sniper_pf = os.path.join(tmpdir, "state", "pro-slot-01", "sniper.pid")
+            ka_pf = os.path.join(tmpdir, "state", "keepalive.pid")
+            pathlib.Path(sniper_pf).write_text(f"{os.getpid()}\n", encoding="utf-8")
+            pathlib.Path(ka_pf).write_text(f"{os.getpid()}\n", encoding="utf-8")
+
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "_run_systemctl", return_value=(3, "inactive")),
+            ):
+                self.assertEqual(tg_bot.systemctl_is_active("kestrel-sniper@pro-slot-01.service"), "inactive")
+                self.assertFalse(os.path.exists(sniper_pf))
+                pathlib.Path(sniper_pf).write_text(f"{os.getpid()}\n", encoding="utf-8")
+                self.assertFalse(tg_bot._stop_local_sniper_fallback("pro-slot-01"))
+                self.assertFalse(os.path.exists(sniper_pf))
+                self.assertEqual(tg_bot.systemctl_is_active(tg_bot.KEEPALIVE_SERVICE), "inactive")
+                self.assertFalse(os.path.exists(ka_pf))
+
+                fake_ka = os.path.join(tmpdir, "keepalive.sh")
+                pathlib.Path(fake_ka).write_text("#!/bin/bash\ntrap : EXIT\nsleep 10\n", encoding="utf-8")
+                os.chmod(fake_ka, 0o755)
+                ka_proc = sp.Popen(["bash", fake_ka], stdin=sp.DEVNULL, stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+                try:
+                    pathlib.Path(ka_pf).write_text(f"{ka_proc.pid}\n", encoding="utf-8")
+                    self.assertEqual(tg_bot.systemctl_is_active(tg_bot.KEEPALIVE_SERVICE), "active")
+                finally:
+                    ka_proc.terminate()
+                    ka_proc.wait(timeout=5)
+
+                errs: list[Exception] = []
+
+                def _worker(idx: int) -> None:
+                    try:
+                        with tg_bot._TasksFileLock():
+                            tg_bot.write_slot_task("pro-slot-01", {"account": "primary_pro", "status": "online", "seq": idx})
+                            tg_bot.mark_slot_task_stopped("pro-slot-01")
+                    except Exception as exc:  # pragma: no cover
+                        errs.append(exc)
+
+                threads = [threading.Thread(target=_worker, args=(i,)) for i in range(4)]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(timeout=5)
+                self.assertEqual(errs, [])
+                leftovers = [fn for fn in os.listdir(os.path.join(tmpdir, "state", "tasks")) if fn.startswith(".")]
+                self.assertEqual(leftovers, [])
+
+                # BaseException (KeyboardInterrupt) in flock / os.replace never leaks _rlock or tempfiles
+                with mock.patch.object(tg_bot.fcntl, "flock", side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        with tg_bot._TasksFileLock():
+                            pass
+                self.assertEqual(tg_bot._TasksFileLock._depth, 0)
+                self.assertIsNone(tg_bot._TasksFileLock._shared_fp)
+                lock_ok = {"acquired": False}
+                t_chk = threading.Thread(target=lambda: (tg_bot._TasksFileLock().__enter__(), lock_ok.__setitem__("acquired", True), tg_bot._TasksFileLock().__exit__(None, None, None)))
+                t_chk.start()
+                t_chk.join(timeout=3)
+                self.assertTrue(lock_ok["acquired"])
+
+                st_target = os.path.join(tmpdir, "state", "atomic_kb.txt")
+                with mock.patch.object(tg_bot.os, "replace", side_effect=KeyboardInterrupt):
+                    with self.assertRaises(KeyboardInterrupt):
+                        tg_bot._write_state_atomic(st_target, "v")
+                self.assertEqual([fn for fn in os.listdir(os.path.join(tmpdir, "state")) if fn.startswith(".atomic_kb")], [])
+
+            p_cfg = os.path.join(tmpdir, "profiles.json")
+            raw_accts = {
+                "acct_east": {"tier": "Pro", "slot_prefix": "alpha_team_shared_inference_cluster_east", "quota_project": "pe"},
+                "acct_west": {"tier": "Pro", "slot_prefix": "alpha_team_shared_inference_cluster_west", "quota_project": "pw"},
+            }
+            pathlib.Path(p_cfg).write_text(json.dumps({"accounts": raw_accts, "profiles": {"p": {}}}), encoding="utf-8")
+            _, loaded_accts = tg_bot.load_accounts_config(p_cfg)
+            pf_east = loaded_accts["acct_east"]["slot_prefix"]
+            pf_west = loaded_accts["acct_west"]["slot_prefix"]
+            self.assertNotEqual(pf_east, pf_west)
+            self.assertEqual(hot_swap._match_slot_prefix_account(f"{pf_west}-02", raw_accts), "acct_west")
+
+    def test_wave2_tg_bot_down_prestop_inflight_restore_final_sweep_and_not_found(self) -> None:
+        import time
+        import tg_bot
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for sub in ("want", "bound", "dead", "logs", "state/pro-slot-01", "state/tasks"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            p_path = os.path.join(tmpdir, "profiles.json")
+            _write_two_account_fixture(p_path)
+            inf_p = os.path.join(tmpdir, "state", "pro-slot-01", "create-inflight")
+            pathlib.Path(inf_p).write_text(f"{int(time.time())} primary_pro req-prestop\n", encoding="utf-8")
+            pathlib.Path(tmpdir, "want", "pro-slot-01").write_text("1\n", encoding="utf-8")
+
+            def _sim_stop_clearing_inflight(unit: str, *_a) -> str:
+                if "pro-slot-01" in unit:
+                    tg_bot.remove_file_if_exists(inf_p)
+                return ""
+
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "INFLIGHT_RESWEEP_DELAYS", (0.0,)),
+                mock.patch.object(tg_bot, "_stop_systemd_unit", side_effect=_sim_stop_clearing_inflight),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [{"name": "runtimes/rt-late-404"}], "")),
+                mock.patch.object(tg_bot, "run_cmd", return_value=(1, "ToolError: NOT_FOUND: runtime already gone")),
+            ):
+                _, prof, _ = tg_bot.get_active_profile()
+                _, rt_desc, warns = tg_bot.execute_slot_down("pro-slot-01", profile=prof)
+                self.assertEqual(warns, [])
+                self.assertIn("rt-late-40", rt_desc)
+                self.assertFalse(os.path.exists(inf_p))
+
+                # Expired create-inflight still performs one final list_runtimes sweep before expiring
+                exp_snap = f"{int(time.time()) - 600} primary_pro req-expired"
+                pathlib.Path(inf_p).write_text(exp_snap + "\n", encoding="utf-8")
+                outcome = tg_bot._run_inflight_reaper_once("primary_pro", "pro-slot-01", prof, expected_inflight=exp_snap)
+                self.assertEqual(outcome, "done")
+                self.assertFalse(os.path.exists(inf_p))
+
+            # drain_backlog > 5000 updates + malformed update resilience + fetch_hw_stats mcp.close()
+            calls = {"n": 0}
+
+            def _fake_tg_post(_sess, _tok, _cid, method, payload=None, **_kw):
+                if method == "getUpdates":
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        raise RuntimeError("transient 502")
+                    if calls["n"] <= 56:
+                        base = (calls["n"] - 2) * 100
+                        batch = [{"update_id": base + i} for i in range(100)]
+                        if calls["n"] == 3:
+                            batch.append("malformed_row")  # type: ignore[arg-type]
+                        return {"ok": True, "result": batch}
+                return {"ok": True, "result": []}
+
+            with mock.patch.object(tg_bot, "tg_post", side_effect=_fake_tg_post), mock.patch.object(tg_bot.time, "sleep"):
+                next_off = tg_bot.drain_backlog(mock.MagicMock(), "T", "C")
+            self.assertEqual(next_off, 5500)
+            self.assertFalse(tg_bot.is_authorized_message({"chat": "invalid-str"}, "123"))
+
+            closed_flag = {"closed": False}
+            fake_mcp = mock.MagicMock()
+            fake_mcp.call.side_effect = RuntimeError("probe boom")
+            fake_mcp.close.side_effect = lambda: closed_flag.__setitem__("closed", True)
+            pathlib.Path(tmpdir, "bound", "pro-slot-01").write_text("runtimes/rt-hw\n", encoding="utf-8")
+            pathlib.Path(tmpdir, "want", "pro-slot-01").write_text("1\n", encoding="utf-8")
+            with mock.patch.object(tg_bot, "KA_DIR", tmpdir), mock.patch.object(tg_bot, "_load_colab_mcp", return_value=fake_mcp):
+                hw_res = tg_bot.fetch_hw_stats({"slot": "pro-slot-01", "account": "primary_pro", "quota_project": "p1"})
+            self.assertFalse(hw_res["ok"])
+            self.assertTrue(closed_flag["closed"])
+
+            # Tunnel-less deploy profile (local_port: 0) on pro-slot-01 never probes or cleans :18090
+            nt_prof = {"id": "gpu-post-boot", "name": "PostBoot", "slot": "pro-slot-01", "account": "primary_pro", "local_port": 0, "deploy_script": "examples/post_boot_hook.py", "quota_project": "p1"}
+            pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").write_text(
+                json.dumps({"slot": "pro-slot-01", "profile_id": "gpu-post-boot", "account": "primary_pro", "spec_id": "l4", "deploy_mode": "deploy", "supports_deploy": True, "local_port": 0, "status": "online", "runtime_name": "runtimes/rt-hw"}),
+                encoding="utf-8",
+            )
+            fake_hw_ok = mock.MagicMock()
+            fake_hw_ok.call.side_effect = [{"sessions": [{"name": "runtimes/rt-hw/sessions/pro-slot-01"}]}, {"stdout": "HWSTAT_JSON {\"gpu\":[],\"mem\":{},\"disk\":{},\"cpu\":{\"cores\":2,\"load1\":\"0.1\"},\"has_tpu\":false,\"gpu_rc\":1}\n"}]
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "err")) as m_chk,
+                mock.patch.object(tg_bot, "cleanup_relay_port", return_value=[]) as m_clean_p,
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="active"),
+                mock.patch.object(tg_bot, "_stop_systemd_unit", return_value=""),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+                mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "90.0", "rate": "1.0/hr"}),
+                mock.patch.object(tg_bot, "run_cmd", return_value=(0, "{}")),
+                mock.patch.object(tg_bot, "_load_colab_mcp", return_value=fake_hw_ok),
+            ):
+                snap_nt = tg_bot.collect_snapshot(nt_prof)
+                self.assertEqual(snap_nt["slot_states"][0]["local_port"], 0)
+                hw_all = tg_bot.fetch_all_hw_stats(nt_prof)
+                self.assertTrue(hw_all["ok"])
+                tg_bot.execute_slot_down("pro-slot-01", profile=nt_prof)
+                m_chk.assert_not_called()
+                m_clean_p.assert_not_called()
+
+    def test_wave2_hot_swap_interrupt_restore_cross_hook_and_deleted_profile_rollback(self) -> None:
+        import signal
+        import hot_swap
+        import llama_swap_hook
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            pathlib.Path(tmpdir, "want", "pro-slot-01").write_text("1\n", encoding="utf-8")
+            pathlib.Path(tmpdir, "bound", "pro-slot-01").write_text("runtimes/rt-w2\n", encoding="utf-8")
+            noop_hook = os.path.join(tmpdir, "noop_hook.py")
+            pathlib.Path(noop_hook).write_text("#!/usr/bin/env python3\n# KESTREL_SUPPORTS_DEPLOY_PHASES\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+            p_cfg = os.path.join(tmpdir, "profiles.json")
+            base_profiles = {
+                "p-swap": {
+                    "name": "SwapModel",
+                    "local_port": 18090,
+                    "deploy_script": "examples/llama_swap_hook.py",
+                    "compatible_specs": ["l4"],
+                    "llama_swap": {"model_id": "m-old", "cmd": "llama-server --port ${PORT}"},
+                },
+                "p-notunnel": {
+                    "name": "PostBootOnly",
+                    "local_port": 0,
+                    "deploy_script": "noop_hook.py",
+                    "compatible_specs": ["l4"],
+                },
+            }
+            pathlib.Path(p_cfg).write_text(
+                json.dumps({
+                    "port_pool": [45190],
+                    "accounts": {"primary_pro": {"tier": "Pro", "slot_prefix": "pro-slot", "quota_project": "proj-1", "token_file": "creds/pro_tok.json"}},
+                    "profiles": base_profiles,
+                }),
+                encoding="utf-8",
+            )
+            os.makedirs(os.path.join(tmpdir, "creds"), exist_ok=True)
+            rel_tok_abs = os.path.abspath(os.path.join(tmpdir, "creds", "pro_tok.json"))
+            pathlib.Path(rel_tok_abs).write_text(json.dumps({"refresh_token": "1//rel-ok"}), encoding="utf-8")
+            t_path = os.path.join(tmpdir, "state", "tasks", "pro-slot-01.json")
+            pathlib.Path(t_path).write_text(
+                json.dumps({"slot": "pro-slot-01", "account": "primary_pro", "spec_id": "l4", "deploy_mode": "keepalive_only", "supports_deploy": False, "local_port": 0, "status": "online"}),
+                encoding="utf-8",
+            )
+
+            # 1) Mid-cutover _SwapInterrupted restores keepalive_only task state & closes MCP
+            mcp_closed = {"n": 0}
+            fake_mcp = mock.MagicMock()
+            fake_mcp.call.return_value = {"sessions": []}
+            fake_mcp.close.side_effect = lambda: mcp_closed.__setitem__("n", mcp_closed["n"] + 1)
+            plan1, err1 = hot_swap.build_swap_plan(tmpdir, "pro-slot-01", "p-swap")
+            self.assertIsNotNone(plan1, err1)
+            self.assertEqual(hot_swap._resolve_mcp_creds(plan1), (rel_tok_abs, "proj-1", True))  # type: ignore[arg-type]
+            self.assertEqual(tg_bot.load_accounts_config(p_cfg)[1]["primary_pro"]["token_file"], rel_tok_abs)
+            with (
+                mock.patch.object(hot_swap, "_load_colab_mcp", return_value=fake_mcp),
+                mock.patch.object(hot_swap, "_get_listening_tcp_ports", return_value=set()),
+                mock.patch.object(hot_swap, "_invoke_hook_phase", side_effect=[0, hot_swap._SwapInterrupted(signal.SIGTERM)]),
+            ):
+                rc_sig = hot_swap.execute_swap_plan(plan1)  # type: ignore[arg-type]
+            self.assertEqual(rc_sig, 128 + signal.SIGTERM)
+            restored = json.loads(pathlib.Path(t_path).read_text(encoding="utf-8"))
+            self.assertEqual((restored["deploy_mode"], restored["supports_deploy"], restored["local_port"], restored["status"]), ("keepalive_only", False, 0, "online"))
+            self.assertGreaterEqual(mcp_closed["n"], 1)
+
+            # 2) Cross-hook transition llama-swap (:45190) -> tunnel-less p-notunnel (local_port: 0) + snapshot rollback after profile deletion
+            pathlib.Path(t_path).write_text(
+                json.dumps({
+                    "slot": "pro-slot-01",
+                    "account": "primary_pro",
+                    "spec_id": "l4",
+                    "profile_id": "p-swap",
+                    "profile_snapshot": dict(base_profiles["p-swap"], id="p-swap", deploy_script="noop_hook.py"),
+                    "deploy_mode": "deploy",
+                    "supports_deploy": True,
+                    "deploy_script": "examples/llama_swap_hook.py",
+                    "local_port": 45190,
+                    "status": "online",
+                }),
+                encoding="utf-8",
+            )
+            plan2, err2 = hot_swap.build_swap_plan(tmpdir, "pro-slot-01", "p-notunnel")
+            self.assertIsNotNone(plan2, err2)
+            with (
+                mock.patch.object(hot_swap, "_cleanup_remote_keepalive_rollback") as m_clean_rt,
+                mock.patch.object(hot_swap, "_cleanup_host_relay_port") as m_clean_pt,
+                mock.patch.object(hot_swap, "_cleanup_swap_mcp_session"),
+            ):
+                self.assertEqual(hot_swap.execute_swap_plan(plan2), 0)  # type: ignore[arg-type]
+            m_clean_rt.assert_called_once()
+            m_clean_pt.assert_called_once_with(tmpdir, "pro-slot-01", 45190)
+            after_nt = json.loads(pathlib.Path(t_path).read_text(encoding="utf-8"))
+            self.assertEqual((after_nt["deploy_mode"], after_nt["supports_deploy"], after_nt["local_port"]), ("deploy", True, 0))
+
+            # 3) Deleted active profile in profiles.json rolls back via profile_snapshot + config.yaml.prev pins.default
+            cfg_yaml = os.path.join(tmpdir, "config.yaml")
+            old_prof = dict(base_profiles["p-swap"], id="p-swap")
+            prev_yaml, _ = llama_swap_hook.generate_llama_swap_config("p-swap", {"p-swap": old_prof})
+            new_prof = {"id": "p-new", "llama_swap": {"model_id": "m-new", "cmd": "llama-server --port ${PORT}"}}
+            cur_yaml, _ = llama_swap_hook.generate_llama_swap_config("p-new", {"p-new": new_prof})
+            pathlib.Path(cfg_yaml).write_text(cur_yaml, encoding="utf-8")
+            pathlib.Path(f"{cfg_yaml}.prev").write_text(prev_yaml, encoding="utf-8")
+            calls_http: list[str] = []
+
+            def _fake_http(url: str, method: str = "GET", json_body=None, timeout: float = 5.0):
+                _ = (json_body, timeout)
+                calls_http.append(f"{method} {url}")
+                if url.endswith("/api/profiles"):
+                    return 404, ""
+                return 200, "ok"
+
+            with mock.patch.object(llama_swap_hook, "_http_call", side_effect=_fake_http), mock.patch.object(llama_swap_hook.time, "sleep"):
+                llama_swap_hook.switch_local_llama_swap(
+                    "http://127.0.0.1:18090", cfg_yaml, "", "p-swap", "p-swap", restore_prev_backup=True
+                )
+            self.assertTrue(any("/upstream/m-old/health" in c for c in calls_http), calls_http)
+
+    def test_wave2_llama_swap_double_fork_dead_worker_shared_model_and_post_boot_vram(self) -> None:
+        import subprocess as sp
+        import time
+        import llama_swap_hook
+        import post_boot_hook
+
+        # 1) Shared model_id deterministic active-profile precedence regardless of dict insertion order
+        p_fast = {"id": "p-fast", "llama_swap": {"model_id": "shared-qwen", "cmd": "llama-server --ctx-size 8192 --port ${PORT}", "weights": [{"url": "https://example.com/fast.gguf", "path": "/content/m/fast.gguf"}]}}
+        p_long = {"id": "p-long", "llama_swap": {"model_id": "shared-qwen", "cmd": "llama-server --ctx-size 32768 --port ${PORT}", "weights": [{"url": "https://example.com/long.gguf", "path": "/content/m/long.gguf"}]}}
+        compat_rev = {"p-fast": p_fast, "p-long": p_long}
+        manifest_long = llama_swap_hook.build_model_specs_manifest(compat_rev, active_profile_id="p-long")
+        self.assertIn("32768", manifest_long["shared-qwen"]["raw_cmd"])
+        self.assertEqual(manifest_long["shared-qwen"]["weights"][0]["path"], "/content/m/long.gguf")
+        p_fast_nw = {"id": "p-fast", "llama_swap": {"model_id": "shared-direct", "cmd": "llama-server --ctx-size 8192 --port ${PORT}"}}
+        p_long_nw = {"id": "p-long", "llama_swap": {"model_id": "shared-direct", "cmd": "llama-server --ctx-size 32768 --port ${PORT}"}}
+        yaml_long, _ = llama_swap_hook.generate_llama_swap_config("p-long", {"p-fast": p_fast_nw, "p-long": p_long_nw})
+        self.assertIn("32768", yaml_long)
+        self.assertNotIn("8192", yaml_long)
+
+        # 2) Double-fork prepull worker writes <pid> <starttime>, leaves zero zombies, and poll detects dead worker
+        with tempfile.TemporaryDirectory() as tmpdir:
+            start_code = llama_swap_hook._build_remote_prepull_start_code(
+                slot="pro-slot-01",
+                weights=[],
+                prepull_cmd="sh -c 'sleep 0.1; kill -9 $$'",
+                min_free_gb=0.0,
+                work_dir=tmpdir,
+            )
+            r_start = sp.run([sys.executable, "-c", start_code], capture_output=True, text=True, timeout=10, check=True)
+            state_f = llama_swap_hook._extract_prepull_status_path(r_start.stdout)
+            pid_f = os.path.join(tmpdir, "kestrel_prepull_pro-slot-01.pid")
+            self.assertEqual(len(pathlib.Path(pid_f).read_text(encoding="utf-8").split()), 2)
+            poll_code = llama_swap_hook._build_remote_prepull_poll_code(state_f, pid_file=pid_f)
+            dead_detected = False
+            for _ in range(30):
+                r_poll = sp.run([sys.executable, "-c", poll_code], capture_output=True, text=True, timeout=5, check=True)
+                if '"state": "error"' in r_poll.stdout:
+                    dead_detected = True
+                    break
+                time.sleep(0.05)
+            self.assertTrue(dead_detected)
+
+            # Inherited non-CLOEXEC FDs >= 3 are closed in _spawn_double_fork_worker and spawn_double_fork
+            leak_r, leak_w = os.pipe()
+            hi_fd = 19
+            os.dup2(leak_r, hi_fd, inheritable=True)
+            try:
+                fds_out = os.path.join(tmpdir, "worker_fds.json")
+                fd_code = llama_swap_hook._build_remote_prepull_start_code(
+                    slot="pro-slot-02",
+                    weights=[],
+                    prepull_cmd=f"{sys.executable} -c \"import json, os, pathlib; pathlib.Path({fds_out!r}).write_text(json.dumps(sorted(int(x) for x in os.listdir('/proc/self/fd') if x.isdigit())))\"",
+                    min_free_gb=0.0,
+                    work_dir=tmpdir,
+                )
+                sp.run([sys.executable, "-c", fd_code], pass_fds=(hi_fd,), capture_output=True, text=True, timeout=10, check=True)
+                for _ in range(40):
+                    if os.path.isfile(fds_out) and os.path.getsize(fds_out) > 0:
+                        break
+                    time.sleep(0.05)
+                self.assertNotIn(hi_fd, json.loads(pathlib.Path(fds_out).read_text(encoding="utf-8")))
+                fds_out2 = os.path.join(tmpdir, "cut_fds.json")
+                cut_head = llama_swap_hook._REMOTE_CUTOVER_BODY.split("\ndef http_req(", 1)[0]
+                sp_probe = (
+                    f"import json; ns = {{'P_JSON': {json.dumps({'root_dir': tmpdir})!r}}}; "
+                    f"exec({cut_head!r}, ns); "
+                    f"ns['spawn_double_fork']([{sys.executable!r}, '-c', "
+                    f"\"import json, os, pathlib; pathlib.Path({fds_out2!r}).write_text(json.dumps(sorted(int(x) for x in os.listdir('/proc/self/fd') if x.isdigit())))\"])"
+                )
+                sp.run([sys.executable, "-c", sp_probe], pass_fds=(hi_fd,), capture_output=True, text=True, timeout=10, check=True)
+                for _ in range(40):
+                    if os.path.isfile(fds_out2) and os.path.getsize(fds_out2) > 0:
+                        break
+                    time.sleep(0.05)
+                self.assertNotIn(hi_fd, json.loads(pathlib.Path(fds_out2).read_text(encoding="utf-8")))
+            finally:
+                os.close(hi_fd)
+                os.close(leak_r)
+                os.close(leak_w)
+
+        # 3) post_boot_hook.verify_deploy_vram handles [N/A] non-numeric output and main() always closes MCP
+        fake_mcp = mock.MagicMock()
+        fake_mcp.call_reattaching.return_value = {"stdout": "VRAM_PROBE_OK: NVIDIA-A100, [N/A]\n"}
+        with self.assertRaises(RuntimeError) as ctx:
+            post_boot_hook.verify_deploy_vram(fake_mcp, "runtimes/rt-tpu/sessions/s1", min_vram_mib=1000)
+        self.assertIn("unable to parse GPU VRAM MiB", str(ctx.exception))
+        fake_mcp.call.assert_called_once_with("delete_session", {"name": "runtimes/rt-tpu/sessions/s1"})
+
+        fake_main_mcp = mock.MagicMock()
+        fake_main_mcp.call.side_effect = [{"sessions": []}, {"name": "runtimes/rt-1/sessions/kestrel-hook"}, {}]
+        fake_main_mcp.call_reattaching.return_value = {"stdout": "KESTREL_HOOK_OK\n"}
+        with (
+            mock.patch.object(post_boot_hook, "resolve_account_credentials", return_value=("/tmp/t.json", "p1", "Pro")),
+            mock.patch.object(post_boot_hook, "_load_colab_mcp_class", return_value=mock.MagicMock(return_value=fake_main_mcp)),
+        ):
+            self.assertEqual(post_boot_hook.main(["runtimes/rt-1", "--account", "primary_pro"]), 0)
+        fake_main_mcp.close.assert_called_once()
 
 
 if __name__ == "__main__":

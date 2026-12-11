@@ -5,9 +5,9 @@ Description=Kestrel Telegram Control Console Bot
 [Service]
 Type=simple
 @KESTREL_USER_DIRECTIVE@
-WorkingDirectory=@KESTREL_HOME@
+WorkingDirectory="@KESTREL_HOME@"
 Environment="KESTREL_HOME=@KESTREL_HOME@"
-EnvironmentFile=-@KESTREL_HOME@/.env
+EnvironmentFile=-"@KESTREL_HOME@/.env"
 Environment="KESTREL_SYSTEMD_SCOPE=@KESTREL_SYSTEMD_SCOPE@"
 ExecStart="@KESTREL_PYTHON@" "@KESTREL_HOME@/scripts/tg_bot.py"
 KillMode=process

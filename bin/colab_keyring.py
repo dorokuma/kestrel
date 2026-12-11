@@ -1,32 +1,33 @@
 #!/usr/bin/env python3
-"""Per-account file-backed Keyring backend and UID-isolated Colab CLI runner.
+"""Per-account file-backed Keyring backend and concurrency-safe Colab CLI runner.
 
 Upstream `google-colab-cli 0.8.x+` computes `LEGACY_TOKEN_PATH` from
 `~/.config/colab-cli/token.json` and calls `os.remove(LEGACY_TOKEN_PATH)` right
-after every keyring read or write. If `HOME` points directly to
-`accounts/<id>`, that self-delete unlinks the canonical `token.json` that
-`AccountFileKeyring` just wrote, and root `colab usage` runs also leave
-`root:root` files inside `~/.config/colab-cli/`.
+after every keyring read or write. If `HOME` points directly to `accounts/<id>`,
+that self-delete unlinks the canonical `token.json` that `AccountFileKeyring`
+just wrote, and concurrent same-UID `colab usage` runs sharing a static scratch
+directory can delete each other's staged tokens or clobber a newer token.
 
-To isolate both versions (`0.7.x` file-only and `0.8.x+` keyring + legacy
-self-delete) across UIDs while keeping Kestrel's canonical credential path at
-`accounts/<id>/.config/colab-cli/token.json`:
-  - `COLAB_CLI_TOKEN` points `AccountFileKeyring` to the canonical `token.json`.
-  - `HOME` and `XDG_CONFIG_HOME` point the `colab` subprocess to a per-UID
-    scratch directory `accounts/<id>/.cli-home-<uid>` (`0700`).
-  - Before `colab` runs, any existing canonical `token.json` is copied (`0600`)
-    into the scratch directory for `0.7.x` compatibility; if `0.8.x+` deletes
-    the scratch copy via `_remove_legacy_token()`, the canonical `token.json`
-    remains untouched. If `0.7.x` writes or updates the scratch copy, it is
-    atomically synced back (`0600`) to the canonical `token.json` on exit.
+To isolate both `0.7.x` (file-only) and `0.8.x+` (keyring + legacy self-delete)
+across UIDs AND concurrent same-UID invocations:
+  - Acquire `fcntl.flock(LOCK_EX)` on `<canonical_token>.lock` (`0600`) for the
+    full prepare -> subprocess -> finalize lifecycle.
+  - Create a unique per-invocation scratch directory
+    `accounts/<id>/.cli-home-<uid>-<rand>` (`0700`) exporting `HOME`,
+    `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, and `XDG_STATE_HOME`.
+  - Sync any `0.7.x` scratch token updates back (`0600`) to `canonical_token`,
+    remove the temporary scratch directory, and release `<canonical_token>.lock`.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import fcntl
+import io
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -35,7 +36,7 @@ SAFE_ID_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 
 try:
     from keyring.backend import KeyringBackend  # type: ignore[import-not-found]
-except ModuleNotFoundError:  # pragma: no cover - fallback when keyring is not installed globally
+except ModuleNotFoundError:  # pragma: no cover
 
     class KeyringBackend:  # type: ignore[no-redef]
         """Minimal compatibility base when imported outside the project virtualenv."""
@@ -75,14 +76,14 @@ def resolve_target_token_path() -> pathlib.Path:
     """Resolve target token.json path: COLAB_CLI_TOKEN / COLAB_TOKEN_FILE -> XDG_CONFIG_HOME -> HOME."""
     explicit = (os.environ.get("COLAB_CLI_TOKEN") or os.environ.get("COLAB_TOKEN_FILE") or "").strip()
     if explicit:
-        return pathlib.Path(explicit).expanduser()
+        return pathlib.Path(os.path.abspath(os.path.expanduser(explicit)))
     xdg = os.environ.get("XDG_CONFIG_HOME", "").strip()
     if xdg:
-        return pathlib.Path(xdg).expanduser() / "colab-cli" / "token.json"
+        return pathlib.Path(os.path.abspath(os.path.expanduser(xdg))) / "colab-cli" / "token.json"
     home = os.environ.get("HOME", "").strip()
     if home:
-        return pathlib.Path(home).expanduser() / ".config" / "colab-cli" / "token.json"
-    return pathlib.Path("~/.config/colab-cli/token.json").expanduser()
+        return pathlib.Path(os.path.abspath(os.path.expanduser(home))) / ".config" / "colab-cli" / "token.json"
+    return pathlib.Path(os.path.abspath(os.path.expanduser("~/.config/colab-cli/token.json")))
 
 
 class AccountFileKeyring(KeyringBackend):
@@ -103,9 +104,9 @@ class AccountFileKeyring(KeyringBackend):
         except OSError:
             return None
 
-    def set_password(self, service: str, username: str, password) -> None:
+    def set_password(self, service: str, username: str, credential_payload) -> None:
         _ = (service, username)
-        _atomic_write_0600(self._token_path(), str(password).encode("utf-8"))
+        _atomic_write_0600(self._token_path(), str(credential_payload).encode("utf-8"))
 
     def delete_password(self, service: str, username: str) -> None:
         _ = (service, username)
@@ -121,6 +122,38 @@ class ColabCliSyncContext:
     scratch_token: pathlib.Path
     cli_home: pathlib.Path
     pre_scratch_bytes: bytes | None
+    lock_fp: io.TextIOWrapper | None = None
+
+
+ColabCliEnvContext = ColabCliSyncContext
+
+
+def _acquire_canonical_token_lock(canonical_token: pathlib.Path) -> io.TextIOWrapper:
+    lock_path = pathlib.Path(f"{canonical_token}.lock")
+    _ensure_dir_0700(lock_path.parent)
+    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+    except OSError:
+        pass
+    fp = os.fdopen(fd, "a+", encoding="utf-8")
+    try:
+        fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+    except BaseException:
+        fp.close()
+        raise
+    return fp
+
+
+def _release_canonical_token_lock(lock_fp: io.TextIOWrapper | None) -> None:
+    if lock_fp is None or lock_fp.closed:
+        return
+    try:
+        fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
+    except OSError:
+        pass
+    finally:
+        lock_fp.close()
 
 
 def _sync_oauth_client_config(acct_home: pathlib.Path, cli_home: pathlib.Path, caller_home: str) -> None:
@@ -139,6 +172,66 @@ def _sync_oauth_client_config(acct_home: pathlib.Path, cli_home: pathlib.Path, c
             pass
 
 
+def _create_invocation_scratch_home(acct_home: pathlib.Path, eff_uid: int) -> tuple[pathlib.Path, dict[str, str]]:
+    cli_home = pathlib.Path(tempfile.mkdtemp(prefix=f".cli-home-{eff_uid}-", dir=str(acct_home)))
+    scratch_xdg = cli_home / ".config"
+    scratch_cfg = scratch_xdg / "colab-cli"
+    scratch_data = cli_home / ".local" / "share"
+    scratch_cache = cli_home / ".cache"
+    scratch_state = cli_home / ".local" / "state"
+    for d in (cli_home, scratch_xdg, scratch_cfg, scratch_data, scratch_cache, scratch_state):
+        _ensure_dir_0700(d)
+    xdg_env = {
+        "HOME": str(cli_home),
+        "XDG_CONFIG_HOME": str(scratch_xdg),
+        "XDG_DATA_HOME": str(scratch_data),
+        "XDG_CACHE_HOME": str(scratch_cache),
+        "XDG_STATE_HOME": str(scratch_state),
+    }
+    return cli_home, xdg_env
+
+
+def _resolve_account_paths(
+    ka_dir: str, acct: str, token_file: str
+) -> tuple[pathlib.Path, pathlib.Path, pathlib.Path]:
+    acct_clean = str(acct or "").strip()
+    if not acct_clean or not SAFE_ID_RE.match(acct_clean):
+        raise ValueError(f"invalid account id: {acct!r}")
+    ka_path = pathlib.Path(ka_dir).expanduser().resolve()
+    acct_home = ka_path / "accounts" / acct_clean
+    acct_cfg = acct_home / ".config" / "colab-cli"
+    for d in (acct_home, acct_home / ".config", acct_cfg):
+        _ensure_dir_0700(d)
+    raw_tok = str(token_file or "").strip()
+    canonical_token = (
+        pathlib.Path(os.path.abspath(os.path.expanduser(raw_tok)))
+        if raw_tok
+        else (acct_cfg / "token.json")
+    )
+    _ensure_dir_0700(canonical_token.parent)
+    return ka_path, acct_home, canonical_token
+
+
+def _build_cli_exec_env(
+    ka_path: pathlib.Path,
+    src_env: dict[str, str],
+    xdg_env: dict[str, str],
+    canonical_token: pathlib.Path,
+) -> dict[str, str]:
+    bin_dir = str(pathlib.Path(__file__).resolve().parent)
+    if (ka_path / "bin" / "colab_keyring.py").is_file():
+        bin_dir = str(ka_path / "bin")
+    env = dict(src_env)
+    env.pop("COLAB_TOKEN_FILE", None)
+    env.pop("COLAB_CLI_CONFIG_DIR", None)
+    env.update(xdg_env)
+    env["COLAB_CLI_TOKEN"] = str(canonical_token)
+    env["PYTHON_KEYRING_BACKEND"] = "colab_keyring.AccountFileKeyring"
+    cur_pp = env.get("PYTHONPATH", "").strip()
+    env["PYTHONPATH"] = f"{bin_dir}:{cur_pp}" if cur_pp else bin_dir
+    return env
+
+
 def prepare_colab_cli_env(
     ka_dir: str,
     acct: str,
@@ -146,75 +239,40 @@ def prepare_colab_cli_env(
     base_env: dict[str, str] | None = None,
     uid: int | None = None,
 ) -> tuple[dict[str, str], ColabCliSyncContext]:
-    """Prepare UID-isolated scratch HOME and environment for a `colab` CLI invocation."""
-    acct_clean = str(acct or "").strip()
-    if not acct_clean or not SAFE_ID_RE.match(acct_clean):
-        raise ValueError(f"invalid account id: {acct!r}")
-
+    """Lock `<canonical_token>.lock` and prepare an isolated per-invocation scratch HOME."""
     src_env = dict(os.environ if base_env is None else base_env)
-    caller_home = src_env.get("HOME", "").strip()
     eff_uid = os.geteuid() if uid is None else int(uid)
+    ka_path, acct_home, canonical_token = _resolve_account_paths(ka_dir, acct, token_file)
 
-    ka_path = pathlib.Path(ka_dir).expanduser().resolve()
-    acct_home = ka_path / "accounts" / acct_clean
-    acct_xdg = acct_home / ".config"
-    acct_cfg = acct_xdg / "colab-cli"
-    for d in (acct_home, acct_xdg, acct_cfg):
-        _ensure_dir_0700(d)
+    lock_fp = _acquire_canonical_token_lock(canonical_token)
+    cli_home: pathlib.Path | None = None
+    try:
+        cli_home, xdg_env = _create_invocation_scratch_home(acct_home, eff_uid)
+        _sync_oauth_client_config(acct_home, cli_home, src_env.get("HOME", "").strip())
 
-    canonical_token = (
-        pathlib.Path(token_file).expanduser()
-        if str(token_file or "").strip()
-        else (acct_cfg / "token.json")
-    )
-    _ensure_dir_0700(canonical_token.parent)
+        scratch_token = cli_home / ".config" / "colab-cli" / "token.json"
+        pre_scratch_bytes: bytes | None = None
+        if canonical_token.is_file():
+            pre_scratch_bytes = canonical_token.read_bytes()
+            _atomic_write_0600(scratch_token, pre_scratch_bytes)
 
-    cli_home = acct_home / f".cli-home-{eff_uid}"
-    scratch_xdg = cli_home / ".config"
-    scratch_cfg = scratch_xdg / "colab-cli"
-    for d in (cli_home, scratch_xdg, scratch_cfg):
-        _ensure_dir_0700(d)
-
-    _sync_oauth_client_config(acct_home, cli_home, caller_home)
-
-    scratch_token = scratch_cfg / "token.json"
-    pre_scratch_bytes: bytes | None = None
-    if canonical_token.is_file():
-        raw = canonical_token.read_bytes()
-        _atomic_write_0600(scratch_token, raw)
-        pre_scratch_bytes = raw
-    elif scratch_token.exists():
-        try:
-            scratch_token.unlink()
-        except OSError:
-            pass
-
-    bin_dir = str(pathlib.Path(__file__).resolve().parent)
-    ka_bin = ka_path / "bin"
-    if (ka_bin / "colab_keyring.py").is_file():
-        bin_dir = str(ka_bin)
-
-    env = dict(src_env)
-    env.pop("COLAB_TOKEN_FILE", None)
-    env.pop("COLAB_CLI_CONFIG_DIR", None)
-    env["HOME"] = str(cli_home)
-    env["XDG_CONFIG_HOME"] = str(scratch_xdg)
-    env["COLAB_CLI_TOKEN"] = str(canonical_token)
-    env["PYTHON_KEYRING_BACKEND"] = "colab_keyring.AccountFileKeyring"
-    cur_pp = env.get("PYTHONPATH", "").strip()
-    env["PYTHONPATH"] = f"{bin_dir}:{cur_pp}" if cur_pp else bin_dir
-
-    ctx = ColabCliSyncContext(
-        canonical_token=canonical_token,
-        scratch_token=scratch_token,
-        cli_home=cli_home,
-        pre_scratch_bytes=pre_scratch_bytes,
-    )
-    return env, ctx
+        env = _build_cli_exec_env(ka_path, src_env, xdg_env, canonical_token)
+        ctx = ColabCliSyncContext(
+            canonical_token=canonical_token,
+            scratch_token=scratch_token,
+            cli_home=cli_home,
+            pre_scratch_bytes=pre_scratch_bytes,
+            lock_fp=lock_fp,
+        )
+        return env, ctx
+    except BaseException:
+        if cli_home is not None:
+            shutil.rmtree(cli_home, ignore_errors=True)
+        _release_canonical_token_lock(lock_fp)
+        raise
 
 
-def finalize_colab_cli_sync(ctx: ColabCliSyncContext) -> None:
-    """Sync token written directly to scratch HOME by google-colab-cli 0.7.x back to canonical path."""
+def _sync_scratch_token_if_updated(ctx: ColabCliSyncContext) -> None:
     if not ctx.scratch_token.is_file():
         return
     try:
@@ -225,6 +283,15 @@ def finalize_colab_cli_sync(ctx: ColabCliSyncContext) -> None:
         return
     if (not ctx.canonical_token.is_file()) or (post_bytes != ctx.pre_scratch_bytes):
         _atomic_write_0600(ctx.canonical_token, post_bytes)
+
+
+def finalize_colab_cli_sync(ctx: ColabCliSyncContext) -> None:
+    """Sync 0.7.x scratch token updates, delete per-invocation scratch dir, and release flock."""
+    try:
+        _sync_scratch_token_if_updated(ctx)
+    finally:
+        shutil.rmtree(ctx.cli_home, ignore_errors=True)
+        _release_canonical_token_lock(ctx.lock_fp)
 
 
 def run_colab_cli(
@@ -238,7 +305,7 @@ def run_colab_cli(
     capture_output: bool = False,
     timeout: int | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Run `colab` inside UID-isolated scratch HOME while persisting canonical token.json."""
+    """Run `colab` inside locked per-invocation scratch HOME while persisting canonical token.json."""
     env, ctx = prepare_colab_cli_env(ka_dir, acct, token_file=token_file, base_env=base_env, uid=uid)
     try:
         return subprocess.run(
@@ -260,15 +327,7 @@ def _usage_text() -> str:
     )
 
 
-def main(argv: list[str] | None = None) -> int:
-    raw_args = list(sys.argv[1:] if argv is None else argv)
-    if not raw_args or raw_args[0] in ("-h", "--help"):
-        print(_usage_text())
-        return 0
-    if raw_args[0] != "exec":
-        print(_usage_text(), file=sys.stderr)
-        return 2
-
+def _parse_exec_options(raw_args: list[str]) -> tuple[int, str, int | None]:
     idx = 1
     tok_override = ""
     uid_override: int | None = None
@@ -288,7 +347,23 @@ def main(argv: list[str] | None = None) -> int:
             break
         else:
             break
+    return idx, tok_override, uid_override
 
+
+def main(argv: list[str] | None = None) -> int:
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    if not raw_args or raw_args[0] in ("-h", "--help"):
+        print(_usage_text())
+        return 0
+    if raw_args[0] != "exec":
+        print(_usage_text(), file=sys.stderr)
+        return 2
+
+    try:
+        idx, tok_override, uid_override = _parse_exec_options(raw_args)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
     if len(raw_args) - idx < 3:
         print(_usage_text(), file=sys.stderr)
         return 2

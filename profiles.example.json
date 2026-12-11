@@ -115,7 +115,7 @@
       "name": "GPU Post-Boot Hook",
       "gpu": "L4",
       "shape": "SHAPE_STANDARD",
-      "local_port": 18090,
+      "local_port": 0,
       "deploy_script": "examples/post_boot_hook.py",
       "compatible_specs": ["l4", "g4", "a100", "a100-hm", "h100"],
       "desc": "Run examples/post_boot_hook.py over Colab MCP after GPU allocation"
