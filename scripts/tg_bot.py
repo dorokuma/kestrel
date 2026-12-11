@@ -1027,7 +1027,7 @@ def resolve_systemd_scope() -> str:
 
 def _build_systemd_cmd_and_env(*args: str) -> tuple[list[str], dict[str, str] | None]:
     if resolve_systemd_scope() != "user":
-        return ["systemctl", *args], None
+        return ["systemctl", "--no-ask-password", *args], None
     env = os.environ.copy()
     assume_uid = env.get("KESTREL_ASSUME_UID", "").strip()
     eff_uid = int(assume_uid) if assume_uid.isdigit() else os.geteuid()
@@ -1041,7 +1041,7 @@ def _build_systemd_cmd_and_env(*args: str) -> tuple[list[str], dict[str, str] | 
         bus_sock = os.path.join(xdg_rt, "bus")
         if os.path.exists(bus_sock):
             env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={bus_sock}"
-    return ["systemctl", "--user", *args], env
+    return ["systemctl", "--user", "--no-ask-password", *args], env
 
 
 def _run_systemctl(*args: str, timeout: int = 20) -> tuple[int, str]:
@@ -1220,7 +1220,7 @@ def tail_log(log_file: str, n: int, token: str = "", chat_id: str = "") -> str:
 
 
 SLOT_LOG_LINE_RE = re.compile(
-    r"^\[(?:(\d{4}-\d{2}-\d{2})\s+)?(\d{2}:\d{2}:\d{2})(?:\s+[A-Z]{2,5})?\]\s*(?:\[([a-z0-9]+-slot-\d{2})\]\s*)?(.*)$"
+    r"^\[(?:(\d{4}-\d{2}-\d{2})\s+)?(\d{2}:\d{2}:\d{2})(?:\s+[A-Z]{2,5})?\]\s*(?:\[([A-Za-z0-9][A-Za-z0-9._-]{0,28}-\d{2})\]\s*)?(.*)$"
 )
 
 

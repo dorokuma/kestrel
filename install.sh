@@ -127,11 +127,33 @@ if [ ! -f "$KA/.env" ]; then
   echo "Created $KA/.env (mode 0600) from .env.example."
 fi
 
-if [ "$SYSTEMD_SCOPE" = "user" ] && [ -f "$KA/.env" ]; then
-  if ! grep -qE '^[[:space:]]*(export[[:space:]]+)?KESTREL_SYSTEMD_SCOPE=' "$KA/.env"; then
-    printf '\nKESTREL_SYSTEMD_SCOPE=user\n' >> "$KA/.env"
-    chmod 600 "$KA/.env"
-  fi
+if [ "$INSTALL_SYSTEMD" -eq 1 ] && [ -f "$KA/.env" ]; then
+  "$PY_CMD" - "$KA/.env" "$SYSTEMD_SCOPE" <<'PY'
+import os, pathlib, re, sys, tempfile
+env_path, scope = sys.argv[1], sys.argv[2]
+p = pathlib.Path(env_path)
+lines = p.read_text(encoding="utf-8").splitlines()
+pat = re.compile(r"^[ \t]*(?:export[ \t]+)?KESTREL_SYSTEMD_SCOPE=")
+out = []
+replaced = False
+for ln in lines:
+    if pat.match(ln):
+        if not replaced:
+            out.append(f"KESTREL_SYSTEMD_SCOPE={scope}")
+            replaced = True
+    else:
+        out.append(ln)
+if not replaced:
+    if out and out[-1].strip():
+        out.append("")
+    out.append(f"KESTREL_SYSTEMD_SCOPE={scope}")
+fd, tmp = tempfile.mkstemp(prefix=".env.", dir=str(p.parent))
+os.fchmod(fd, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as wf:
+    wf.write("\n".join(out) + "\n")
+os.replace(tmp, env_path)
+os.chmod(env_path, 0o600)
+PY
 fi
 
 if [ ! -f "$KA/profiles.json" ]; then
@@ -158,9 +180,11 @@ import pathlib, sys
 src, dst, ka, py_bin, scope, svc_user = sys.argv[1:7]
 text = pathlib.Path(src).read_text(encoding="utf-8")
 if scope == "user":
+    text = text.replace("@KESTREL_UNIT_DEPS@\n", "").replace("@KESTREL_UNIT_DEPS@", "")
     text = text.replace("@KESTREL_USER_DIRECTIVE@\n", "").replace("@KESTREL_USER_DIRECTIVE@", "")
     wanted_by = "default.target"
 else:
+    text = text.replace("@KESTREL_UNIT_DEPS@", "After=network-online.target\nWants=network-online.target")
     text = text.replace("@KESTREL_USER_DIRECTIVE@", f"User={svc_user}")
     wanted_by = "multi-user.target"
 text = (
@@ -186,7 +210,7 @@ PY
       if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -e "$XDG_RUNTIME_DIR/bus" ]; then
         export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
       fi
-      systemctl --user daemon-reload >/dev/null 2>&1 || true
+      systemctl --user --no-ask-password daemon-reload >/dev/null 2>&1 || true
     fi
     LINGER_DIR="${KESTREL_LINGER_DIR:-/var/lib/systemd/linger}"
     if [ ! -f "$LINGER_DIR/$EFF_USER" ]; then
@@ -209,8 +233,7 @@ polkit.addRule(function(action, subject) {{
         var unit = action.lookup("unit") || "";
         if (unit === "kestrel-bot.service" ||
             unit === "kestrel-keepalive.service" ||
-            /^kestrel-sniper@[A-Za-z0-9._-]+\\.service$/.test(unit) ||
-            /^kestrel-race-reap-[A-Za-z0-9._-]+\\.service$/.test(unit)) {{
+            /^kestrel-sniper@[A-Za-z0-9._-]+\\.service$/.test(unit)) {{
             return polkit.Result.YES;
         }}
     }}
@@ -223,7 +246,7 @@ PY
       fi
     fi
     if [ "$SYSTEMD_DIR" = "/etc/systemd/system" ] && command -v systemctl >/dev/null 2>&1; then
-      systemctl daemon-reload || true
+      systemctl --no-ask-password daemon-reload || true
     fi
   fi
 fi

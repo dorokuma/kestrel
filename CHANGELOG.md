@@ -4,7 +4,7 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
-## [0.1.1] - 2026-12-10
+## [0.1.1] - 2026-12-11
 
 ### Added
 - Native rootless `systemd --user` service installation (`./install.sh --systemd-user`, plus automatic user-mode fallback when non-root users run `./install.sh --systemd`) and `KESTREL_SYSTEMD_SCOPE` (`auto` | `user` | `system`) dual-scope orchestration across `scripts/tg_bot.py` and `scripts/snipe.sh`.

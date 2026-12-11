@@ -1,15 +1,14 @@
 [Unit]
 Description=Kestrel Google Colab MCP Keepalive & CU Balance Guard
-After=network-online.target
-Wants=network-online.target
+@KESTREL_UNIT_DEPS@
 
 [Service]
 Type=simple
 @KESTREL_USER_DIRECTIVE@
 WorkingDirectory=@KESTREL_HOME@
 Environment="KESTREL_HOME=@KESTREL_HOME@"
-Environment="KESTREL_SYSTEMD_SCOPE=@KESTREL_SYSTEMD_SCOPE@"
 EnvironmentFile=-@KESTREL_HOME@/.env
+Environment="KESTREL_SYSTEMD_SCOPE=@KESTREL_SYSTEMD_SCOPE@"
 ExecStart="@KESTREL_HOME@/keepalive.sh"
 Restart=always
 RestartSec=10

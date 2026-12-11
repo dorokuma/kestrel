@@ -462,7 +462,8 @@ protective_stop_machine(){
     return 1
   fi
   if do_stop_machine; then
-    rm -f "$M_WANT" "$M_BOUND" "$M_STOP_PENDING" "$M_IDENTITY_ALERT" "$M_EXEC_ALERT" "$M_EXEC_FAILS" "$M_STATE/mcp_session" "$M_STATE/connection.json"
+    if declare -p FAILS 2>/dev/null | grep -q 'declare -A'; then FAILS[$M]=0; fi
+    rm -f "$M_WANT" "$M_BOUND" "$M_STOP_PENDING" "$M_IDENTITY_ALERT" "${M_EXEC_ALERT:-$M_STATE/exec-alert}" "${M_EXEC_FAILS:-$M_STATE/exec-fails}" "$M_STATE/mcp_session" "$M_STATE/connection.json"
     if [ -f "$KA/state/tasks/$M.json" ]; then
       python3 - "$KA" "$M" <<'PY' >/dev/null 2>&1 || true
 import fcntl, json, os, sys, tempfile, time
@@ -661,9 +662,7 @@ note_unknown(){
 }
 
 confirm_gone(){
-  # Each round requires BOTH: list_runtimes succeeds with the bound runtime
-  # absent (authoritative: the API answered, the runtime is not there) AND
-  # the probe exec fails. Any recovery aborts the confirmation.
+  # Return codes: 0=gone confirmed, 1=not gone/transient, 2=auth handled, 3=probe recovered.
   GONE_STREAK[$M]=0
   local i st msg
   for i in $(seq 1 "$GONE_NEED"); do
@@ -673,7 +672,7 @@ confirm_gone(){
     if [ $st -eq 2 ]; then note_unknown "list_runtimes transient: $msg"; return 1; fi
     if [ $st -eq 0 ]; then log "[$M] gone-check: runtime listed again"; GONE_STREAK[$M]=0; UNKNOWN_SINCE[$M]=""; return 1; fi
     probe_exec >/dev/null; st=$?; msg=$(tail -1 "$OUT" 2>/dev/null | cut -c1-120)
-    if [ $st -eq 0 ]; then log "[$M] gone-check: probe ok (false-empty recovered)"; GONE_STREAK[$M]=0; UNKNOWN_SINCE[$M]=""; return 1; fi
+    if [ $st -eq 0 ]; then log "[$M] gone-check: probe ok (false-empty recovered)"; GONE_STREAK[$M]=0; UNKNOWN_SINCE[$M]=""; return 3; fi
     if [ $st -eq 3 ]; then handle_auth "probe: $msg"; return 2; fi
     if [ $st -eq 2 ]; then note_unknown "probe transient"; return 1; fi
     GONE_STREAK[$M]=$((GONE_STREAK[$M]+1))
@@ -688,8 +687,9 @@ mark_dead(){
   # Gone is confirmed: flag it, drop the stale session, skip from now on.
   # NO auto-restart: the VM-side dead-watch hook wakes an agent to restart
   # the machine, update the space URL, and re-arm (clear dead + new bound).
+  if declare -p FAILS 2>/dev/null | grep -q 'declare -A'; then FAILS[$M]=0; fi
   touch "$M_DEAD"
-  rm -f "$M_EXEC_ALERT" "$M_EXEC_FAILS" "$M_STATE/mcp_session" "$M_STATE/connection.json"
+  rm -f "${M_EXEC_ALERT:-$M_STATE/exec-alert}" "${M_EXEC_FAILS:-$M_STATE/exec-fails}" "$M_STATE/mcp_session" "$M_STATE/connection.json"
   log "[$M] ALERT runtime gone (authoritative ${GONE_NEED}x; last ok exec ${LAST_OK[$M]:-none}); dead flag set; NOT restarting — waiting for human/agent re-arm"
   notify_tg "🚨 Colab 运行时失联 [$M]（账户: $M_ACCT）：已确认失联 ${GONE_NEED}x，写入 dead/$M（最后正常心跳: ${LAST_OK[$M]:-none}）"
 }
@@ -751,7 +751,10 @@ while true; do
 
   for _m in $MACHINES; do
     setup_machine "$_m" || continue
-    [ -f "$M_WANT" ] || continue
+    if [ ! -f "$M_WANT" ]; then
+      FAILS[$M]=0
+      continue
+    fi
     [ -f "$M_DEAD" ] && continue
     if [ -f "$M_AUTH_STOPPED" ]; then
       # Silent skip: already logged loudly when set; the dead-watch hook
@@ -770,6 +773,9 @@ while true; do
     fi
     if [ -z "$(read_bound_runtime)" ]; then
       log "[$M] want set but no bound runtime identity; cannot heartbeat (driver should have written bound/$M)"
+    fi
+    if [ ! -f "$M_EXEC_FAILS" ] && [ "${FAILS[$M]:-0}" -gt 0 ]; then
+      FAILS[$M]=0
     fi
     out=$(probe_exec); prc=$?
     if [ $prc -eq 0 ]; then
@@ -804,9 +810,14 @@ while true; do
         note_exec_failure "$_clean_err"
       else
         log "[$M] runtime not listed; starting gone confirmation (list+probe, $GONE_NEED x)"
-        if confirm_gone; then
+        confirm_gone; _cgrc=$?
+        if [ "$_cgrc" -eq 0 ]; then
           mark_dead
-        else
+        elif [ "$_cgrc" -eq 3 ]; then
+          FAILS[$M]=0; clear_auth_state; clear_exec_alert 1
+          rm -f "$M_UNKNOWN_ALERT"
+          LAST_OK[$M]=$(date '+%F %T')
+        elif [ "$_cgrc" -ne 2 ]; then
           note_exec_failure "$_clean_err"
         fi
       fi

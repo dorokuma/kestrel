@@ -102,11 +102,9 @@ resolve_systemd_scope() {
   fi
 }
 SYSTEMD_SCOPE="$(resolve_systemd_scope)"
-SYSTEMCTL_ARGS=()
-SYSTEMD_RUN_ARGS=()
+SYSTEMCTL_ARGS=(--no-ask-password)
 if [ "$SYSTEMD_SCOPE" = "user" ]; then
-  SYSTEMCTL_ARGS=(--user)
-  SYSTEMD_RUN_ARGS=(--user)
+  SYSTEMCTL_ARGS=(--user --no-ask-password)
   _eff_uid="${KESTREL_ASSUME_UID:-$(id -u)}"
   _cand_rt="${KESTREL_RUN_USER_DIR:-/run/user/$_eff_uid}"
   if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "$_cand_rt" ]; then
@@ -612,6 +610,7 @@ spawn_peer_late_reaper() {
   reaper_py=$(cat <<'RPY'
 import errno, fcntl, json, os, subprocess, sys, time
 ka, mcp_bin, peer, exp_inf, delays_raw, dis_sys = sys.argv[1:7]
+sys_scope = (sys.argv[7] if len(sys.argv) > 7 else os.environ.get("KESTREL_RESOLVED_SYSTEMD_SCOPE", "system")).strip().lower()
 inf_p = os.path.join(ka, "state", peer, "create-inflight")
 stopped_st = {"inactive", "failed", "not-found", "none", "unknown", ""}
 
@@ -700,7 +699,11 @@ def snapshot_guard():
                             pass
                     if dis_sys != "1":
                         u_pref = os.environ.get("KESTREL_SNIPER_UNIT_PREFIX", "kestrel-sniper@").strip() or "kestrel-sniper@"
-                        s_cmd = ["systemctl", "--user", "is-active", f"{u_pref}{sib}.service"] if os.environ.get("KESTREL_RESOLVED_SYSTEMD_SCOPE") == "user" else ["systemctl", "is-active", f"{u_pref}{sib}.service"]
+                        s_cmd = (
+                            ["systemctl", "--user", "--no-ask-password", "is-active", f"{u_pref}{sib}.service"]
+                            if sys_scope == "user"
+                            else ["systemctl", "--no-ask-password", "is-active", f"{u_pref}{sib}.service"]
+                        )
                         try:
                             sp = subprocess.run(s_cmd, capture_output=True, text=True, timeout=5)
                             st = (sp.stdout or "").splitlines()[0].strip() if sp.stdout else ""
@@ -758,13 +761,17 @@ except OSError: pass
 RPY
 )
   if [ "${SNIPE_RUN_REAPER_SYNC:-0}" = "1" ]; then
-    "$VENV_PY" -c "$reaper_py" "$KA" "$MCP_ACCT" "$peer" "$exp_inf" "$RACE_REAPER_DELAYS" "${DISABLE_SYSTEMD_STOP:-0}"
+    "$VENV_PY" -c "$reaper_py" "$KA" "$MCP_ACCT" "$peer" "$exp_inf" "$RACE_REAPER_DELAYS" "${DISABLE_SYSTEMD_STOP:-0}" "$SYSTEMD_SCOPE"
     return 0
   fi
-  if [ "${DISABLE_SYSTEMD_RUN:-0}" != "1" ] && command -v systemd-run >/dev/null 2>&1; then
-    systemd-run "${SYSTEMD_RUN_ARGS[@]}" --unit="kestrel-race-reap-${peer}-$$" --collect "$VENV_PY" -c "$reaper_py" "$KA" "$MCP_ACCT" "$peer" "$exp_inf" "$RACE_REAPER_DELAYS" "${DISABLE_SYSTEMD_STOP:-0}" >/dev/null 2>&1 && return 0
+  if [ "$SYSTEMD_SCOPE" = "user" ] && [ "${DISABLE_SYSTEMD_RUN:-0}" != "1" ] && command -v systemd-run >/dev/null 2>&1; then
+    systemd-run --user --no-ask-password --setenv=KESTREL_RESOLVED_SYSTEMD_SCOPE=user --unit="kestrel-race-reap-${peer}-$$" --collect "$VENV_PY" -c "$reaper_py" "$KA" "$MCP_ACCT" "$peer" "$exp_inf" "$RACE_REAPER_DELAYS" "${DISABLE_SYSTEMD_STOP:-0}" "$SYSTEMD_SCOPE" >/dev/null 2>&1 && return 0
   fi
-  nohup "$VENV_PY" -c "$reaper_py" "$KA" "$MCP_ACCT" "$peer" "$exp_inf" "$RACE_REAPER_DELAYS" "${DISABLE_SYSTEMD_STOP:-0}" >/dev/null 2>&1 &
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "$VENV_PY" -c "$reaper_py" "$KA" "$MCP_ACCT" "$peer" "$exp_inf" "$RACE_REAPER_DELAYS" "${DISABLE_SYSTEMD_STOP:-0}" "$SYSTEMD_SCOPE" >/dev/null 2>&1 </dev/null &
+  else
+    nohup "$VENV_PY" -c "$reaper_py" "$KA" "$MCP_ACCT" "$peer" "$exp_inf" "$RACE_REAPER_DELAYS" "${DISABLE_SYSTEMD_STOP:-0}" "$SYSTEMD_SCOPE" >/dev/null 2>&1 </dev/null &
+  fi
 }
 
 check_race_lost_or_stop
@@ -808,6 +815,9 @@ arm_slot_keepalive() {
   rm -f "$KA/dead/$SLOT" \
     "$INFLIGHT_FILE" \
     "$KA/state/$SLOT/auth-stopped" \
+    "$KA/state/$SLOT/auth-state" \
+    "$KA/state/$SLOT/exec-alert" \
+    "$KA/state/$SLOT/exec-fails" \
     "$KA/state/$SLOT/mcp_session" \
     "$KA/state/$SLOT/connection.json" \
     "$KA/state/$SLOT/stop-pending" \
@@ -979,7 +989,11 @@ try:
                         pass
                 try:
                     u_pref = os.environ.get("KESTREL_SNIPER_UNIT_PREFIX", "kestrel-sniper@").strip() or "kestrel-sniper@"
-                    s_cmd = ["systemctl", "--user", "is-active", f"{u_pref}{sib}.service"] if os.environ.get("KESTREL_RESOLVED_SYSTEMD_SCOPE") == "user" else ["systemctl", "is-active", f"{u_pref}{sib}.service"]
+                    s_cmd = (
+                        ["systemctl", "--user", "--no-ask-password", "is-active", f"{u_pref}{sib}.service"]
+                        if os.environ.get("KESTREL_RESOLVED_SYSTEMD_SCOPE") == "user"
+                        else ["systemctl", "--no-ask-password", "is-active", f"{u_pref}{sib}.service"]
+                    )
                     sp = subprocess.run(s_cmd, capture_output=True, text=True, timeout=5)
                     st = (sp.stdout or "").splitlines()[0].strip() if sp.stdout else ""
                     if st not in stopped_st:
