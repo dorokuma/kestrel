@@ -727,23 +727,23 @@ PY
   fi
 }
 
+guard_race_shared_port_ready() {
+  [ -n "$RACE_ID" ] || return 0
+  curl -sf --max-time 3 "http://127.0.0.1:${LOCAL_PORT}/health" 2>/dev/null | grep -q '"ok"' || return 0
+  local win_slot=""
+  [ -f "$KA/state/races/${RACE_ID}.winner" ] && win_slot=$(tr -d '[:space:]' < "$KA/state/races/${RACE_ID}.winner" 2>/dev/null || true)
+  if [ "$win_slot" != "$SLOT" ] || [ ! -s "$KA/bound/$SLOT" ]; then
+    [ "${CREATED_BY_SELF:-0}" -eq 0 ] && rm -f "$INFLIGHT_FILE"
+    update_task_json "$SLOT" "stopped"
+    log "共享端口 127.0.0.1:${LOCAL_PORT}/health 已由其他槽位就绪，本竞速槽位停止退出"
+    exit 0
+  fi
+}
+
 guard_existing_service() {
   check_race_lost_or_stop
   if [ "$DEPLOY_MODE" = "deploy" ] && [ "${LOCAL_PORT:-0}" -gt 0 ]; then
-    if [ -n "$RACE_ID" ]; then
-      if curl -sf --max-time 3 "http://127.0.0.1:${LOCAL_PORT}/health" 2>/dev/null | grep -q '"ok"'; then
-        local win_slot=""
-        [ -f "$KA/state/races/${RACE_ID}.winner" ] && win_slot=$(tr -d '[:space:]' < "$KA/state/races/${RACE_ID}.winner" 2>/dev/null || true)
-        if [ "$win_slot" != "$SLOT" ] || [ ! -s "$KA/bound/$SLOT" ]; then
-          if [ "${CREATED_BY_SELF:-0}" -eq 0 ]; then
-            rm -f "$INFLIGHT_FILE"
-          fi
-          update_task_json "$SLOT" "stopped"
-          log "共享端口 127.0.0.1:${LOCAL_PORT}/health 已由其他槽位就绪，本竞速槽位停止退出"
-          exit 0
-        fi
-      fi
-    fi
+    guard_race_shared_port_ready
     if [ -s "$KA/bound/$SLOT" ] && [ "${CREATED_BY_SELF:-0}" -eq 0 ] && ! is_port_claimed_by_other_slot "$LOCAL_PORT"; then
       if curl -sf --max-time 3 "http://127.0.0.1:${LOCAL_PORT}/health" 2>/dev/null | grep -q '"ok"'; then
         log "已检测到 127.0.0.1:${LOCAL_PORT}/health 正常，跳过重复抢机/部署"

@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import pathlib
+import pwd
 import re
 import signal
 import subprocess
@@ -50,14 +51,36 @@ _REMOTE_KEEPALIVE_CLEANUP_CODE = r"""
 import os
 import pathlib
 import signal
+import time
+
+
+def _is_live_pid(pid, expected_st=""):
+    if pid <= 1:
+        return False
+    try:
+        txt = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    rp = txt.rfind(")")
+    if rp < 0:
+        return False
+    rest = txt[rp + 2 :].split()
+    if len(rest) < 20 or rest[0] == "Z":
+        return False
+    return (not expected_st) or (rest[19] == expected_st)
+
 
 root_d = "/content/kestrel-swap"
+tracked = []
 for fn in ("tunnel.pid", "tunnel.spec"):
     fp = os.path.join(root_d, fn)
     if fn == "tunnel.pid" and os.path.isfile(fp):
         try:
-            tpid = int(pathlib.Path(fp).read_text(encoding="utf-8").strip() or "0")
-            if tpid > 1:
+            parts = pathlib.Path(fp).read_text(encoding="utf-8").split()
+            tpid = int(parts[0]) if parts else 0
+            tst = parts[1] if len(parts) > 1 else ""
+            if _is_live_pid(tpid, tst):
+                tracked.append((tpid, tst, True))
                 try:
                     os.killpg(tpid, signal.SIGTERM)
                 except OSError:
@@ -70,21 +93,42 @@ for fn in ("tunnel.pid", "tunnel.spec"):
         pass
 
 self_pid = os.getpid()
+markers = (b"llama-swap", b"llama-server", b"KESTREL_PREPULL_WORKER", b"kestrel_model_runner.py")
 for entry in os.listdir("/proc") if os.path.isdir("/proc") else ():
     if not entry.isdigit():
         continue
     pid = int(entry)
-    if pid <= 1 or pid == self_pid:
+    if pid <= 1 or pid == self_pid or not _is_live_pid(pid):
         continue
     try:
         cmd_b = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
         continue
-    if any(tok in cmd_b for tok in (b"llama-swap", b"llama-server", b"KESTREL_PREPULL_WORKER")):
+    if any(tok in cmd_b for tok in markers):
         try:
             os.kill(pid, signal.SIGTERM)
+            tracked.append((pid, "", False))
         except OSError:
             pass
+
+deadline = time.monotonic() + 1.0
+while tracked and time.monotonic() < deadline:
+    if not any(_is_live_pid(p, st) for p, st, _ in tracked):
+        break
+    time.sleep(0.05)
+
+for pid, st, is_pg in tracked:
+    if _is_live_pid(pid, st):
+        try:
+            if is_pg:
+                os.killpg(pid, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
+        except OSError:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
 print("KEEPALIVE_ROLLBACK_CLEAN_OK")
 """
 
@@ -112,6 +156,7 @@ class SwapPlan:
     prev_profile_id: str
     prev_profile: dict
     prev_deploy_mode: str
+    prev_supports_deploy: bool
     prev_status: str
     prev_raw_script: str
     prev_script_path: str
@@ -160,7 +205,7 @@ def sanitize_colab_session_id(raw: object) -> str:
     return s
 
 
-def normalize_slot_id(raw: object, prefix: str = "s-") -> str:
+def _normalize_full_slot_stem(raw: object, prefix: str = "s-") -> str:
     s = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9-]+", "-", str(raw or "").strip().lower())).strip("-")
     if not s:
         return ""
@@ -169,7 +214,27 @@ def normalize_slot_id(raw: object, prefix: str = "s-") -> str:
         if not ("a" <= p[0] <= "z"):
             p = f"s-{p}"
         s = f"{p}-{s}"
-    return s[:32].rstrip("-")
+    return s
+
+
+def normalize_slot_id(raw: object, prefix: str = "s-") -> str:
+    return _normalize_full_slot_stem(raw, prefix)[:32].rstrip("-")
+
+
+def _disambiguate_slot_prefix(raw_pf: str, pf_map: dict[str, str]) -> str:
+    full = _normalize_full_slot_stem(raw_pf) or "s-slot"
+    cand = full[:28].rstrip("-") or "s-slot"
+    if pf_map.get(cand) in (None, full):
+        pf_map[cand] = full
+        return cand
+    stem = full[:23].rstrip("-") or "s"
+    cand = f"{stem}-{hashlib.sha1(full.encode('utf-8')).hexdigest()[:4]}"
+    idx = 2
+    while cand in pf_map and pf_map[cand] != full:
+        cand = f"{stem}-{hashlib.sha1(f'{full}:{idx}'.encode('utf-8')).hexdigest()[:4]}"
+        idx += 1
+    pf_map[cand] = full
+    return cand
 
 
 def _parse_dotenv_kv(raw: str) -> tuple[str, str]:
@@ -328,12 +393,43 @@ class _FileLock:
                 self._fp = None
 
 
+def _account_raw_slot_prefix(aid: str, acfg: dict) -> str:
+    raw_sl = str(acfg.get("slot") or "").strip()
+    raw_pf = str(acfg.get("slot_prefix") or "").strip()
+    if raw_pf:
+        return raw_pf
+    return re.sub(r"-[0-9]{2}$", "", raw_sl) if re.search(r"-[0-9]{2}$", raw_sl) else f"{aid}-slot"
+
+
+def _slot_has_prefix(slot: str, norm_slot: str, prefix: str) -> bool:
+    if not prefix:
+        return False
+    tag = prefix + "-"
+    return slot.startswith(tag) or bool(norm_slot and norm_slot.startswith(tag))
+
+
+def _build_resolved_account_prefixes(accounts: dict[str, dict]) -> list[tuple[str, str, str, str]]:
+    pf_map: dict[str, str] = {}
+    resolved: list[tuple[str, str, str, str]] = []
+    for aid, acfg in accounts.items():
+        if not isinstance(acfg, dict):
+            continue
+        raw_sl = str(acfg.get("slot") or "").strip()
+        raw_pf = _account_raw_slot_prefix(aid, acfg)
+        dis_pf = _disambiguate_slot_prefix(raw_pf, pf_map)
+        resolved.append((aid, raw_sl, dis_pf, normalize_slot_id(raw_pf)[:28].rstrip("-")))
+    return resolved
+
+
 def _match_slot_prefix_account(slot: str, accounts: dict[str, dict]) -> str:
     ns = normalize_slot_id(slot)
-    for aid, acfg in accounts.items():
-        raw_sl = str(acfg.get("slot") or "").strip()
-        pf = normalize_slot_id(str(acfg.get("slot_prefix") or f"{aid}-slot").strip())[:28].rstrip("-")
-        if slot == raw_sl or (pf and (slot.startswith(pf + "-") or (ns and ns.startswith(pf + "-")))):
+    resolved = _build_resolved_account_prefixes(accounts)
+    for aid, raw_sl, dis_pf, _legacy_pf in resolved:
+        norm_sl = normalize_slot_id(raw_sl) if raw_sl else ""
+        if slot in (raw_sl, norm_sl) or (ns and ns == norm_sl) or _slot_has_prefix(slot, ns, dis_pf):
+            return aid
+    for aid, _raw_sl, _dis_pf, legacy_pf in resolved:
+        if _slot_has_prefix(slot, ns, legacy_pf):
             return aid
     return next(iter(accounts), "")
 
@@ -372,26 +468,47 @@ def _collect_compatible_profiles(profiles_raw: dict, spec_id: str, ka_dir: str) 
     return compat
 
 
-def _infer_prev_mode_and_status(ka_dir: str, slot: str, task: dict, raw_port: int) -> tuple[str, str]:
-    default_mode = "deploy" if raw_port > 0 else "keepalive_only"
+def _profile_uses_no_tunnel(prof: dict) -> bool:
+    return "local_port" in prof and int(prof.get("local_port") or 0) == 0
+
+
+def _is_llama_swap_profile(prof: dict, raw_script: str) -> bool:
+    return isinstance(prof.get("llama_swap"), dict) or os.path.basename(str(raw_script or "").strip()) == "llama_swap_hook.py"
+
+
+def _infer_prev_mode_and_status(ka_dir: str, slot: str, task: dict, raw_port: int) -> tuple[str, bool, str]:
+    default_mode = "deploy" if (raw_port > 0 or bool(task.get("supports_deploy"))) else "keepalive_only"
     prev_mode = str(task.get("deploy_mode") or default_mode).strip()
+    prev_sup = bool(task.get("supports_deploy")) if "supports_deploy" in task else (prev_mode == "deploy")
     fallback_st = "online" if os.path.isfile(os.path.join(ka_dir, "bound", slot)) else ""
     prev_status = str(task.get("status") or fallback_st).strip()
-    return prev_mode, prev_status
+    return prev_mode, prev_sup, prev_status
 
 
-def _resolve_prev_workload(ka_dir: str, slot: str, task: dict, raw_profiles: dict) -> tuple[str, dict, str, str, str, str, int, str]:
-    prev_pid = str(task.get("profile_id") or "").strip()
+def _select_prev_profile_dict(prev_pid: str, task: dict, raw_profiles: dict) -> dict:
+    snap = task.get("profile_snapshot")
+    if isinstance(snap, dict) and str(snap.get("id") or prev_pid).strip() == prev_pid and snap:
+        prof = dict(snap)
+        prof["id"] = prev_pid
+        return prof
     base_prof = raw_profiles.get(prev_pid)
-    prev_prof = dict(base_prof) if isinstance(base_prof, dict) else {"id": prev_pid, "name": prev_pid or "keepalive-only"}
-    prev_prof.setdefault("id", prev_pid)
+    prof = dict(base_prof) if isinstance(base_prof, dict) else {"id": prev_pid, "name": prev_pid or "keepalive-only"}
+    prof.setdefault("id", prev_pid)
+    return prof
+
+
+def _resolve_prev_workload(ka_dir: str, slot: str, task: dict, raw_profiles: dict) -> tuple[str, dict, str, bool, str, str, str, int, str]:
+    prev_pid = str(task.get("profile_id") or "").strip()
+    prev_prof = _select_prev_profile_dict(prev_pid, task, raw_profiles)
     raw_port = int(task.get("local_port") or 0)
-    prev_mode, prev_status = _infer_prev_mode_and_status(ka_dir, slot, task, raw_port)
+    prev_mode, prev_sup, prev_status = _infer_prev_mode_and_status(ka_dir, slot, task, raw_port)
     prev_raw_sc = str(prev_prof.get("deploy_script") or task.get("deploy_script") or "").strip()
+    if prev_raw_sc and "deploy_script" not in prev_prof:
+        prev_prof["deploy_script"] = prev_raw_sc
     prev_sc_path = _resolve_script_path(ka_dir, prev_raw_sc) if prev_mode == "deploy" else ""
     prev_port = raw_port if prev_mode == "deploy" else 0
     log_file = str(task.get("log_file") or os.path.join(ka_dir, "logs", f"sniper_{slot}.log")).strip()
-    return prev_pid, prev_prof, prev_mode, prev_status, prev_raw_sc, prev_sc_path, prev_port, log_file
+    return prev_pid, prev_prof, prev_mode, prev_sup, prev_status, prev_raw_sc, prev_sc_path, prev_port, log_file
 
 
 def _resolve_slot_spec_meta(task: dict, raw_cfg: dict) -> tuple[str, str]:
@@ -452,7 +569,7 @@ def build_swap_plan(
     if target_prof is None:
         return None, err
 
-    prev_pid, prev_prof, prev_mode, prev_status, prev_raw_sc, prev_sc_path, prev_port, log_file = _resolve_prev_workload(
+    prev_pid, prev_prof, prev_mode, prev_sup, prev_status, prev_raw_sc, prev_sc_path, prev_port, log_file = _resolve_prev_workload(
         ka_dir, slot, task, raw_profiles
     )
     return (
@@ -470,6 +587,7 @@ def build_swap_plan(
             prev_profile_id=prev_pid,
             prev_profile=prev_prof,
             prev_deploy_mode=prev_mode,
+            prev_supports_deploy=prev_sup,
             prev_status=prev_status,
             prev_raw_script=prev_raw_sc,
             prev_script_path=prev_sc_path,
@@ -628,6 +746,22 @@ def _get_listening_tcp_ports() -> set[int]:
     return ports
 
 
+def _is_task_slot_live(ka_dir: str, slot_name: str, td: dict) -> bool:
+    if not slot_name or os.path.isfile(os.path.join(ka_dir, "dead", slot_name)):
+        return False
+    markers = (
+        os.path.join(ka_dir, "want", slot_name),
+        os.path.join(ka_dir, "bound", slot_name),
+        os.path.join(ka_dir, "state", slot_name, "stop-pending"),
+    )
+    if any(os.path.isfile(p) for p in markers):
+        return True
+    if str(td.get("status") or "") in ("sniping", "deploying"):
+        ts = float(td.get("updated_at") or td.get("created_at") or 0.0)
+        return (time.time() - ts) < 45.0
+    return False
+
+
 def _collect_claimed_task_ports(ka_dir: str, exclude_slot: str) -> set[int]:
     tasks_dir = os.path.join(ka_dir, "state", "tasks")
     if not os.path.isdir(tasks_dir):
@@ -636,9 +770,10 @@ def _collect_claimed_task_ports(ka_dir: str, exclude_slot: str) -> set[int]:
     inactive = {"stopped", "quota_capped", "entitlement_error"}
     for fn in os.listdir(tasks_dir):
         if fn.endswith(".json") and not fn.startswith(".") and fn != f"{exclude_slot}.json":
+            slot_name = fn[:-5]
             td = _read_json_dict(os.path.join(tasks_dir, fn))
             pt = int(td.get("local_port") or 0)
-            if pt > 0 and str(td.get("status") or "") not in inactive:
+            if pt > 0 and str(td.get("status") or "") not in inactive and _is_task_slot_live(ka_dir, slot_name, td):
                 claimed.add(pt)
     return claimed
 
@@ -739,6 +874,13 @@ def _resolve_mcp_creds(plan: SwapPlan) -> tuple[str, str, bool]:
     return tf, qp, bool(qp and (has_creds or is_mocked))
 
 
+def _safe_close_mcp(mcp: object) -> None:
+    close_fn = getattr(mcp, "close", None)
+    if callable(close_fn):
+        with contextlib.suppress(Exception):
+            close_fn()
+
+
 def _cleanup_swap_mcp_session(plan: SwapPlan) -> None:
     if os.environ.get("KESTREL_SKIP_MCP_SESSION_CLEANUP") == "1":
         return
@@ -747,11 +889,14 @@ def _cleanup_swap_mcp_session(plan: SwapPlan) -> None:
     tf, qp, ready = _resolve_mcp_creds(plan)
     if not ready:
         return
+    mcp = None
     try:
         mcp = _load_colab_mcp(8.0, tf, qp)
         mcp.call("delete_session", {"name": f"{plan.runtime}/sessions/{plan.swap_session_id}"})
     except Exception:
         pass
+    finally:
+        _safe_close_mcp(mcp)
 
 
 def _cleanup_remote_keepalive_rollback(plan: SwapPlan) -> None:
@@ -760,6 +905,7 @@ def _cleanup_remote_keepalive_rollback(plan: SwapPlan) -> None:
     tf, qp, ready = _resolve_mcp_creds(plan)
     if not ready:
         return
+    mcp = None
     try:
         mcp = _load_colab_mcp(12.0, tf, qp)
         want_sess = f"{plan.runtime}/sessions/{plan.swap_session_id}"
@@ -774,6 +920,34 @@ def _cleanup_remote_keepalive_rollback(plan: SwapPlan) -> None:
         )
     except Exception:
         pass
+    finally:
+        _safe_close_mcp(mcp)
+
+
+def _allowed_relay_users() -> set[str]:
+    users = {"relay"}
+    env_u = os.environ.get("KESTREL_RELAY_USER", "").strip()
+    if env_u:
+        users.add(env_u)
+    if os.geteuid() != 0:
+        with contextlib.suppress(Exception):
+            users.add(pwd.getpwuid(os.geteuid()).pw_name)
+    return users
+
+
+def _is_pid_running_non_zombie(pid: int) -> bool:
+    if pid <= 1:
+        return False
+    try:
+        txt = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except OSError:
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+    rp = txt.rfind(")")
+    return rp >= 0 and not txt[rp + 1 :].lstrip().startswith("Z")
 
 
 def _is_relay_or_forwarder_pid(pid: int, port: int) -> bool:
@@ -784,7 +958,7 @@ def _is_relay_or_forwarder_pid(pid: int, port: int) -> bool:
         row = (proc.stdout or "").strip().splitlines()
         if row:
             cols = row[0].split(None, 1)
-            if len(cols) == 2 and cols[0].strip() == "relay" and os.path.basename(cols[1].strip()) in ("sshd", "sshd-session"):
+            if len(cols) == 2 and cols[0].strip() in _allowed_relay_users() and os.path.basename(cols[1].strip()) in ("sshd", "sshd-session"):
                 return True
         raw_cmd = pathlib.Path(f"/proc/{pid}/cmdline").read_text(encoding="utf-8", errors="ignore")
     except Exception:
@@ -806,6 +980,20 @@ def _extract_port_listener_pids(ss_out: str, port: int) -> list[int]:
     return pids
 
 
+def _escalate_lingering_pids(pids: list[int], timeout_s: float = 1.0) -> None:
+    if not pids:
+        return
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if not any(_is_pid_running_non_zombie(p) for p in pids):
+            return
+        time.sleep(0.05)
+    for pid in pids:
+        if _is_pid_running_non_zombie(pid):
+            with contextlib.suppress(OSError):
+                os.kill(pid, signal.SIGKILL)
+
+
 def _cleanup_host_relay_port(ka_dir: str, slot: str, port: int) -> list[int]:
     if port < 1024 or port > 65535 or port in (22, 1022):
         return []
@@ -824,10 +1012,35 @@ def _cleanup_host_relay_port(ka_dir: str, slot: str, port: int) -> list[int]:
             cleaned.append(pid)
         except OSError:
             continue
+    _escalate_lingering_pids(cleaned, timeout_s=1.0)
     return cleaned
 
 
-def _rollback_to_deploy_profile(plan: SwapPlan, prev_name: str, tgt_name: str) -> int:
+def _cleanup_cross_hook_transition(
+    plan: SwapPlan,
+    from_prof: dict,
+    from_raw_script: str,
+    from_port: int,
+    to_prof: dict,
+    to_raw_script: str,
+    to_port: int,
+) -> None:
+    if _is_llama_swap_profile(from_prof, from_raw_script) and not _is_llama_swap_profile(to_prof, to_raw_script):
+        _cleanup_remote_keepalive_rollback(plan)
+    if from_port > 0 and from_port != to_port:
+        _cleanup_host_relay_port(plan.ka_dir, plan.slot, from_port)
+
+
+def _rollback_to_deploy_profile(plan: SwapPlan, prev_name: str, tgt_name: str, target_port: int = 0) -> int:
+    _cleanup_cross_hook_transition(
+        plan,
+        plan.target_profile,
+        plan.target_raw_script,
+        target_port,
+        plan.prev_profile,
+        plan.prev_raw_script,
+        plan.prev_local_port,
+    )
     rb_rc = _invoke_hook_phase(
         plan, plan.prev_script_path, plan.prev_profile_id, plan.prev_profile, "rollback", plan.prev_local_port
     )
@@ -836,6 +1049,7 @@ def _rollback_to_deploy_profile(plan: SwapPlan, prev_name: str, tgt_name: str) -
             plan,
             {
                 "profile_id": plan.prev_profile_id,
+                "profile_snapshot": dict(plan.prev_profile),
                 "supports_deploy": True,
                 "deploy_mode": "deploy",
                 "deploy_script": plan.prev_raw_script,
@@ -875,7 +1089,7 @@ def _execute_rollback(plan: SwapPlan, started_at: float, target_port: int = 0) -
     _append_slot_log(plan, f"[deploy] STAGE=rollback target={plan.target_profile_id} restoring={plan.prev_profile_id or 'keepalive-only'}")
 
     if plan.prev_deploy_mode == "deploy" and plan.prev_script_path:
-        return _rollback_to_deploy_profile(plan, prev_name, tgt_name)
+        return _rollback_to_deploy_profile(plan, prev_name, tgt_name, target_port=target_port)
 
     _cleanup_remote_keepalive_rollback(plan)
     _cleanup_host_relay_port(plan.ka_dir, plan.slot, target_port)
@@ -883,6 +1097,7 @@ def _execute_rollback(plan: SwapPlan, started_at: float, target_port: int = 0) -
         plan,
         {
             "profile_id": plan.prev_profile_id or "keepalive-only",
+            "profile_snapshot": None,
             "supports_deploy": False,
             "deploy_mode": "keepalive_only",
             "deploy_script": "",
@@ -906,15 +1121,52 @@ def _reserve_cutover_slot_and_port(plan: SwapPlan) -> tuple[int, int]:
     with _FileLock(lock_p):
         if not is_slot_still_owned(plan.ka_dir, plan.slot, plan.runtime):
             return EXIT_SLOT_ABORTED, 0
-        port = plan.prev_local_port if plan.prev_local_port > 0 else _allocate_port_locked(plan)
-        if port <= 0:
-            return EXIT_VALIDATION, 0
+        if _profile_uses_no_tunnel(plan.target_profile):
+            port = 0
+        else:
+            port = plan.prev_local_port if plan.prev_local_port > 0 else _allocate_port_locked(plan)
+            if port <= 0:
+                return EXIT_VALIDATION, 0
         data = _read_json_dict(t_path)
         if not data:
             data = {"slot": plan.slot, "account": plan.account, "tier": plan.tier, "spec_id": plan.spec_id, "spec_label": plan.spec_label}
-        data.update({"status": "deploying", "local_port": port, "runtime_name": plan.runtime, "updated_at": time.time()})
+        data.update(
+            {
+                "status": "deploying",
+                "deploy_mode": "deploy",
+                "supports_deploy": True,
+                "local_port": port,
+                "runtime_name": plan.runtime,
+                "updated_at": time.time(),
+            }
+        )
         _write_json_atomic(t_path, data, mode=0o600)
     return 0, port
+
+
+def _restore_interrupted_cutover(plan: SwapPlan, reserved_port: int) -> None:
+    if not is_slot_still_owned(plan.ka_dir, plan.slot, plan.runtime):
+        return
+    if plan.prev_deploy_mode == "keepalive_only":
+        _cleanup_remote_keepalive_rollback(plan)
+        if reserved_port > 0:
+            _cleanup_host_relay_port(plan.ka_dir, plan.slot, reserved_port)
+    elif reserved_port > 0 and reserved_port != plan.prev_local_port:
+        _cleanup_host_relay_port(plan.ka_dir, plan.slot, reserved_port)
+    _update_task_locked(
+        plan,
+        {
+            "profile_id": plan.prev_profile_id or ("keepalive-only" if plan.prev_deploy_mode == "keepalive_only" else ""),
+            "profile_snapshot": dict(plan.prev_profile) if plan.prev_deploy_mode == "deploy" else None,
+            "supports_deploy": plan.prev_supports_deploy,
+            "deploy_mode": plan.prev_deploy_mode,
+            "deploy_script": plan.prev_raw_script if plan.prev_deploy_mode == "deploy" else "",
+            "local_port": plan.prev_local_port if plan.prev_deploy_mode == "deploy" else 0,
+            "status": plan.prev_status or "online",
+            "runtime_name": plan.runtime,
+            "last_error": f"hot_swap_interrupted:{plan.target_profile_id}",
+        },
+    )
 
 
 def _extract_running_entry_id(item: object) -> str:
@@ -981,7 +1233,10 @@ def _is_noop_same_profile(plan: SwapPlan) -> bool:
 def _run_prepull_step(plan: SwapPlan, started_at: float, prev_name: str, tgt_name: str) -> int:
     _write_switch_progress(plan, "prepull", started_at)
     _append_slot_log(plan, f"[deploy] STAGE=prepull from={plan.prev_profile_id or 'keepalive-only'} to={plan.target_profile_id}")
-    pre_port = plan.prev_local_port or int(plan.target_profile.get("local_port") or 18090)
+    if _profile_uses_no_tunnel(plan.target_profile):
+        pre_port = 0
+    else:
+        pre_port = plan.prev_local_port or int(plan.target_profile.get("local_port") or 18090)
     pre_rc = _invoke_hook_phase(plan, plan.target_script_path, plan.target_profile_id, plan.target_profile, "prepull", pre_port)
     if pre_rc == 0:
         return 0
@@ -992,7 +1247,44 @@ def _run_prepull_step(plan: SwapPlan, started_at: float, prev_name: str, tgt_nam
     return EXIT_PREPULL_FAILED
 
 
-def _run_swap_phases_locked(plan: SwapPlan, pid_path: str) -> int:
+def _refresh_compat_profiles_from_disk(plan: SwapPlan) -> None:
+    _, raw_profiles, _ = _load_profiles_and_accounts(plan.ka_dir)
+    compat = _collect_compatible_profiles(raw_profiles, plan.spec_id, plan.ka_dir)
+    compat[plan.target_profile_id] = dict(plan.target_profile)
+    if plan.prev_deploy_mode == "deploy" and plan.prev_profile_id and is_profile_compatible_with_spec(
+        plan.prev_profile, plan.spec_id, plan.ka_dir
+    ):
+        compat.setdefault(plan.prev_profile_id, dict(plan.prev_profile))
+    plan.compat_profiles = compat
+
+
+def _commit_cutover_success(plan: SwapPlan, target_port: int, prev_name: str, tgt_name: str) -> int:
+    committed = _update_task_locked(
+        plan,
+        {
+            "profile_id": plan.target_profile_id,
+            "profile_snapshot": dict(plan.target_profile),
+            "supports_deploy": True,
+            "deploy_mode": "deploy",
+            "deploy_script": plan.target_raw_script,
+            "local_port": target_port,
+            "status": "online",
+            "runtime_name": plan.runtime,
+            "last_error": "",
+        },
+    )
+    if not committed:
+        return EXIT_SLOT_ABORTED
+    _append_slot_log(
+        plan, f"ACTION=switch slot={plan.slot} from={plan.prev_profile_id or 'keepalive-only'} to={plan.target_profile_id} port={target_port}"
+    )
+    _append_slot_log(plan, f"[deploy] STAGE=ready hot-swap completed profile={plan.target_profile_id} port={target_port}")
+    port_tag = f":{target_port} · " if target_port > 0 else ""
+    _notify_telegram(plan, f"✅ [{plan.slot}] 原机换模完成：{prev_name} → {tgt_name}（{port_tag}实例未退卡）")
+    return EXIT_OK
+
+
+def _run_swap_phases_locked(plan: SwapPlan, pid_path: str, cutover_tracker: dict | None = None) -> int:
     if not is_slot_still_owned(plan.ka_dir, plan.slot, plan.runtime):
         return EXIT_SLOT_ABORTED
     if _is_noop_same_profile(plan):
@@ -1017,33 +1309,35 @@ def _run_swap_phases_locked(plan: SwapPlan, pid_path: str) -> int:
         if err_code == EXIT_VALIDATION:
             _append_slot_log(plan, "ERROR: local tunnel port pool exhausted during hot-swap")
         return err_code
+    if cutover_tracker is not None:
+        cutover_tracker["reserved"] = True
+        cutover_tracker["port"] = target_port
 
+    _refresh_compat_profiles_from_disk(plan)
     _write_switch_progress(plan, "cutover", started_at)
     _append_slot_log(plan, f"[deploy] STAGE=cutover to={plan.target_profile_id} port={target_port}")
+    if plan.prev_deploy_mode == "deploy":
+        _cleanup_cross_hook_transition(
+            plan,
+            plan.prev_profile,
+            plan.prev_raw_script,
+            plan.prev_local_port,
+            plan.target_profile,
+            plan.target_raw_script,
+            target_port,
+        )
     cut_rc = _invoke_hook_phase(plan, plan.target_script_path, plan.target_profile_id, plan.target_profile, "cutover", target_port)
     if cut_rc != 0 or not _wait_local_health(target_port, plan.target_profile):
         _append_slot_log(plan, f"ERROR: cutover failed for {plan.target_profile_id} (rc={cut_rc}); starting automatic rollback")
-        return _execute_rollback(plan, started_at, target_port=target_port)
+        rc = _execute_rollback(plan, started_at, target_port=target_port)
+        if cutover_tracker is not None:
+            cutover_tracker["finalized"] = True
+        return rc
 
-    committed = _update_task_locked(
-        plan,
-        {
-            "profile_id": plan.target_profile_id,
-            "supports_deploy": True,
-            "deploy_mode": "deploy",
-            "deploy_script": plan.target_raw_script,
-            "local_port": target_port,
-            "status": "online",
-            "runtime_name": plan.runtime,
-            "last_error": "",
-        },
-    )
-    if not committed:
-        return EXIT_SLOT_ABORTED
-    _append_slot_log(plan, f"ACTION=switch slot={plan.slot} from={plan.prev_profile_id or 'keepalive-only'} to={plan.target_profile_id} port={target_port}")
-    _append_slot_log(plan, f"[deploy] STAGE=ready hot-swap completed profile={plan.target_profile_id} port={target_port}")
-    _notify_telegram(plan, f"✅ [{plan.slot}] 原机换模完成：{prev_name} → {tgt_name}（:{target_port} · 实例未退卡）")
-    return EXIT_OK
+    rc = _commit_cutover_success(plan, target_port, prev_name, tgt_name)
+    if cutover_tracker is not None:
+        cutover_tracker["finalized"] = True
+    return rc
 
 
 def execute_swap_plan(plan: SwapPlan) -> int:
@@ -1052,21 +1346,22 @@ def execute_swap_plan(plan: SwapPlan) -> int:
     lock_path = os.path.join(slot_state_dir, "switch.lock")
     pid_path = os.path.join(slot_state_dir, "switch.pid")
     state_path = os.path.join(slot_state_dir, "switch_state.json")
+    tracker: dict = {"reserved": False, "finalized": False, "port": 0}
 
     try:
-        with _install_swap_signal_handlers():
-            with _FileLock(lock_path, non_blocking=True):
-                try:
-                    return _run_swap_phases_locked(plan, pid_path)
-                finally:
-                    for fp in (pid_path, state_path):
-                        try:
-                            os.unlink(fp)
-                        except FileNotFoundError:
-                            pass
-                    _cleanup_swap_mcp_session(plan)
-    except _SwapInterrupted as sig_exc:
-        return 128 + sig_exc.signum
+        with _FileLock(lock_path, non_blocking=True):
+            try:
+                with _install_swap_signal_handlers():
+                    return _run_swap_phases_locked(plan, pid_path, cutover_tracker=tracker)
+            except _SwapInterrupted as sig_exc:
+                if tracker.get("reserved") and not tracker.get("finalized"):
+                    _restore_interrupted_cutover(plan, int(tracker.get("port") or 0))
+                return 128 + sig_exc.signum
+            finally:
+                for fp in (pid_path, state_path):
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(fp)
+                _cleanup_swap_mcp_session(plan)
     except OSError as exc:
         if exc.errno in (errno.EAGAIN, errno.EACCES):
             print(f"ERROR: slot {plan.slot} already has an active hot-swap in progress", file=sys.stderr)

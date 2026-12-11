@@ -235,6 +235,33 @@ sys.stdout.write(s)
 '
 }
 
+mcp_create_named_session() {
+  local runtime="$1" sid="$2" create_args out="" rc=0
+  create_args=$(MCP_RT="$runtime" MCP_SID="$sid" "$MCP_PY" -c 'import json, os; print(json.dumps({"parent": os.environ["MCP_RT"], "sessionId": os.environ["MCP_SID"]}))') || return 1
+  out=$(mcp_call create_session "$create_args") || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    [ -n "$out" ] && printf '%s\n' "$out" >&2
+    return "$rc"
+  fi
+  printf '%s' "$out" | "$MCP_PY" -c 'import json, sys; print(json.load(sys.stdin)["name"])'
+}
+
+mcp_find_existing_session() {
+  local runtime="$1" sid="$2" list_args listed
+  list_args=$(MCP_RT="$runtime" "$MCP_PY" -c 'import json, os; print(json.dumps({"parent": os.environ["MCP_RT"]}))') || return 1
+  listed=$(mcp_call list_sessions "$list_args" 2>/dev/null) || listed=""
+  printf '%s' "$listed" | MCP_RT="$runtime" MCP_SID="$sid" "$MCP_PY" -c '
+import json, os, sys
+raw = sys.stdin.read().strip()
+r = json.loads(raw) if raw else {}
+want = os.environ["MCP_RT"] + "/sessions/" + os.environ["MCP_SID"]
+for s in (r or {}).get("sessions") or []:
+    if isinstance(s, dict) and str(s.get("name") or "") == want:
+        print(s["name"])
+        sys.exit(0)
+' 2>/dev/null || true
+}
+
 # mcp_ensure_session -- print kernel session name for bound runtime, creating if needed.
 mcp_ensure_session() {
   local runtime session=""
@@ -251,31 +278,12 @@ mcp_ensure_session() {
     fi
     session=""
   fi
-  local raw_sid="${MCP_SESSION_ID:-default-slot-01}"
-  local sid list_args listed create_args
-  sid=$(mcp_sanitize_session_id "$raw_sid")
+  local sid
+  sid=$(mcp_sanitize_session_id "${MCP_SESSION_ID:-default-slot-01}")
   [ -z "$sid" ] && sid="k-session"
-  list_args=$(MCP_RT="$runtime" "$MCP_PY" -c 'import json, os; print(json.dumps({"parent": os.environ["MCP_RT"]}))') || return 1
-  listed=$(mcp_call list_sessions "$list_args" 2>/dev/null) || listed=""
-  session=$(printf '%s' "$listed" | MCP_RT="$runtime" MCP_SID="$sid" "$MCP_PY" -c '
-import json, os, sys
-raw = sys.stdin.read().strip()
-r = json.loads(raw) if raw else {}
-want = os.environ["MCP_RT"] + "/sessions/" + os.environ["MCP_SID"]
-for s in (r or {}).get("sessions") or []:
-    if isinstance(s, dict) and str(s.get("name") or "") == want:
-        print(s["name"])
-        sys.exit(0)
-' 2>/dev/null || true)
+  session=$(mcp_find_existing_session "$runtime" "$sid") || return 1
   if [ -z "$session" ]; then
-    local out="" rc=0
-    create_args=$(MCP_RT="$runtime" MCP_SID="$sid" "$MCP_PY" -c 'import json, os; print(json.dumps({"parent": os.environ["MCP_RT"], "sessionId": os.environ["MCP_SID"]}))') || return 1
-    out=$(mcp_call create_session "$create_args") || rc=$?
-    if [ "$rc" -ne 0 ]; then
-      [ -n "$out" ] && printf '%s\n' "$out" >&2
-      return "$rc"
-    fi
-    session=$(printf '%s' "$out" | "$MCP_PY" -c 'import json, sys; print(json.load(sys.stdin)["name"])') || return 1
+    session=$(mcp_create_named_session "$runtime" "$sid") || return $?
   fi
   mkdir -p "$(dirname "$MCP_SESSION_FILE")"
   printf '%s\n' "$session" > "$MCP_SESSION_FILE"

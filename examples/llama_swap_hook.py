@@ -44,9 +44,12 @@ import uuid
 KESTREL_SUPPORTS_DEPLOY_PHASES = 1
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-KA_DIR = (os.environ.get("KESTREL_HOME") or os.environ.get("KA_DIR") or _REPO_ROOT).strip()
-PROFILES_PATH = os.path.join(KA_DIR, "profiles.json")
+_DEFAULT_KA_DIR = (os.environ.get("KESTREL_HOME") or os.environ.get("KA_DIR") or _REPO_ROOT).strip()
+KA_DIR = _DEFAULT_KA_DIR
+_DEFAULT_PROFILES_PATH = os.path.join(_DEFAULT_KA_DIR, "profiles.json")
+PROFILES_PATH = _DEFAULT_PROFILES_PATH
 SAFE_ID_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+VALID_PHASES = ("full", "prepull", "cutover", "rollback")
 FORBIDDEN_RAM_FS = {"tmpfs", "ramfs", "devtmpfs"}
 REMOTE_SWAP_ROOT = "/content/kestrel-swap"
 REMOTE_SWAP_ADDR = "127.0.0.1:18080"
@@ -58,6 +61,9 @@ DEFAULT_LLAMA_SWAP_URL = (
 _OCTAL_ESCAPE_RE = re.compile(r"\\([0-7]{3})")
 _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bhf_[A-Za-z0-9]{8,}\b"), "hf_***REDACTED***"),
+    (re.compile(r"1//[A-Za-z0-9_-]{8,}"), "1//***REDACTED***"),
+    (re.compile(r"ya29\.[A-Za-z0-9._-]+"), "ya29.***REDACTED***"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9._-]+)+"), "eyJ***REDACTED***"),
     (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+"), r"\1***REDACTED***"),
     (re.compile(r"(https?://)([^/@\s]+:[^/@\s]+)@"), r"\1***:***@"),
     (
@@ -1017,7 +1023,6 @@ import pathlib
 import re
 import shutil
 import signal
-import subprocess
 import sys
 import tempfile
 import time
@@ -1036,29 +1041,55 @@ def _awrite(dst, txt):
     os.replace(tmp, dst)
 
 
-def _is_prepull_worker(pid):
+def _proc_stat_info(pid):
+    if pid <= 1:
+        return "", ""
+    try:
+        st_txt = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return "", ""
+    rp = st_txt.rfind(")")
+    if rp < 0:
+        return "", ""
+    fs = st_txt[rp + 2 :].split()
+    return (fs[0] if fs else ""), (fs[19] if len(fs) > 19 else "")
+
+
+def _parse_pid_file(pid_file):
+    if not os.path.isfile(pid_file):
+        return 0, ""
+    try:
+        ps = pathlib.Path(pid_file).read_text(encoding="utf-8").strip().split()
+    except OSError:
+        return 0, ""
+    if not ps:
+        return 0, ""
+    try:
+        return int(ps[0]), (ps[1] if len(ps) > 1 else "")
+    except ValueError:
+        return 0, ""
+
+
+def _is_prepull_worker(pid, exp_start=""):
     if pid <= 1 or not os.path.isfile(f"/proc/{pid}/cmdline"):
+        return False
+    state_ch, cur_start = _proc_stat_info(pid)
+    if not state_ch or state_ch == "Z":
+        return False
+    if exp_start and cur_start and cur_start != exp_start:
         return False
     try:
         raw = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
-        st = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
     except OSError:
-        return False
-    if ") Z " in st:
         return False
     return b"KESTREL_PREPULL_WORKER" in raw
 
 
 def _stop_prev_worker(pid_file):
-    if not os.path.isfile(pid_file):
-        return
-    try:
-        old_pid = int(pathlib.Path(pid_file).read_text(encoding="utf-8").strip() or "0")
-    except (OSError, ValueError):
-        old_pid = 0
-    if _is_prepull_worker(old_pid):
-        for sig, wait_s in ((signal.SIGTERM, 0.5), (signal.SIGKILL, 0.05)):
-            if not _is_prepull_worker(old_pid):
+    old_pid, exp_start = _parse_pid_file(pid_file)
+    if _is_prepull_worker(old_pid, exp_start):
+        for sig, wait_s in ((signal.SIGTERM, 0.5), (signal.SIGKILL, 0.1)):
+            if not _is_prepull_worker(old_pid, exp_start):
                 break
             try:
                 os.killpg(old_pid, sig)
@@ -1068,12 +1099,46 @@ def _stop_prev_worker(pid_file):
                 except OSError:
                     pass
             deadline = time.monotonic() + wait_s
-            while time.monotonic() < deadline and _is_prepull_worker(old_pid):
+            while time.monotonic() < deadline and _is_prepull_worker(old_pid, exp_start):
                 time.sleep(0.05)
     try:
         os.unlink(pid_file)
     except OSError:
         pass
+
+
+def _spawn_double_fork_worker(argv, child_env):
+    rfd, wfd = os.pipe()
+    pid1 = os.fork()
+    if pid1 == 0:
+        try:
+            os.close(rfd)
+            pid2 = os.fork()
+            if pid2 > 0:
+                os._exit(0)
+            os.setsid()
+            os.write(wfd, f"{os.getpid()}\n".encode("ascii"))
+            os.close(wfd)
+            null_fd = os.open(os.devnull, os.O_RDWR)
+            for tfd in (0, 1, 2):
+                os.dup2(null_fd, tfd)
+            if null_fd > 2:
+                os.close(null_fd)
+            os.execve(argv[0], argv, child_env)
+        except BaseException:
+            os._exit(127)
+    os.close(wfd)
+    chunks = []
+    while True:
+        buf = os.read(rfd, 64)
+        if not buf:
+            break
+        chunks.append(buf)
+    os.close(rfd)
+    os.waitpid(pid1, 0)
+    gpid = int(b"".join(chunks).decode("ascii", errors="ignore").strip() or "0")
+    _, st_tok = _proc_stat_info(gpid)
+    return gpid, st_tok
 
 
 mounts = (
@@ -1114,15 +1179,9 @@ if not CFG["weights"] and not CFG["prepull_cmd"]:
 else:
     _awrite(st_f, json.dumps({"state": "running", "run_id": CFG["run_id"]}))
     child_env = dict(os.environ, KESTREL_PREPULL_CFG=CFG_JSON)
-    proc = subprocess.Popen(
-        [sys.executable, "-c", WORKER_CODE],
-        env=child_env,
-        start_new_session=True,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    _awrite(CFG["pid_file"], f"{proc.pid}\n")
+    wpid, wstart = _spawn_double_fork_worker([sys.executable, "-c", WORKER_CODE], child_env)
+    rec = f"{wpid} {wstart}\n" if wstart else f"{wpid}\n"
+    _awrite(CFG["pid_file"], rec)
 print("PREPULL_INIT_OK:" + st_f)
 """
 
@@ -1130,9 +1189,9 @@ _REMOTE_CUTOVER_BODY = r"""
 import json
 import os
 import pathlib
+import re
 import shutil
 import signal
-import subprocess
 import tarfile
 import tempfile
 import time
@@ -1147,15 +1206,38 @@ cfg_p = os.path.join(root_d, "config.yaml")
 bak_p = cfg_p + ".prev"
 os.makedirs(bin_d, exist_ok=True)
 
+_MASK_RE = (
+    (re.compile(r"\bhf_[A-Za-z0-9]{8,}\b"), "hf_***REDACTED***"),
+    (re.compile(r"1//[A-Za-z0-9_-]{8,}"), "1//***REDACTED***"),
+    (re.compile(r"ya29\.[A-Za-z0-9._-]+"), "ya29.***REDACTED***"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9._-]+)+"), "eyJ***REDACTED***"),
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+"), r"\1***REDACTED***"),
+    (re.compile(r"(https?://)([^/@\s]+:[^/@\s]+)@"), r"\1***:***@"),
+)
+
+
+def redact_err(txt):
+    s = str(txt or "")
+    for pat, rep in _MASK_RE:
+        s = pat.sub(rep, s)
+    return s
+
 
 def awrite(dst, txt, mode=0o600):
     parent = os.path.dirname(os.path.abspath(dst))
     os.makedirs(parent, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".cfg.", dir=parent)
-    os.fchmod(fd, mode)
-    with os.fdopen(fd, "w", encoding="utf-8") as wf:
-        wf.write(txt)
-    os.replace(tmp, dst)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as wf:
+            wf.write(txt)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def sync_file_if_changed(dst, txt, mode=0o600):
@@ -1164,6 +1246,79 @@ def sync_file_if_changed(dst, txt, mode=0o600):
         awrite(dst, txt, mode=mode)
     elif (os.stat(dst).st_mode & 0o777) != mode:
         os.chmod(dst, mode)
+
+
+def proc_stat_info(pid):
+    if pid <= 1:
+        return "", ""
+    try:
+        st_txt = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return "", ""
+    rp = st_txt.rfind(")")
+    if rp < 0:
+        return "", ""
+    fs = st_txt[rp + 2 :].split()
+    return (fs[0] if fs else ""), (fs[19] if len(fs) > 19 else "")
+
+
+def parse_pid_record(pid_path):
+    if not os.path.isfile(pid_path):
+        return 0, ""
+    try:
+        ps = pathlib.Path(pid_path).read_text(encoding="utf-8").strip().split()
+    except OSError:
+        return 0, ""
+    if not ps:
+        return 0, ""
+    try:
+        return int(ps[0]), (ps[1] if len(ps) > 1 else "")
+    except ValueError:
+        return 0, ""
+
+
+def spawn_double_fork(argv, stdout_path="", stderr_path="", trunc_stderr=False):
+    rfd, wfd = os.pipe()
+    pid1 = os.fork()
+    if pid1 == 0:
+        try:
+            os.close(rfd)
+            pid2 = os.fork()
+            if pid2 > 0:
+                os._exit(0)
+            os.setsid()
+            os.write(wfd, f"{os.getpid()}\n".encode("ascii"))
+            os.close(wfd)
+            null_fd = os.open(os.devnull, os.O_RDWR)
+            out_fd = os.open(stdout_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600) if stdout_path else null_fd
+            if stderr_path and stderr_path == stdout_path:
+                err_fd = out_fd
+            elif stderr_path:
+                flags = os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if trunc_stderr else os.O_APPEND)
+                err_fd = os.open(stderr_path, flags, 0o600)
+            else:
+                err_fd = null_fd
+            os.dup2(null_fd, 0)
+            os.dup2(out_fd, 1)
+            os.dup2(err_fd, 2)
+            for fd_c in {null_fd, out_fd, err_fd}:
+                if fd_c > 2:
+                    os.close(fd_c)
+            os.execv(argv[0], argv)
+        except BaseException:
+            os._exit(127)
+    os.close(wfd)
+    chunks = []
+    while True:
+        buf = os.read(rfd, 64)
+        if not buf:
+            break
+        chunks.append(buf)
+    os.close(rfd)
+    os.waitpid(pid1, 0)
+    gpid = int(b"".join(chunks).decode("ascii", errors="ignore").strip() or "0")
+    _, st_tok = proc_stat_info(gpid)
+    return gpid, st_tok
 
 
 def http_req(url, method="GET", body_obj=None, timeout=15.0):
@@ -1201,6 +1356,17 @@ def parse_yaml_sections(yaml_txt):
         {k: "\n".join(v) for k, v in sections["models"].items()},
         {k: "\n".join(v) for k, v in sections["profiles"].items()},
     )
+
+
+def extract_pinned_default_model(yaml_txt, pid):
+    _, profs_sec = parse_yaml_sections(yaml_txt)
+    blk = profs_sec.get(pid) or ""
+    for ln in blk.splitlines():
+        s = ln.strip()
+        if s.startswith('"default":') or s.startswith("default:"):
+            rhs = s.split(":", 1)[1].strip()
+            return json.loads(rhs) if rhs.startswith('"') else rhs
+    return ""
 
 
 def top_yaml_scalars(yaml_txt):
@@ -1292,23 +1458,25 @@ def wait_reload_barrier(root_url, desired_yaml, want_pid, armed_active, timeout_
     raise RuntimeError("timed out waiting for llama-swap config reload")
 
 
-def is_live_tunnel_pid(pid):
+def is_live_tunnel_pid(pid, exp_start=""):
     if pid <= 1 or not os.path.isfile(f"/proc/{pid}/cmdline"):
+        return False
+    state_ch, cur_start = proc_stat_info(pid)
+    if not state_ch or state_ch == "Z":
+        return False
+    if exp_start and cur_start and cur_start != exp_start:
         return False
     try:
         os.kill(pid, 0)
         cmd_b = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
-        st = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="ignore")
     except OSError:
         return False
-    if ") Z " in st or not cmd_b:
-        return False
-    return b"llama-swap" not in cmd_b
+    return bool(cmd_b) and b"llama-swap" not in cmd_b
 
 
-def terminate_pid_group(pid):
+def terminate_pid_group(pid, exp_start=""):
     for sig, wait_s in ((signal.SIGTERM, 1.0), (signal.SIGKILL, 0.1)):
-        if not is_live_tunnel_pid(pid):
+        if not is_live_tunnel_pid(pid, exp_start):
             return
         try:
             os.killpg(pid, sig)
@@ -1318,8 +1486,112 @@ def terminate_pid_group(pid):
             except OSError:
                 return
         dl = time.monotonic() + wait_s
-        while time.monotonic() < dl and is_live_tunnel_pid(pid):
+        while time.monotonic() < dl and is_live_tunnel_pid(pid, exp_start):
             time.sleep(0.05)
+
+
+def clear_stray_listen_port(listen_addr):
+    if ":" not in str(listen_addr):
+        return
+    try:
+        port_num = int(str(listen_addr).rsplit(":", 1)[1])
+    except ValueError:
+        return
+    hex_port = f"{port_num:04X}"
+    inodes = set()
+    for net_p in ("/proc/net/tcp", "/proc/net/tcp6"):
+        if not os.path.isfile(net_p):
+            continue
+        try:
+            lines = pathlib.Path(net_p).read_text(encoding="utf-8", errors="ignore").splitlines()[1:]
+        except OSError:
+            continue
+        for ln in lines:
+            cols = ln.split()
+            if len(cols) >= 10 and cols[3] == "0A" and cols[1].upper().endswith(":" + hex_port):
+                if cols[9] != "0":
+                    inodes.add(f"socket:[{cols[9]}]")
+    if not inodes or not os.path.isdir("/proc"):
+        return
+    my_pid = os.getpid()
+    owners = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid <= 1 or pid == my_pid:
+            continue
+        fd_dir = f"/proc/{pid}/fd"
+        try:
+            fds = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fn in fds:
+            try:
+                if os.readlink(f"{fd_dir}/{fn}") in inodes:
+                    owners.append(pid)
+                    break
+            except OSError:
+                continue
+    for pid in owners:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            continue
+    dl = time.monotonic() + 1.0
+    while time.monotonic() < dl and any(proc_stat_info(p)[0] not in ("", "Z") for p in owners):
+        time.sleep(0.05)
+    for pid in owners:
+        if proc_stat_info(pid)[0] not in ("", "Z"):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+
+
+def download_llama_swap_binary(dl_url, swap_bin, root_dir):
+    tgz_part = os.path.join(root_dir, f".llama-swap.{os.getpid()}.tgz.part")
+    tmp_bin = f"{swap_bin}.{os.getpid()}.part"
+    try:
+        got_b = 0
+        exp_b = 0
+        with urllib.request.urlopen(urllib.request.Request(dl_url), timeout=60) as resp:
+            te = str(resp.headers.get("Transfer-Encoding") or "").lower()
+            cl = str(resp.headers.get("Content-Length") or "").strip()
+            if "chunked" not in te and cl.isdigit() and int(cl) > 0:
+                exp_b = int(cl)
+            fd = os.open(tgz_part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as wf:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    wf.write(chunk)
+                    got_b += len(chunk)
+        if exp_b > 0 and got_b != exp_b:
+            raise RuntimeError(f"truncated llama-swap tarball download ({got_b}/{exp_b} bytes)")
+        with tarfile.open(tgz_part, "r:gz") as tf:
+            member = next((x for x in tf.getmembers() if os.path.basename(x.name) == "llama-swap"), None)
+            if member is None:
+                raise RuntimeError("llama-swap binary missing in release tarball")
+            extracted = tf.extractfile(member)
+            if extracted is None:
+                raise RuntimeError("llama-swap entry in tarball is not a regular file")
+            with extracted as src:
+                fd_b = os.open(tmp_bin, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o755)
+                with os.fdopen(fd_b, "wb") as bf:
+                    shutil.copyfileobj(src, bf)
+        if not os.path.isfile(tmp_bin) or os.path.getsize(tmp_bin) <= 0:
+            raise RuntimeError("extracted llama-swap binary is empty")
+        os.chmod(tmp_bin, 0o755)
+        os.replace(tmp_bin, swap_bin)
+    finally:
+        for fp in (tgz_part, tmp_bin):
+            if os.path.exists(fp):
+                try:
+                    os.unlink(fp)
+                except OSError:
+                    pass
 
 
 def merge_versioned_specs(cur_txt, new_txt):
@@ -1364,19 +1636,8 @@ if specs_txt or (P["restore"] and os.path.isfile(specs_bak_p)):
 sync_model_specs(specs_p, specs_bak_p, specs_txt, bool(P["restore"]))
 
 swap_bin = os.environ.get("LLAMA_SWAP_BIN") or shutil.which("llama-swap") or os.path.join(bin_d, "llama-swap")
-if not os.path.isfile(swap_bin):
-    tgz = os.path.join(root_d, "llama-swap.tgz")
-    urllib.request.urlretrieve(P["download_url"], tgz)
-    tmp_bin = swap_bin + ".part"
-    with tarfile.open(tgz, "r:gz") as tf:
-        m = next(x for x in tf.getmembers() if os.path.basename(x.name) == "llama-swap")
-        extracted = tf.extractfile(m)
-        if extracted is None:
-            raise RuntimeError("llama-swap binary missing in release tarball")
-        with extracted as src:
-            pathlib.Path(tmp_bin).write_bytes(src.read())
-    os.chmod(tmp_bin, 0o755)
-    os.replace(tmp_bin, swap_bin)
+if not (os.path.isfile(swap_bin) and os.path.getsize(swap_bin) > 0 and os.access(swap_bin, os.X_OK)):
+    download_llama_swap_binary(P["download_url"], swap_bin, root_d)
 
 base = "http://" + P["listen"]
 was_alive = False
@@ -1389,15 +1650,31 @@ except Exception:
 prof_hdr = f"  {json.dumps(P['profile'], ensure_ascii=False)}:"
 cur_txt = pathlib.Path(cfg_p).read_text(encoding="utf-8") if os.path.isfile(cfg_p) else None
 rb_target = P["yaml"]
-if P["restore"] and os.path.isfile(bak_p):
-    prev_txt = pathlib.Path(bak_p).read_text(encoding="utf-8")
-    if any(ln.rstrip() == prof_hdr for ln in prev_txt.splitlines()):
-        rb_target = prev_txt
+if P["restore"]:
+    if os.path.isfile(bak_p):
+        prev_txt = pathlib.Path(bak_p).read_text(encoding="utf-8")
+        if any(ln.rstrip() == prof_hdr for ln in prev_txt.splitlines()):
+            rb_target = prev_txt
+    if not rb_target and cur_txt and any(ln.rstrip() == prof_hdr for ln in cur_txt.splitlines()):
+        rb_target = cur_txt
+    if not rb_target:
+        raise RuntimeError(f"rollback profile {P['profile']!r} missing in remote config.yaml.prev and host config")
 
-if P["restore"] and cur_txt is not None and is_rollback_equiv(cur_txt, rb_target, P["profile"], P["model"]):
+eff_model = P["model"]
+if P["restore"]:
+    pinned_mid = extract_pinned_default_model(rb_target, P["profile"])
+    if pinned_mid:
+        eff_model = pinned_mid
+
+if P["restore"] and cur_txt is not None and is_rollback_equiv(cur_txt, rb_target, P["profile"], eff_model):
     desired_yaml = cur_txt
 else:
     desired_yaml = rb_target if P["restore"] else P["yaml"]
+
+if P["restore"]:
+    pinned_desired = extract_pinned_default_model(desired_yaml, P["profile"])
+    if pinned_desired:
+        eff_model = pinned_desired
 
 cfg_changed = cur_txt != desired_yaml
 armed_active = arm_reload_barrier(base) if (was_alive and cfg_changed) else False
@@ -1407,14 +1684,9 @@ if cfg_changed:
     awrite(cfg_p, desired_yaml)
 
 if not was_alive:
-    with open(os.path.join(root_d, "llama-swap.log"), "a", encoding="utf-8") as log_f:
-        subprocess.Popen(
-            [swap_bin, "-config", cfg_p, "-listen", P["listen"], "-watch-config"],
-            start_new_session=True,
-            stdin=subprocess.DEVNULL,
-            stdout=log_f,
-            stderr=log_f,
-        )
+    clear_stray_listen_port(P["listen"])
+    swap_log = os.path.join(root_d, "llama-swap.log")
+    spawn_double_fork([swap_bin, "-config", cfg_p, "-listen", P["listen"], "-watch-config"], stdout_path=swap_log, stderr_path=swap_log)
     alive = False
     for _ in range(40):
         try:
@@ -1437,38 +1709,41 @@ st_act, body_act = http_req(
     timeout=15.0,
 )
 if st_act not in (200, 204):
-    raise RuntimeError(f"PUT /api/profiles/active HTTP {st_act}: {body_act[:200]}")
+    raise RuntimeError(f"PUT /api/profiles/active HTTP {st_act}: {redact_err(body_act)[:200]}")
 
-up_url = base + "/upstream/" + urllib.parse.quote(P["model"], safe="") + "/health"
+up_url = base + "/upstream/" + urllib.parse.quote(eff_model, safe="") + "/health"
 st_up, body_up = http_req(up_url, method="GET", timeout=240.0)
 if st_up != 200:
-    raise RuntimeError(f"upstream health HTTP {st_up}: {body_up[:200]}")
+    raise RuntimeError(f"upstream health HTTP {st_up}: {redact_err(body_up)[:200]}")
 
 t_cmd = str(P.get("tunnel_cmd") or "").strip()
 if t_cmd:
     t_pid_p = os.path.join(root_d, "tunnel.pid")
     t_spec_p = os.path.join(root_d, "tunnel.spec")
-    try:
-        old_tpid = int(pathlib.Path(t_pid_p).read_text(encoding="utf-8").strip()) if os.path.isfile(t_pid_p) else 0
-    except (OSError, ValueError):
-        old_tpid = 0
+    t_err_p = os.path.join(root_d, "tunnel.err")
+    old_tpid, old_tstart = parse_pid_record(t_pid_p)
     old_spec = pathlib.Path(t_spec_p).read_text(encoding="utf-8").strip() if os.path.isfile(t_spec_p) else ""
-    t_alive = is_live_tunnel_pid(old_tpid)
+    t_alive = is_live_tunnel_pid(old_tpid, old_tstart)
     if not (t_alive and old_spec == t_cmd):
         if t_alive:
-            terminate_pid_group(old_tpid)
-        tp = subprocess.Popen(
-            t_cmd,
-            shell=True,
-            start_new_session=True,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        awrite(t_pid_p, f"{tp.pid}\n")
+            terminate_pid_group(old_tpid, old_tstart)
+        tpid, tstart = spawn_double_fork(["/bin/sh", "-c", t_cmd], stderr_path=t_err_p, trunc_stderr=True)
+        for _ in range(10):
+            time.sleep(0.05)
+            if not is_live_tunnel_pid(tpid, tstart):
+                for fp in (t_pid_p, t_spec_p):
+                    if os.path.exists(fp):
+                        try:
+                            os.unlink(fp)
+                        except OSError:
+                            pass
+                err_txt = pathlib.Path(t_err_p).read_text(encoding="utf-8", errors="replace").strip() if os.path.isfile(t_err_p) else ""
+                raise RuntimeError(f"reverse tunnel exited immediately: {redact_err(err_txt)[:240] or 'exit before ready'}")
+        rec_t = f"{tpid} {tstart}\n" if tstart else f"{tpid}\n"
+        awrite(t_pid_p, rec_t)
         awrite(t_spec_p, t_cmd)
 
-print("LLAMA_SWAP_READY:" + P["profile"] + ":" + P["model"])
+print("LLAMA_SWAP_READY:" + P["profile"] + ":" + eff_model)
 """
 
 
@@ -1646,7 +1921,7 @@ def _compute_spec_rev(entry: dict) -> str:
     return hashlib.sha256(payload).hexdigest()[:12]
 
 
-def build_model_specs_manifest(profiles_map: dict[str, dict]) -> dict[str, dict]:
+def build_model_specs_manifest(profiles_map: dict[str, dict], active_profile_id: str = "") -> dict[str, dict]:
     """Return deterministic {model_id & model_id@rev12: spec_dict} for models requiring lazy pull/prepull."""
     manifest: dict[str, dict] = {}
     for pid in sorted(profiles_map):
@@ -1659,8 +1934,12 @@ def build_model_specs_manifest(profiles_map: dict[str, dict]) -> dict[str, dict]
             entry = _to_runner_manifest_entry(item)
             rev = _compute_spec_rev(entry)
             mid = item["model_id"]
-            manifest.setdefault(mid, entry)
-            manifest.setdefault(f"{mid}@{rev}", entry)
+            if pid == active_profile_id:
+                manifest[mid] = entry
+                manifest[f"{mid}@{rev}"] = entry
+            else:
+                manifest.setdefault(mid, entry)
+                manifest.setdefault(f"{mid}@{rev}", entry)
     return manifest
 
 
@@ -1717,7 +1996,10 @@ def generate_llama_swap_config(
             continue
         profile_primary_model[pid] = extracted[0]["model_id"]
         for item in extracted:
-            models_by_id.setdefault(item["model_id"], item)
+            if pid == active_profile_id:
+                models_by_id[item["model_id"]] = item
+            else:
+                models_by_id.setdefault(item["model_id"], item)
 
     if active_profile_id not in profile_primary_model:
         raise ValueError(f"active profile {active_profile_id!r} does not define a valid llama_swap.cmd or llama_swap.models")
@@ -1805,11 +2087,12 @@ def materialize_swap_runner_assets(
     work_dir: str,
     profiles_map: dict[str, dict],
     restore_prev_backup: bool = False,
+    active_profile_id: str = "",
 ) -> tuple[str, str, dict[str, dict]]:
     """Materialize bin/kestrel_model_runner.py (0755) and model_specs.json (0600) with .prev rollback support."""
     runner_p = os.path.join(work_dir, "bin", "kestrel_model_runner.py")
     specs_p = os.path.join(work_dir, "model_specs.json")
-    manifest = build_model_specs_manifest(profiles_map)
+    manifest = build_model_specs_manifest(profiles_map, active_profile_id=active_profile_id)
     specs_txt = json.dumps(manifest, sort_keys=True, indent=2, ensure_ascii=False) + "\n" if manifest else ""
     if manifest or (restore_prev_backup and os.path.isfile(f"{specs_p}.prev")):
         _sync_file_if_changed(runner_p, _KESTREL_MODEL_RUNNER_SCRIPT, mode=0o755)
@@ -1894,28 +2177,47 @@ def _is_rollback_target_equivalent(cur_txt: str, rb_txt: str, active_pid: str, a
     )
 
 
+def _extract_pinned_default_model(yaml_content: str, profile_id: str) -> str:
+    _, profs = _parse_yaml_sections(yaml_content)
+    block = profs.get(profile_id) or ""
+    for ln in block.splitlines():
+        s = ln.strip()
+        if s.startswith('"default":') or s.startswith("default:"):
+            rhs = s.split(":", 1)[1].strip()
+            return str(json.loads(rhs)) if rhs.startswith('"') else rhs
+    return ""
+
+
+def _resolve_rollback_yaml_source(config_path: str, cur_txt: str | None, active_profile_id: str, yaml_text: str) -> str:
+    backup_path = f"{config_path}.prev"
+    if os.path.isfile(backup_path):
+        prev_txt = pathlib.Path(backup_path).read_text(encoding="utf-8")
+        if _config_defines_profile(prev_txt, active_profile_id):
+            return prev_txt
+    if yaml_text and _config_defines_profile(yaml_text, active_profile_id):
+        return yaml_text
+    if cur_txt and _config_defines_profile(cur_txt, active_profile_id):
+        return cur_txt
+    raise RuntimeError(f"rollback profile {active_profile_id!r} missing in config.yaml.prev and host config")
+
+
 def _plan_swap_config_sync(
     config_path: str,
     yaml_text: str,
     active_profile_id: str,
     active_model_id: str,
     restore_prev_backup: bool,
-) -> tuple[str, str | None, bool]:
-    backup_path = f"{config_path}.prev"
+) -> tuple[str, str | None, bool, str]:
     cur_txt = pathlib.Path(config_path).read_text(encoding="utf-8") if os.path.isfile(config_path) else None
-    rb_target = yaml_text
-    if restore_prev_backup and os.path.isfile(backup_path):
-        prev_txt = pathlib.Path(backup_path).read_text(encoding="utf-8")
-        if _config_defines_profile(prev_txt, active_profile_id):
-            rb_target = prev_txt
+    if not restore_prev_backup:
+        return yaml_text, cur_txt, (cur_txt != yaml_text), active_model_id
 
-    if restore_prev_backup and cur_txt is not None and _is_rollback_target_equivalent(
-        cur_txt, rb_target, active_profile_id, active_model_id
-    ):
-        desired = cur_txt
-    else:
-        desired = rb_target if restore_prev_backup else yaml_text
-    return desired, cur_txt, (cur_txt != desired)
+    rb_target = _resolve_rollback_yaml_source(config_path, cur_txt, active_profile_id, yaml_text)
+    eff_mid = _extract_pinned_default_model(rb_target, active_profile_id) or active_model_id
+    keep_cur = cur_txt is not None and _is_rollback_target_equivalent(cur_txt, rb_target, active_profile_id, eff_mid)
+    desired = cur_txt if (keep_cur and cur_txt is not None) else rb_target
+    eff_mid = _extract_pinned_default_model(desired, active_profile_id) or eff_mid
+    return desired, cur_txt, (cur_txt != desired), eff_mid
 
 
 def _commit_swap_config_write(config_path: str, desired: str, cur_txt: str | None, restore_prev_backup: bool) -> None:
@@ -2018,9 +2320,10 @@ def switch_local_llama_swap(
             os.path.dirname(os.path.abspath(config_path)),
             profiles_map,
             restore_prev_backup=restore_prev_backup,
+            active_profile_id=active_profile_id,
         )
     root = base_url.rstrip("/")
-    desired, cur_txt, cfg_changed = _plan_swap_config_sync(
+    desired, cur_txt, cfg_changed, eff_model_id = _plan_swap_config_sync(
         config_path, yaml_text, active_profile_id, active_model_id, restore_prev_backup
     )
     if cfg_changed:
@@ -2037,14 +2340,28 @@ def switch_local_llama_swap(
     if st_prof not in (200, 204):
         raise RuntimeError(f"PUT /api/profiles/active failed (HTTP {st_prof}): {redact_secrets(body_prof)[:200]}")
 
-    enc_model = urllib.parse.quote(active_model_id, safe="")
+    enc_model = urllib.parse.quote(eff_model_id, safe="")
     st_up, body_up = _http_call(f"{root}/upstream/{enc_model}/health", method="GET", timeout=timeout)
     if st_up != 200:
-        raise RuntimeError(f"GET /upstream/{active_model_id}/health failed (HTTP {st_up}): {redact_secrets(body_up)[:200]}")
+        raise RuntimeError(f"GET /upstream/{eff_model_id}/health failed (HTTP {st_up}): {redact_secrets(body_up)[:200]}")
+
+
+def _effective_ka_dir() -> str:
+    if KA_DIR != _DEFAULT_KA_DIR:
+        return KA_DIR
+    return (os.environ.get("KESTREL_HOME") or os.environ.get("KA_DIR") or _REPO_ROOT).strip()
+
+
+def _effective_profiles_path(explicit: str | None = None) -> str:
+    if explicit:
+        return explicit
+    if PROFILES_PATH != _DEFAULT_PROFILES_PATH:
+        return PROFILES_PATH
+    return os.path.join(_effective_ka_dir(), "profiles.json")
 
 
 def _load_profiles_file(profiles_path: str | None = None) -> dict:
-    p = profiles_path or PROFILES_PATH
+    p = _effective_profiles_path(profiles_path)
     if not p or not os.path.isfile(p):
         return {}
     data = json.loads(pathlib.Path(p).read_text(encoding="utf-8"))
@@ -2066,15 +2383,16 @@ def _resolve_default_account(profiles_path: str | None = None) -> str:
 
 
 def _resolve_account_token_path(p: str | None, acct: str, entry: dict) -> str:
+    base_dir = os.path.dirname(os.path.abspath(p)) if p else _effective_ka_dir()
     explicit = str(entry.get("token_file") or "").strip()
     if explicit:
-        return os.path.expanduser(explicit)
-    base_dir = os.path.dirname(os.path.abspath(p)) if p else KA_DIR
+        exp = os.path.expanduser(explicit)
+        return exp if os.path.isabs(exp) else os.path.abspath(os.path.join(base_dir, exp))
     return os.path.expanduser(os.path.join(base_dir, "accounts", acct, ".config", "colab-cli", "token.json"))
 
 
 def resolve_account_credentials(account: str, profiles_path: str | None = None) -> tuple[str, str, str]:
-    p = profiles_path or PROFILES_PATH
+    p = _effective_profiles_path(profiles_path)
     acct = str(account or "").strip() or _resolve_default_account(p)
     if not SAFE_ID_RE.match(acct):
         raise RuntimeError(f"invalid account id: {account!r}")
@@ -2104,14 +2422,48 @@ def _extract_all_profiles(raw: dict) -> dict[str, dict]:
     return {str(k): dict(v) for k, v in raw_p.items() if isinstance(v, dict)}
 
 
-def _resolve_active_and_compat_profiles(profile_arg: str) -> tuple[str, dict, dict[str, dict]]:
-    raw = _load_profiles_file(PROFILES_PATH)
+def _infer_target_spec_id(raw: dict, spec_label: str) -> str:
+    env_sid = os.environ.get("KESTREL_SPEC_ID", "").strip().lower()
+    if env_sid:
+        return env_sid
+    q = str(spec_label or "").strip().lower()
+    if not q:
+        return ""
+    cat = raw.get("hardware_catalog")
+    if isinstance(cat, dict):
+        if q in cat:
+            return q
+        for sid, scfg in cat.items():
+            if isinstance(scfg, dict) and str(scfg.get("short_label") or "").strip().lower() == q:
+                return str(sid).strip().lower()
+    return q
+
+
+def _profile_matches_spec(prof: dict, spec_id: str) -> bool:
+    if not spec_id:
+        return True
+    raw_cs = prof.get("compatible_specs")
+    if isinstance(raw_cs, (list, tuple, set)):
+        comp = [str(x).strip().lower() for x in raw_cs if str(x).strip()]
+    elif isinstance(raw_cs, str) and raw_cs.strip():
+        comp = [x.strip().lower() for x in raw_cs.split(",") if x.strip()]
+    else:
+        comp = []
+    return (not comp) or (spec_id in comp)
+
+
+def _resolve_active_and_compat_profiles(profile_arg: str, spec_label: str = "") -> tuple[str, dict, dict[str, dict]]:
+    raw = _load_profiles_file()
     all_profs = _extract_all_profiles(raw)
     pid = str(profile_arg or os.environ.get("KESTREL_PROFILE_ID") or raw.get("default") or "").strip()
     env_active = _load_env_json_dict("KESTREL_PROFILE_JSON")
     active_prof = env_active if env_active is not None else dict(all_profs.get(pid, {}))
     env_compat = _load_env_json_dict("KESTREL_COMPATIBLE_PROFILES_JSON")
-    compat_map = env_compat if env_compat is not None else all_profs
+    if env_compat is not None:
+        compat_map = dict(env_compat)
+    else:
+        target_sid = _infer_target_spec_id(raw, spec_label)
+        compat_map = {k: v for k, v in all_profs.items() if _profile_matches_spec(v, target_sid)}
     if not pid:
         pid = str(active_prof.get("id", ""))
     if pid and active_prof:
@@ -2189,8 +2541,33 @@ def _build_remote_prepull_start_code(
     return f"CFG_JSON = {cfg_json!r}\nWORKER_CODE = {_REMOTE_PREPULL_WORKER_BODY!r}\n" + _REMOTE_PREPULL_INIT_BODY
 
 
-def _build_remote_prepull_poll_code(st_file: str) -> str:
-    return f"import pathlib\nprint(pathlib.Path({str(st_file)!r}).read_text(encoding='utf-8'))\n"
+def _build_remote_prepull_poll_code(st_file: str, pid_file: str = "") -> str:
+    return (
+        "import json, os, pathlib\n"
+        f"st_p = {str(st_file)!r}\n"
+        f"pid_p = {str(pid_file)!r}\n"
+        "obj = json.loads(pathlib.Path(st_p).read_text(encoding='utf-8'))\n"
+        "if obj.get('state') == 'running' and pid_p and os.path.isfile(pid_p):\n"
+        "    ps = pathlib.Path(pid_p).read_text(encoding='utf-8').strip().split()\n"
+        "    wpid = int(ps[0]) if (ps and ps[0].isdigit()) else 0\n"
+        "    exp_st = ps[1] if len(ps) > 1 else ''\n"
+        "    alive = False\n"
+        "    if wpid > 1 and os.path.isfile(f'/proc/{wpid}/stat') and os.path.isfile(f'/proc/{wpid}/cmdline'):\n"
+        "        try:\n"
+        "            st_t = pathlib.Path(f'/proc/{wpid}/stat').read_text(encoding='utf-8', errors='ignore')\n"
+        "            rp = st_t.rfind(')')\n"
+        "            fs = st_t[rp + 2:].split() if rp >= 0 else []\n"
+        "            cmd_b = pathlib.Path(f'/proc/{wpid}/cmdline').read_bytes()\n"
+        "            st_ok = (not exp_st) or (len(fs) > 19 and fs[19] == exp_st)\n"
+        "            alive = bool(fs and fs[0] != 'Z' and st_ok and b'KESTREL_PREPULL_WORKER' in cmd_b)\n"
+        "        except OSError:\n"
+        "            alive = False\n"
+        "    if not alive:\n"
+        "        obj = json.loads(pathlib.Path(st_p).read_text(encoding='utf-8'))\n"
+        "        if obj.get('state') == 'running':\n"
+        "            obj = {'state': 'error', 'run_id': obj.get('run_id', ''), 'error': f'prepull worker (pid={wpid}) exited unexpectedly'}\n"
+        "print(json.dumps(obj, ensure_ascii=False))\n"
+    )
 
 
 def _extract_prepull_status_path(out: str) -> str:
@@ -2200,8 +2577,10 @@ def _extract_prepull_status_path(out: str) -> str:
     return ""
 
 
-def _poll_remote_prepull_done(mcp: object, session: str, st_file: str, timeout_sec: float) -> None:
-    poll_code = _build_remote_prepull_poll_code(st_file)
+def _poll_remote_prepull_done(
+    mcp: object, session: str, st_file: str, timeout_sec: float, pid_file: str = ""
+) -> None:
+    poll_code = _build_remote_prepull_poll_code(st_file, pid_file=pid_file)
     deadline = time.monotonic() + timeout_sec
     while time.monotonic() < deadline:
         raw_st = _mcp_exec_checked(mcp, session, poll_code).strip()
@@ -2280,12 +2659,15 @@ def run_remote_prepull(
     work_dir: str = REMOTE_SWAP_ROOT,
 ) -> None:
     weights, prepull_cmd, min_free_gb, timeout_sec, eff_mid, steps = _extract_prepull_plan(active_prof, active_mid)
+    safe_slot = sanitize_colab_session_id(slot or "slot")
+    eff_work_dir = str(work_dir or REMOTE_SWAP_ROOT).strip() or REMOTE_SWAP_ROOT
+    pid_file = os.path.join(eff_work_dir, f"kestrel_prepull_{safe_slot}.pid")
     start_code = _build_remote_prepull_start_code(
         slot,
         weights,
         prepull_cmd,
         min_free_gb,
-        work_dir=work_dir,
+        work_dir=eff_work_dir,
         model_id=eff_mid,
         prepull_steps=steps,
     )
@@ -2293,7 +2675,7 @@ def run_remote_prepull(
     st_file = _extract_prepull_status_path(out)
     if not st_file:
         raise RuntimeError(f"prepull init did not report status file: {redact_secrets(out)[:200]!r}")
-    _poll_remote_prepull_done(mcp, session, st_file, timeout_sec)
+    _poll_remote_prepull_done(mcp, session, st_file, timeout_sec, pid_file=pid_file)
 
 
 def _build_remote_cutover_code(
@@ -2355,7 +2737,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
     parser.add_argument("--local-port", type=int, default=18090, help="Allocated local tunnel port (0 or 1024..65535).")
     parser.add_argument("--log-file", default="", help="Optional slot log file path.")
     parser.add_argument("--profile", default="", help="Active workload profile ID.")
-    parser.add_argument("--phase", choices=("full", "prepull", "cutover", "rollback"), default="full", help="Deployment phase.")
+    parser.add_argument("--phase", choices=VALID_PHASES, default=None, help="Deployment phase.")
     return parser
 
 
@@ -2366,6 +2748,20 @@ def _load_colab_mcp_client(token_file: str, quota_project: str):
     from colab_mcp import ColabMCP  # type: ignore
 
     return ColabMCP(timeout=320.0, token_file=token_file, quota_project=quota_project)
+
+
+def _safe_cleanup_hook_mcp(mcp: object, session: str, phase: str) -> None:
+    if session and phase == "full" and os.environ.get("KESTREL_HOT_SWAP", "").strip() != "1":
+        try:
+            mcp.call("delete_session", {"name": session})  # type: ignore[attr-defined]
+        except (Exception, StopIteration):
+            pass
+    close_fn = getattr(mcp, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
 
 
 def _is_valid_hook_port(port: int) -> bool:
@@ -2387,7 +2783,8 @@ def _validate_cli_inputs(ns: argparse.Namespace, active_pid: str) -> str:
 
 
 def _resolve_phase_and_tunnel(ns: argparse.Namespace, active_prof: dict) -> tuple[str, str]:
-    phase = ns.phase if ns.phase != "full" else str(os.environ.get("KESTREL_DEPLOY_PHASE") or "full").strip().lower()
+    raw_ph = str(ns.phase or os.environ.get("KESTREL_DEPLOY_PHASE") or "full").strip().lower()
+    phase = raw_ph if raw_ph in VALID_PHASES else "full"
     raw_sw = active_prof.get("llama_swap")
     sw = raw_sw if isinstance(raw_sw, dict) else {}
     tunnel_cmd = str(sw.get("tunnel_cmd") or os.environ.get("KESTREL_TUNNEL_CMD") or "").strip()
@@ -2395,43 +2792,59 @@ def _resolve_phase_and_tunnel(ns: argparse.Namespace, active_prof: dict) -> tupl
     return phase, rendered_tunnel
 
 
+def _prepare_swap_yaml_and_manifest(
+    active_pid: str, compat_map: dict[str, dict], phase: str
+) -> tuple[str, str, dict[str, dict]]:
+    specs_manifest = build_model_specs_manifest(compat_map, active_profile_id=active_pid)
+    try:
+        yaml_text, active_mid = generate_llama_swap_config(active_pid, compat_map)
+        return yaml_text, active_mid, specs_manifest
+    except ValueError:
+        if phase != "rollback":
+            raise
+        return "", "", specs_manifest
+
+
 def main(argv: list[str] | None = None) -> int:
     ns = build_cli_parser().parse_args(argv)
-    active_pid, active_prof, compat_map = _resolve_active_and_compat_profiles(ns.profile)
+    active_pid, active_prof, compat_map = _resolve_active_and_compat_profiles(ns.profile, ns.spec_label)
     val_err = _validate_cli_inputs(ns, active_pid)
     if val_err:
         print(f"ERROR: {val_err}", file=sys.stderr)
         return 2
 
-    eff_acct = str(ns.account or "").strip() or _resolve_default_account(PROFILES_PATH)
+    eff_acct = str(ns.account or "").strip() or _resolve_default_account()
     phase, tunnel_cmd = _resolve_phase_and_tunnel(ns, active_prof)
-    yaml_text, active_mid = generate_llama_swap_config(active_pid, compat_map)
-    specs_manifest = build_model_specs_manifest(compat_map)
+    yaml_text, active_mid, specs_manifest = _prepare_swap_yaml_and_manifest(active_pid, compat_map, phase)
 
-    token_file, quota_project, tier = resolve_account_credentials(eff_acct, PROFILES_PATH)
+    token_file, quota_project, tier = resolve_account_credentials(eff_acct)
     mcp = _load_colab_mcp_client(token_file, quota_project)
-    runtime = str(ns.runtime).strip()
-    raw_sid = os.environ.get("KESTREL_MCP_SESSION_ID") or (f"swap-{ns.slot}" if ns.slot else "kestrel-hook")
-    session = ensure_hook_session(mcp, runtime, session_id=raw_sid)
+    session = ""
+    try:
+        runtime = str(ns.runtime).strip()
+        raw_sid = os.environ.get("KESTREL_MCP_SESSION_ID") or (f"swap-{ns.slot}" if ns.slot else "kestrel-hook")
+        session = ensure_hook_session(mcp, runtime, session_id=raw_sid)
 
-    _emit_log(
-        f"STAGE=starting phase={phase} profile={active_pid} model={active_mid} account={eff_acct}/{tier} slot={ns.slot or '-'} port={ns.local_port}",
-        ns.log_file,
-    )
-    if phase in ("full", "prepull"):
-        _emit_log(f"STAGE=download_model profile={active_pid} model={active_mid}", ns.log_file)
-        run_remote_prepull(mcp, session, ns.slot, active_prof, active_mid=active_mid)
-        if phase == "prepull":
-            _emit_log(f"STAGE=prepull_ok profile={active_pid} model={active_mid}", ns.log_file)
-            return 0
+        _emit_log(
+            f"STAGE=starting phase={phase} profile={active_pid} model={active_mid or '-'} account={eff_acct}/{tier} slot={ns.slot or '-'} port={ns.local_port}",
+            ns.log_file,
+        )
+        if phase in ("full", "prepull"):
+            _emit_log(f"STAGE=download_model profile={active_pid} model={active_mid}", ns.log_file)
+            run_remote_prepull(mcp, session, ns.slot, active_prof, active_mid=active_mid)
+            if phase == "prepull":
+                _emit_log(f"STAGE=prepull_ok profile={active_pid} model={active_mid}", ns.log_file)
+                return 0
 
-    _emit_log(f"STAGE=start_llama_server phase={phase} profile={active_pid} model={active_mid}", ns.log_file)
-    cut_code = _build_remote_cutover_code(
-        yaml_text, active_pid, active_mid, phase == "rollback", tunnel_cmd, specs_manifest=specs_manifest
-    )
-    out = _mcp_exec_checked(mcp, session, cut_code)
-    _emit_log(f"STAGE=ready {out.strip()}", ns.log_file)
-    return 0
+        _emit_log(f"STAGE=start_llama_server phase={phase} profile={active_pid} model={active_mid or '-'}", ns.log_file)
+        cut_code = _build_remote_cutover_code(
+            yaml_text, active_pid, active_mid, phase == "rollback", tunnel_cmd, specs_manifest=specs_manifest
+        )
+        out = _mcp_exec_checked(mcp, session, cut_code)
+        _emit_log(f"STAGE=ready {out.strip()}", ns.log_file)
+        return 0
+    finally:
+        _safe_cleanup_hook_mcp(mcp, session, phase)
 
 
 if __name__ == "__main__":

@@ -6,15 +6,25 @@ DEFAULT_KA="$(cd "$SCRIPT_DIR/.." && pwd)"
 KA="${KESTREL_HOME:-${KA_DIR:-$DEFAULT_KA}}"
 ENV_FILE="${TG_ENV_FILE:-$KA/.env}"
 
+assign_tg_env_kv() {
+  local k="$1" v="$2"
+  if [[ "$v" =~ ^\"(.*)\"$ ]] || [[ "$v" =~ ^\'(.*)\'$ ]]; then
+    v="${BASH_REMATCH[1]}"
+  fi
+  if [ "$k" = "TG_BOT_TOKEN" ] && [ -z "${TG_BOT_TOKEN:-}" ]; then
+    TG_BOT_TOKEN="$v"
+  elif [ "$k" = "TG_CHAT_ID" ] && [ -z "${TG_CHAT_ID:-}" ]; then
+    TG_CHAT_ID="$v"
+  fi
+}
+
 load_tg_env_file() {
   local env_f="$1" raw line k v
   [ -f "$env_f" ] || return 0
   while IFS= read -r raw || [ -n "$raw" ]; do
     line="${raw#"${raw%%[![:space:]]*}"}"
     line="${line%"${line##*[![:space:]]}"}"
-    if [ -z "$line" ] || [[ "$line" == \#* ]] || [[ "$line" != *=* ]]; then
-      continue
-    fi
+    [ -n "$line" ] && [[ "$line" != \#* ]] && [[ "$line" == *=* ]] || continue
     if [[ "$line" == export[[:space:]]* ]]; then
       line="${line#export}"
       line="${line#"${line%%[![:space:]]*}"}"
@@ -23,18 +33,8 @@ load_tg_env_file() {
     v="${line#*=}"
     k="${k%"${k##*[![:space:]]}"}"
     v="${v#"${v%%[![:space:]]*}"}"
-    if [ "$k" != "TG_BOT_TOKEN" ] && [ "$k" != "TG_CHAT_ID" ]; then
-      continue
-    fi
-    if [[ "$v" =~ ^\"(.*)\"$ ]]; then
-      v="${BASH_REMATCH[1]}"
-    elif [[ "$v" =~ ^\'(.*)\'$ ]]; then
-      v="${BASH_REMATCH[1]}"
-    fi
-    if [ "$k" = "TG_BOT_TOKEN" ] && [ -z "${TG_BOT_TOKEN:-}" ]; then
-      TG_BOT_TOKEN="$v"
-    elif [ "$k" = "TG_CHAT_ID" ] && [ -z "${TG_CHAT_ID:-}" ]; then
-      TG_CHAT_ID="$v"
+    if [ "$k" = "TG_BOT_TOKEN" ] || [ "$k" = "TG_CHAT_ID" ]; then
+      assign_tg_env_kv "$k" "$v"
     fi
   done < "$env_f"
 }

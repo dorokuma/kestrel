@@ -27,9 +27,25 @@ import uuid
 KESTREL_SUPPORTS_DEPLOY_PHASES = 1
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-KA_DIR = (os.environ.get("KESTREL_HOME") or os.environ.get("KA_DIR") or _REPO_ROOT).strip()
-PROFILES_PATH = os.path.join(KA_DIR, "profiles.json")
+_DEFAULT_KA_DIR = (os.environ.get("KESTREL_HOME") or os.environ.get("KA_DIR") or _REPO_ROOT).strip()
+KA_DIR = _DEFAULT_KA_DIR
+_DEFAULT_PROFILES_PATH = os.path.join(_DEFAULT_KA_DIR, "profiles.json")
+PROFILES_PATH = _DEFAULT_PROFILES_PATH
 SAFE_ID_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+VALID_PHASES = ("full", "prepull", "cutover", "rollback")
+
+_REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\bhf_[A-Za-z0-9]{8,}\b"), "hf_***REDACTED***"),
+    (re.compile(r"1//[A-Za-z0-9_-]{8,}"), "1//***REDACTED***"),
+    (re.compile(r"ya29\.[A-Za-z0-9._-]+"), "ya29.***REDACTED***"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}(?:\.[A-Za-z0-9._-]+)+"), "eyJ***REDACTED***"),
+    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+"), r"\1***REDACTED***"),
+    (re.compile(r"(https?://)([^/@\s]+:[^/@\s]+)@"), r"\1***:***@"),
+    (
+        re.compile(r"(?i)([?&](?:token|access_token|api_key|key|sig|signature|auth)=)[^&\s'\"]+"),
+        r"\1***REDACTED***",
+    ),
+)
 
 VRAM_PROBE_SNIPPET = """
 import subprocess
@@ -96,8 +112,29 @@ class CliArgs(tuple):
         return obj
 
 
+def redact_secrets(text: object) -> str:
+    out = str(text or "")
+    for pat, repl in _REDACT_PATTERNS:
+        out = pat.sub(repl, out)
+    return out
+
+
+def _effective_ka_dir() -> str:
+    if KA_DIR != _DEFAULT_KA_DIR:
+        return KA_DIR
+    return (os.environ.get("KESTREL_HOME") or os.environ.get("KA_DIR") or _REPO_ROOT).strip()
+
+
+def _effective_profiles_path(explicit: str | None = None) -> str:
+    if explicit:
+        return explicit
+    if PROFILES_PATH != _DEFAULT_PROFILES_PATH:
+        return PROFILES_PATH
+    return os.path.join(_effective_ka_dir(), "profiles.json")
+
+
 def _load_raw_profiles(profiles_path: str | None = None) -> dict:
-    p = profiles_path or PROFILES_PATH
+    p = _effective_profiles_path(profiles_path)
     if not p or not os.path.isfile(p):
         return {}
     with open(p, "r", encoding="utf-8") as f:
@@ -119,26 +156,30 @@ def _resolve_default_account(profiles_path: str | None = None) -> str:
     return "default"
 
 
+def _resolve_account_token_path(base_dir: str, acct: str, entry: dict) -> str:
+    raw_tf = str(entry.get("token_file") or "").strip()
+    if not raw_tf:
+        return os.path.expanduser(os.path.join(base_dir, "accounts", acct, ".config", "colab-cli", "token.json"))
+    exp = os.path.expanduser(raw_tf)
+    return exp if os.path.isabs(exp) else os.path.abspath(os.path.join(base_dir, exp))
+
+
 def resolve_account_credentials(account: str, profiles_path: str | None = None) -> tuple[str, str, str]:
     """Return (token_file, quota_project, tier) for a configured account."""
     acct = str(account or "").strip()
     if not acct or not SAFE_ID_RE.match(acct):
         raise RuntimeError(f"invalid account id: {account!r}")
-    p = profiles_path or PROFILES_PATH
-    raw = _load_raw_profiles(p)
-    accts = raw.get("accounts")
-    if not isinstance(accts, dict) or not isinstance(accts.get(acct), dict):
+    p = _effective_profiles_path(profiles_path)
+    accts = _load_raw_profiles(p).get("accounts")
+    entry = accts.get(acct) if isinstance(accts, dict) else None
+    if not isinstance(entry, dict):
         raise RuntimeError(f"unknown account in profiles.json: {acct!r}")
-    entry = accts[acct]
-    base_dir = os.path.dirname(os.path.abspath(p)) if p else KA_DIR
-    token_file = os.path.expanduser(
-        str(entry.get("token_file") or os.path.join(base_dir, "accounts", acct, ".config", "colab-cli", "token.json")).strip()
-    )
+    base_dir = os.path.dirname(os.path.abspath(p)) if p else _effective_ka_dir()
+    token_file = _resolve_account_token_path(base_dir, acct, entry)
     quota_project = str(entry.get("quota_project") or "").strip()
-    tier = str(entry.get("tier") or acct).strip()
     if not token_file or not quota_project:
         raise RuntimeError(f"account {acct!r} missing token_file or quota_project")
-    return token_file, quota_project, tier
+    return token_file, quota_project, str(entry.get("tier") or acct).strip()
 
 
 def _build_post_boot_parser() -> argparse.ArgumentParser:
@@ -151,13 +192,13 @@ def _build_post_boot_parser() -> argparse.ArgumentParser:
     parser.add_argument("--account", default="", help="Account ID from profiles.json['accounts'].")
     parser.add_argument("--slot", default="", help="Slot identifier (e.g. pro-slot-01).")
     parser.add_argument("--spec-label", default="", help="Short hardware spec label (e.g. L4, G4, A100).")
-    parser.add_argument("--local-port", type=int, default=18090, help="Allocated local tunnel port (1024..65535).")
+    parser.add_argument("--local-port", type=int, default=18090, help="Allocated local tunnel port (0 or 1024..65535).")
     parser.add_argument("--log-file", default="", help="Optional slot log file path.")
     parser.add_argument("--profile", default="", help="Optional active workload profile ID.")
     parser.add_argument(
         "--phase",
-        choices=("full", "prepull", "cutover", "rollback"),
-        default="full",
+        choices=VALID_PHASES,
+        default=None,
         help="Deployment phase (full, prepull, cutover, or rollback).",
     )
     return parser
@@ -172,6 +213,13 @@ def _validate_optional_ids(parser: argparse.ArgumentParser, slot: str, profile_i
         parser.error(f"invalid local_port: {port}")
 
 
+def _resolve_cli_phase(raw_phase: str | None) -> str:
+    if raw_phase:
+        return str(raw_phase).strip().lower()
+    env_ph = os.environ.get("KESTREL_DEPLOY_PHASE", "").strip().lower()
+    return env_ph if env_ph in VALID_PHASES else "full"
+
+
 def parse_cli_args(argv: list[str] | None = None) -> CliArgs:
     parser = _build_post_boot_parser()
     ns = parser.parse_args(argv)
@@ -179,7 +227,7 @@ def parse_cli_args(argv: list[str] | None = None) -> CliArgs:
     if not runtime.startswith("runtimes/"):
         parser.error(f"invalid runtime resource name: {runtime!r}")
 
-    acct = str(ns.account or "").strip() or _resolve_default_account(PROFILES_PATH)
+    acct = str(ns.account or "").strip() or _resolve_default_account()
     if not SAFE_ID_RE.match(acct):
         parser.error(f"invalid account id: {acct!r}")
 
@@ -197,36 +245,59 @@ def parse_cli_args(argv: list[str] | None = None) -> CliArgs:
         spec_label=str(ns.spec_label or "").strip(),
         log_file=str(ns.log_file or "").strip(),
         profile=profile_id,
-        phase=str(ns.phase or "full").strip(),
+        phase=_resolve_cli_phase(ns.phase),
     )
 
 
+def _safe_delete_session(mcp: object, session: str) -> None:
+    if not session:
+        return
+    try:
+        mcp.call("delete_session", {"name": session})  # type: ignore[attr-defined]
+    except (Exception, StopIteration):
+        pass
+
+
+def _safe_close_mcp(mcp: object) -> None:
+    close_fn = getattr(mcp, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
+def _parse_vram_probe_stdout(stdout: str) -> tuple[str, int]:
+    for line in stdout.splitlines():
+        if not line.startswith("VRAM_PROBE_OK:"):
+            continue
+        parts = [x.strip() for x in line[len("VRAM_PROBE_OK:"):].strip().split(",")]
+        if len(parts) < 2:
+            continue
+        gpu_name = parts[0]
+        try:
+            return gpu_name, int(float(parts[1]))
+        except ValueError as exc:
+            raise RuntimeError(f"unable to parse GPU VRAM MiB ({parts[1]!r}) for {gpu_name}") from exc
+    raise RuntimeError(f"unexpected VRAM probe output: {redact_secrets(stdout)[:240]!r}")
+
+
 def verify_deploy_vram(mcp: object, session: str, min_vram_mib: int = 20000) -> tuple[str, int]:
-    """Verify attached GPU VRAM via MCP execute_code; clean up session if undersized."""
+    """Verify attached GPU VRAM via MCP execute_code; clean up session on failure or undersized GPU."""
     res = mcp.call_reattaching(  # type: ignore[attr-defined]
         "execute_code",
         {"session": session, "code": VRAM_PROBE_SNIPPET, "executionId": str(uuid.uuid4())},
     )
-    if res.get("executionError"):
-        raise RuntimeError(f"VRAM probe executionError: {res['executionError']}")
-    stdout = str(res.get("stdout") or "")
-    for line in stdout.splitlines():
-        if line.startswith("VRAM_PROBE_OK:"):
-            payload = line[len("VRAM_PROBE_OK:"):].strip()
-            parts = [x.strip() for x in payload.split(",")]
-            if len(parts) >= 2:
-                gpu_name = parts[0]
-                vram_mib = int(float(parts[1]))
-                if vram_mib < min_vram_mib:
-                    try:
-                        mcp.call("delete_session", {"name": session})  # type: ignore[attr-defined]
-                    except Exception:
-                        pass
-                    raise RuntimeError(
-                        f"allocated GPU {gpu_name} has {vram_mib} MiB VRAM (< {min_vram_mib} MiB minimum)"
-                    )
-                return gpu_name, vram_mib
-    raise RuntimeError(f"unexpected VRAM probe output: {stdout[:240]!r}")
+    try:
+        if res.get("executionError"):
+            raise RuntimeError(f"VRAM probe executionError: {redact_secrets(res['executionError'])}")
+        gpu_name, vram_mib = _parse_vram_probe_stdout(str(res.get("stdout") or ""))
+        if vram_mib < min_vram_mib:
+            raise RuntimeError(f"allocated GPU {gpu_name} has {vram_mib} MiB VRAM (< {min_vram_mib} MiB minimum)")
+        return gpu_name, vram_mib
+    except Exception:
+        _safe_delete_session(mcp, session)
+        raise
 
 
 def sanitize_colab_session_id(raw: object) -> str:
@@ -259,7 +330,7 @@ def ensure_hook_session(mcp: object, runtime: str, session_id: str = "kestrel-ho
 
 def _emit_log(msg: str, log_file: str = "") -> None:
     ts = time.strftime("%Y-%m-%d %H:%M:%S %Z")
-    line = f"[{ts}] [deploy] {msg}"
+    line = f"[{ts}] [deploy] {redact_secrets(msg)}"
     print(line, flush=True)
     if log_file:
         try:
@@ -270,40 +341,55 @@ def _emit_log(msg: str, log_file: str = "") -> None:
             pass
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = parse_cli_args(argv)
-    token_file, quota_project, tier = resolve_account_credentials(args.account, PROFILES_PATH)
-
+def _load_colab_mcp_class():
     bin_dir = os.path.join(_REPO_ROOT, "bin")
     if bin_dir not in sys.path:
         sys.path.insert(0, bin_dir)
     from colab_mcp import ColabMCP  # type: ignore
+
+    return ColabMCP
+
+
+def _should_cleanup_hook_session(session: str, phase: str) -> bool:
+    return bool(session and phase == "full" and os.environ.get("KESTREL_HOT_SWAP", "").strip() != "1")
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = parse_cli_args(argv)
+    token_file, quota_project, tier = resolve_account_credentials(args.account)
+    colab_mcp_cls = _load_colab_mcp_class()
 
     _emit_log(
         f"STAGE=starting phase={args.phase} profile={args.profile or '-'} account={args.account}/{tier} "
         f"slot={args.slot or '-'} runtime={args.runtime} spec={args.spec_label or '-'} port={args.local_port}",
         args.log_file,
     )
-    mcp = ColabMCP(timeout=320.0, token_file=token_file, quota_project=quota_project)
-    hook_sid = os.environ.get("KESTREL_MCP_SESSION_ID", "").strip() or "kestrel-hook"
-    session = ensure_hook_session(mcp, args.runtime, session_id=hook_sid)
-    if args.phase == "prepull":
-        _emit_log(f"STAGE=prepull_ok profile={args.profile or '-'}", args.log_file)
+    mcp = colab_mcp_cls(timeout=320.0, token_file=token_file, quota_project=quota_project)
+    session = ""
+    try:
+        hook_sid = os.environ.get("KESTREL_MCP_SESSION_ID", "").strip() or "kestrel-hook"
+        session = ensure_hook_session(mcp, args.runtime, session_id=hook_sid)
+        if args.phase == "prepull":
+            _emit_log(f"STAGE=prepull_ok profile={args.profile or '-'}", args.log_file)
+            return 0
+        res = mcp.call_reattaching(
+            "execute_code",
+            {
+                "session": session,
+                "code": BOOTSTRAP_SNIPPET,
+                "executionId": str(uuid.uuid4()),
+            },
+        )
+        if res.get("executionError"):
+            _emit_log(f"FATAL ({args.account}/{tier}): executionError={res['executionError']}", args.log_file)
+            return 1
+        out = str(res.get("stdout") or "").strip()
+        _emit_log(f"STAGE=ready {out}", args.log_file)
         return 0
-    res = mcp.call_reattaching(
-        "execute_code",
-        {
-            "session": session,
-            "code": BOOTSTRAP_SNIPPET,
-            "executionId": str(uuid.uuid4()),
-        },
-    )
-    if res.get("executionError"):
-        _emit_log(f"FATAL ({args.account}/{tier}): executionError={res['executionError']}", args.log_file)
-        return 1
-    out = str(res.get("stdout") or "").strip()
-    _emit_log(f"STAGE=ready {out}", args.log_file)
-    return 0
+    finally:
+        if _should_cleanup_hook_session(session, args.phase):
+            _safe_delete_session(mcp, session)
+        _safe_close_mcp(mcp)
 
 
 if __name__ == "__main__":

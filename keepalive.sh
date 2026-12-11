@@ -150,11 +150,20 @@ if isinstance(accts, dict) and accts:
 }
 BASE_MACHINES="$(load_base_machines)"
 MACHINES="$BASE_MACHINES"
+fallback_valid_acct_token(){
+  local _cand_a
+  for _cand_a in "$1" "$2"; do
+    if [ -n "$_cand_a" ] && [[ "$_cand_a" != *..* ]] && [[ "$_cand_a" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]]; then
+      echo "$_cand_a"
+      return 0
+    fi
+  done
+  echo ""
+}
+
 acct_of(){
   local s="$1" st_a="" task_a="" res=""
-  if [ -f "$KA/state/$s/account" ]; then
-    st_a=$(tr -d '[:space:]' < "$KA/state/$s/account" 2>/dev/null || true)
-  fi
+  [ -f "$KA/state/$s/account" ] && st_a=$(tr -d '[:space:]' < "$KA/state/$s/account" 2>/dev/null || true)
   if [ -f "$KA/state/tasks/$s.json" ]; then
     task_a=$(python3 -c 'import json,pathlib,sys; print(str((json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}).get("account") or "").strip())' "$KA/state/tasks/$s.json" 2>/dev/null || true)
   fi
@@ -228,13 +237,7 @@ if accts:
       return 0
     fi
   fi
-  for _cand_a in "$st_a" "$task_a"; do
-    if [ -n "$_cand_a" ] && [[ "$_cand_a" != *..* ]] && [[ "$_cand_a" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]]; then
-      echo "$_cand_a"
-      return 0
-    fi
-  done
-  echo ""
+  fallback_valid_acct_token "$st_a" "$task_a"
 }
 project_of(){
   local a="$1" res=""
@@ -491,28 +494,40 @@ gate_stop_identity(){
 }
 protective_stop_machine(){
   # Stop ONLY this machine; never exits the loop. Returns 0 on a real stop.
-  local reason=$1
-  local was_pending=0 stop_bound=""
+  local reason=$1 was_pending=0 stop_bound=""
   [ -f "$M_STOP_PENDING" ] && was_pending=1
-  if declare -F read_bound_runtime >/dev/null 2>&1; then
-    stop_bound=$(read_bound_runtime)
-  elif [ -f "$M_BOUND" ]; then
-    stop_bound=$(tr -d '[:space:]' < "$M_BOUND" 2>/dev/null || true)
-  fi
+  stop_bound=$(resolve_protective_stop_bound)
   touch "$M_STOP_PENDING"
   log "[$M] protective stop ($reason): stop-pending set; attempting stop (want kept until success)"
   if ! gate_stop_identity "protective:$reason" "$stop_bound"; then
     log "[$M] ALERT protective stop ($reason) blocked by identity; stop-pending kept, want kept"
-    if [ "$was_pending" -eq 0 ] && [[ "$reason" == CU* ]]; then
-      notify_tg "⚠️ Colab CU 余额过低 [$M]（账户: $M_ACCT）：$reason，触发保护性停机但被身份校验阻塞（stop-pending 已设）"
-    fi
+    [ "$was_pending" -eq 0 ] && [[ "$reason" == CU* ]] && notify_tg "⚠️ Colab CU 余额过低 [$M]（账户: $M_ACCT）：$reason，触发保护性停机但被身份校验阻塞（stop-pending 已设）"
     return 1
   fi
   if do_stop_machine "$stop_bound"; then
     if declare -p FAILS 2>/dev/null | grep -q 'declare -A'; then FAILS[$M]=0; fi
     rm -f "$M_WANT" "$M_BOUND" "$M_STOP_PENDING" "$M_IDENTITY_ALERT" "${M_EXEC_ALERT:-$M_STATE/exec-alert}" "${M_EXEC_FAILS:-$M_STATE/exec-fails}" "$M_STATE/mcp_session" "$M_STATE/connection.json"
-    if [ -f "$KA/state/tasks/$M.json" ]; then
-      python3 - "$KA" "$M" <<'PY' >/dev/null 2>&1 || true
+    clear_protective_stop_task
+    log "[$M] protective stop ($reason): stop ok; want+bound+task cleared"
+    notify_tg "🛑 Colab 保护性停机完成 [$M]（账户: $M_ACCT）：$reason，已释放 want/$M 与 bound/$M"
+    return 0
+  fi
+  log "[$M] ALERT protective stop ($reason) FAILED; stop-pending kept, want kept (retry next loop)"
+  [ "$was_pending" -eq 0 ] && [[ "$reason" == CU* ]] && notify_tg "⚠️ Colab CU 余额过低 [$M]（账户: $M_ACCT）：$reason，触发保护性停机失败（stop-pending 已设，下轮重试）"
+  return 1
+}
+
+resolve_protective_stop_bound(){
+  if declare -F read_bound_runtime >/dev/null 2>&1; then
+    read_bound_runtime
+  elif [ -f "$M_BOUND" ]; then
+    tr -d '[:space:]' < "$M_BOUND" 2>/dev/null || true
+  fi
+}
+
+clear_protective_stop_task(){
+  [ -f "$KA/state/tasks/$M.json" ] || return 0
+  python3 - "$KA" "$M" <<'PY' >/dev/null 2>&1 || true
 import fcntl, json, os, sys, tempfile, time
 ka, slot = sys.argv[1], sys.argv[2]
 t_dir = os.path.join(ka, "state", "tasks")
@@ -542,16 +557,6 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
                     pass
                 raise
 PY
-    fi
-    log "[$M] protective stop ($reason): stop ok; want+bound+task cleared"
-    notify_tg "🛑 Colab 保护性停机完成 [$M]（账户: $M_ACCT）：$reason，已释放 want/$M 与 bound/$M"
-    return 0
-  fi
-  log "[$M] ALERT protective stop ($reason) FAILED; stop-pending kept, want kept (retry next loop)"
-  if [ "$was_pending" -eq 0 ] && [[ "$reason" == CU* ]]; then
-    notify_tg "⚠️ Colab CU 余额过低 [$M]（账户: $M_ACCT）：$reason，触发保护性停机失败（stop-pending 已设，下轮重试）"
-  fi
-  return 1
 }
 
 echo $$ > "$PID"; last_loop=$(date +%s)
@@ -584,6 +589,16 @@ sanitize_exec_err(){
   printf '%s' "$1" | tr '\r\n' '  ' | sed -E "s/[[:space:]]+/ /g; s/(token|secret|key|cookie|bearer|password|authorization)([=:\"' ]+)[^ ,\"'\}]+/\1\2***/Ig; s/ya29\.[A-Za-z0-9._-]+/ya29.***/g" | cut -c1-180
 }
 
+classify_probe_error(){
+  local rc="$1" err="$2"
+  echo "$err"
+  if is_auth_err "$err"; then return 3; fi
+  if [ "$rc" -eq 124 ] || printf '%s' "$err" | grep -qiE '5[0-9][0-9]|timeout|temporar|connection reset|unavailable|network|deadline_exceeded'; then
+    return 2
+  fi
+  return 1
+}
+
 probe_exec(){
   cat > "$KA_TMP" <<'PY'
 import time
@@ -593,20 +608,11 @@ PY
   local session="" s_rc=0 s_err
   session=$(mcp_ensure_session 2>"$OUT") || s_rc=$?
   if [ "$s_rc" -ne 0 ] || [ -z "$session" ]; then
-    s_err=$(grep -av '^\s*$' "$OUT" 2>/dev/null | tail -1)
-    s_err=$(sanitize_exec_err "$s_err")
+    s_err=$(sanitize_exec_err "$(grep -av '^\s*$' "$OUT" 2>/dev/null | tail -1)")
     [ -z "$s_err" ] && s_err="ensure_session failed (rc=$s_rc)"
     printf 'no session: %s\n' "$s_err" > "$OUT"
-    if is_auth_err "$s_err"; then
-      printf 'no session: %s\n' "$s_err"
-      return 3
-    fi
-    if [ "$s_rc" -eq 124 ] || printf '%s' "$s_err" | grep -qiE '5[0-9][0-9]|timeout|temporar|connection reset|unavailable|network|deadline_exceeded'; then
-      printf 'no session: %s\n' "$s_err"
-      return 2
-    fi
-    printf 'no session: %s\n' "$s_err"
-    return 1
+    classify_probe_error "$s_rc" "no session: $s_err"
+    return $?
   fi
   ( exec 9>&-; mcp_exec "$session" < "$KA_TMP" ) > "$OUT" 2>&1 & cpid=$!
   local rc=0
@@ -615,11 +621,8 @@ PY
   local out; out=$(grep -a '^ka ' "$OUT" | head -1)
   if [ -n "$out" ]; then echo "$out"; return 0; fi
   local err; err=$(grep -av '^\s*$' "$OUT" | tail -1 | cut -c1-200)
-  if is_auth_err "$err"; then echo "$err"; return 3; fi
-  if [ "$rc" -eq 124 ] || echo "$err" | grep -qiE '5[0-9][0-9]|timeout|temporar|connection reset|unavailable|network'; then
-    echo "$err"; return 2
-  fi
-  echo "$err"; return 1
+  classify_probe_error "$rc" "$err"
+  return $?
 }
 
 note_exec_failure(){
@@ -719,38 +722,39 @@ note_unknown(){
   fi
 }
 
+confirm_gone_step(){
+  # 0=absent_and_probe_failed, 1=abort_or_listed_or_transient, 2=auth_handled, 3=probe_recovered
+  local exp_bound="$1" st=0 msg
+  if ! slot_binding_unchanged "$exp_bound"; then
+    log "[$M] gone-check aborted: want cleared or bound runtime changed"
+    GONE_STREAK[$M]=0
+    return 1
+  fi
+  runtime_listed "$exp_bound" >/dev/null || st=$?
+  msg=$(tail -1 "$OUT.s" 2>/dev/null | cut -c1-120)
+  slot_binding_unchanged "$exp_bound" || { GONE_STREAK[$M]=0; return 1; }
+  if [ $st -eq 3 ]; then handle_auth "list_runtimes: $msg"; return 2; fi
+  if [ $st -eq 2 ]; then note_unknown "list_runtimes transient: $msg"; return 1; fi
+  if [ $st -eq 0 ]; then log "[$M] gone-check: runtime listed again"; GONE_STREAK[$M]=0; UNKNOWN_SINCE[$M]=""; return 1; fi
+  st=0
+  probe_exec >/dev/null || st=$?
+  msg=$(tail -1 "$OUT" 2>/dev/null | cut -c1-120)
+  slot_binding_unchanged "$exp_bound" || { GONE_STREAK[$M]=0; return 1; }
+  if [ $st -eq 0 ]; then log "[$M] gone-check: probe ok (false-empty recovered)"; GONE_STREAK[$M]=0; UNKNOWN_SINCE[$M]=""; return 3; fi
+  if [ $st -eq 3 ]; then handle_auth "probe: $msg"; return 2; fi
+  if [ $st -eq 2 ]; then note_unknown "probe transient"; return 1; fi
+  return 0
+}
+
 confirm_gone(){
   # Return codes: 0=gone confirmed, 1=not gone/transient/binding-changed, 2=auth handled, 3=probe recovered.
-  local exp_bound="$1"
+  local exp_bound="$1" i step_rc
   GONE_STREAK[$M]=0
-  local i st msg
   for i in $(seq 1 "$GONE_NEED"); do
     check_gen
-    if ! slot_binding_unchanged "$exp_bound"; then
-      log "[$M] gone-check aborted: want cleared or bound runtime changed"
-      GONE_STREAK[$M]=0
-      return 1
-    fi
-    st=0
-    runtime_listed "$exp_bound" >/dev/null || st=$?
-    msg=$(tail -1 "$OUT.s" 2>/dev/null | cut -c1-120)
-    if ! slot_binding_unchanged "$exp_bound"; then
-      GONE_STREAK[$M]=0
-      return 1
-    fi
-    if [ $st -eq 3 ]; then handle_auth "list_runtimes: $msg"; return 2; fi
-    if [ $st -eq 2 ]; then note_unknown "list_runtimes transient: $msg"; return 1; fi
-    if [ $st -eq 0 ]; then log "[$M] gone-check: runtime listed again"; GONE_STREAK[$M]=0; UNKNOWN_SINCE[$M]=""; return 1; fi
-    st=0
-    probe_exec >/dev/null || st=$?
-    msg=$(tail -1 "$OUT" 2>/dev/null | cut -c1-120)
-    if ! slot_binding_unchanged "$exp_bound"; then
-      GONE_STREAK[$M]=0
-      return 1
-    fi
-    if [ $st -eq 0 ]; then log "[$M] gone-check: probe ok (false-empty recovered)"; GONE_STREAK[$M]=0; UNKNOWN_SINCE[$M]=""; return 3; fi
-    if [ $st -eq 3 ]; then handle_auth "probe: $msg"; return 2; fi
-    if [ $st -eq 2 ]; then note_unknown "probe transient"; return 1; fi
+    step_rc=0
+    confirm_gone_step "$exp_bound" || step_rc=$?
+    [ "$step_rc" -ne 0 ] && return "$step_rc"
     GONE_STREAK[$M]=$((GONE_STREAK[$M]+1))
     log "[$M] gone-check confirm ${GONE_STREAK[$M]}/$GONE_NEED (not listed + probe failed)"
     [ "${GONE_STREAK[$M]}" -ge "$GONE_NEED" ] && return 0
