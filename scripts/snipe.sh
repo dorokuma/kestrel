@@ -5,6 +5,59 @@ set +x
 
 DEFAULT_KA="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 KA="${KESTREL_HOME:-${KA_DIR:-$DEFAULT_KA}}"
+
+load_kestrel_dotenv() {
+  local env_f="$1" raw line k v
+  [ -f "$env_f" ] || return 0
+  while IFS= read -r raw || [ -n "$raw" ]; do
+    line="${raw#"${raw%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    if [ -z "$line" ] || [[ "$line" == \#* ]] || [[ "$line" != *=* ]]; then
+      continue
+    fi
+    if [[ "$line" == export[[:space:]]* ]]; then
+      line="${line#export}"
+      line="${line#"${line%%[![:space:]]*}"}"
+    fi
+    k="${line%%=*}"
+    v="${line#*=}"
+    k="${k%"${k##*[![:space:]]}"}"
+    v="${v#"${v%%[![:space:]]*}"}"
+    if [[ "$k" =~ ^(KESTREL_[A-Za-z0-9_]+|TG_[A-Za-z0-9_]+)$ ]]; then
+      if [[ "$v" =~ ^\"(.*)\"$ ]]; then
+        v="${BASH_REMATCH[1]}"
+      elif [[ "$v" =~ ^\'(.*)\'$ ]]; then
+        v="${BASH_REMATCH[1]}"
+      fi
+      if [ -z "${!k+x}" ]; then
+        export "$k=$v"
+      fi
+    fi
+  done < "$env_f"
+}
+load_kestrel_dotenv "$KA/.env"
+
+if [ -f "$KA/bin/colab_keyring.py" ]; then
+  KA_BIN_DIR="$KA/bin"
+else
+  KA_BIN_DIR="$DEFAULT_KA/bin"
+fi
+if [ -n "${KESTREL_COLAB_BIN:-}" ]; then
+  CC="$KESTREL_COLAB_BIN"
+elif [ -n "${COLAB_BIN:-}" ]; then
+  CC="$COLAB_BIN"
+elif [ -x "$KA/.venv/bin/colab" ]; then
+  CC="$KA/.venv/bin/colab"
+elif [ -x "$KA/venv/bin/colab" ]; then
+  CC="$KA/venv/bin/colab"
+elif [ -x "$DEFAULT_KA/.venv/bin/colab" ]; then
+  CC="$DEFAULT_KA/.venv/bin/colab"
+elif command -v colab >/dev/null 2>&1; then
+  CC="$(command -v colab)"
+else
+  CC="$HOME/.local/bin/colab"
+fi
+CU_MIN="${KESTREL_CU_MIN:-${KA_CU_MIN:-5}}"
 if [ -n "${MCP_ACCT_BIN:-}" ]; then
   MCP_ACCT="$MCP_ACCT_BIN"
 elif [ -x "$KA/bin/mcp_acct.sh" ]; then
@@ -56,8 +109,14 @@ if not os.path.isfile(p_path):
     sys.exit(f"missing profiles.json: {p_path}")
 with open(p_path, "r", encoding="utf-8") as f:
     raw = json.load(f)
-profiles = raw.get("profiles") if isinstance(raw, dict) else None
-if not isinstance(profiles, dict) or not profiles:
+if not isinstance(raw, dict):
+    sys.exit("invalid profiles.json structure")
+raw_profiles = raw.get("profiles")
+if raw_profiles is None or (isinstance(raw_profiles, dict) and not raw_profiles):
+    profiles = {"keepalive-only": {"name": "Kestrel · Colab 算力控制台", "deploy_script": ""}}
+elif isinstance(raw_profiles, dict):
+    profiles = raw_profiles
+else:
     sys.exit("invalid profiles.json structure")
 
 def read_txt(p):
@@ -91,7 +150,19 @@ if isinstance(raw_accts, dict) and raw_accts:
 if not accts:
     sys.exit("profiles.json missing non-empty 'accounts'")
 
-default_cat = {"l4": {"short_label": "L4", "variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}}
+default_cat = {
+    "l4": {"label": "NVIDIA L4 (24GB)", "short_label": "L4", "variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD", "min_tier": "Pro"},
+    "g4": {"label": "NVIDIA G4 / RTX PRO 6000 (96GB)", "short_label": "G4", "variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD", "min_tier": "Pro"},
+    "a100": {"label": "NVIDIA A100 (40GB · Standard)", "short_label": "A100", "variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_STANDARD", "min_tier": "Pro"},
+    "a100-hm": {"label": "NVIDIA A100 (80GB · High-RAM)", "short_label": "A100-80G", "variant": "VARIANT_GPU", "accelerator": "A100", "shape": "SHAPE_HIGHMEM", "min_tier": "Pro"},
+    "h100": {"label": "NVIDIA H100 (80GB)", "short_label": "H100", "variant": "VARIANT_GPU", "accelerator": "H100", "shape": "SHAPE_STANDARD", "min_tier": "Ultra"},
+    "t4": {"label": "NVIDIA T4 (16GB · Standard)", "short_label": "T4", "variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_STANDARD", "min_tier": "Free"},
+    "t4-hm": {"label": "NVIDIA T4 (16GB · High-RAM)", "short_label": "T4-HM", "variant": "VARIANT_GPU", "accelerator": "T4", "shape": "SHAPE_HIGHMEM", "min_tier": "Pro"},
+    "v6e1": {"label": "TPU v6e-1 (Trillium)", "short_label": "TPU-v6e1", "variant": "VARIANT_TPU", "accelerator": "V6E1", "shape": "SHAPE_STANDARD", "min_tier": "Pro"},
+    "v5e1": {"label": "TPU v5e-1", "short_label": "TPU-v5e1", "variant": "VARIANT_TPU", "accelerator": "V5E1", "shape": "SHAPE_STANDARD", "min_tier": "Pro"},
+    "cpu-hm": {"label": "CPU (High-RAM)", "short_label": "CPU-HM", "variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_HIGHMEM", "min_tier": "Pro"},
+    "cpu": {"label": "CPU (Standard)", "short_label": "CPU", "variant": "VARIANT_CPU", "accelerator": "NONE", "shape": "SHAPE_STANDARD", "min_tier": "Free"},
+}
 catalog = raw.get("hardware_catalog") if isinstance(raw.get("hardware_catalog"), dict) and raw.get("hardware_catalog") else default_cat
 
 def res_acct(v):
@@ -246,7 +317,13 @@ for k, val in (("LOG", log_f), ("SPEC_LABEL", spec_label)):
     if not val or any(c in val for c in "\n\r\0"):
         sys.exit(f"invalid {k}")
 
-for x in (pid, acct, tier, slot, spec_id, spec_label, variant, gpu, shape, "1" if sup_dep else "0", dep_mode, str(port), race_id, " ".join(peers), deploy_py, log_f):
+acct_tf = os.path.expanduser(
+    str(acfg.get("token_file") or os.path.join(ka_dir, "accounts", acct, ".config", "colab-cli", "token.json")).strip()
+)
+if any(c in acct_tf for c in "\n\r\0"):
+    sys.exit("invalid token_file")
+
+for x in (pid, acct, tier, slot, spec_id, spec_label, variant, gpu, shape, "1" if sup_dep else "0", dep_mode, str(port), race_id, " ".join(peers), deploy_py, log_f, acct_tf):
     print(x)
 PY
 )
@@ -276,6 +353,7 @@ RACE_ID="${_CFG[12]}"
 RACE_PEERS="${_CFG[13]}"
 DEPLOY_PY="${_CFG[14]}"
 LOG="${_CFG[15]}"
+ACCT_TOKEN_FILE="${_CFG[16]:-$KA/accounts/$ACCT/.config/colab-cli/token.json}"
 
 if [ "$PRINT_CONFIG" -eq 1 ]; then
   printf "PROFILE_ID=%s\nACCT=%s\nTIER=%s\nSLOT=%s\nSPEC_ID=%s\nSPEC_LABEL=%s\nVARIANT=%s\nGPU=%s\nSHAPE=%s\nSUPPORTS_DEPLOY=%s\nDEPLOY_MODE=%s\nLOCAL_PORT=%s\nRACE_ID=%s\nRACE_PEERS=%s\nDEPLOY_PY=%s\nLOG=%s\n" \
@@ -907,6 +985,29 @@ PY
     if [ -n "$PENDING_REQ_ID" ]; then
       REQ_ID="$PENDING_REQ_ID"
     else
+      _low_tier=$(printf '%s' "$TIER" | tr '[:upper:]' '[:lower:]')
+      if [ "$_low_tier" != "free" ] && [ "$_low_tier" != "subscription_tier_free" ] && [ -x "$CC" ] && [ -n "$ACCT_TOKEN_FILE" ] && [ -f "$ACCT_TOKEN_FILE" ]; then
+        _cfg_d=$(dirname "$ACCT_TOKEN_FILE")
+        if [ "$(basename "$_cfg_d")" = "colab-cli" ] && [ "$(basename "$(dirname "$_cfg_d")")" = ".config" ]; then
+          _xdg_d=$(dirname "$_cfg_d")
+          _home_d=$(dirname "$_xdg_d")
+        else
+          _home_d="$KA/accounts/$ACCT"
+          _xdg_d="$_home_d/.config"
+        fi
+        _u_raw=$(PYTHONPATH="${KA_BIN_DIR}${PYTHONPATH:+:$PYTHONPATH}" PYTHON_KEYRING_BACKEND=colab_keyring.AccountFileKeyring COLAB_CLI_TOKEN="$ACCT_TOKEN_FILE" COLAB_TOKEN_FILE="$ACCT_TOKEN_FILE" COLAB_CLI_CONFIG_DIR="$_cfg_d" HOME="$_home_d" XDG_CONFIG_HOME="$_xdg_d" timeout -k 5 25 "$CC" usage 2>/dev/null || true)
+        if [ -n "$_u_raw" ]; then
+          _bal=$(printf '%s\n' "$_u_raw" | sed -n 's/^Current balance: *\([0-9][0-9.]*\).*/\1/p' | head -1)
+          _rate=$(printf '%s\n' "$_u_raw" | sed -n 's/^Usage rate: *\([0-9][0-9.]*\).*/\1/p' | head -1)
+          if { [ -z "$_rate" ] || ! awk "BEGIN{exit !($_rate == 0)}"; } && [ -n "$_bal" ] && awk "BEGIN{exit !($_bal < $CU_MIN)}"; then
+            rm -f "$INFLIGHT_FILE"
+            update_task_json "$SLOT" "stopped" "" "low_cu_guard:${_bal}<${CU_MIN}"
+            log "LOW_CU_GUARD (${ACCT}/${TIER}): balance ${_bal} < ${CU_MIN} (rate=${_rate:-unknown}); aborting snipe"
+            notify_tg "🛑 [${SLOT}] ${TIER} (${ACCT}) 当前 CU 余额 ${_bal} 低于保护阈值 ${CU_MIN}，已停止抢卡 ${SPEC_LABEL}"
+            exit 75
+          fi
+        fi
+      fi
       REQ_ID=$("$VENV_PY" -c "import uuid; print(uuid.uuid4())")
     fi
 
@@ -967,7 +1068,7 @@ except Exception:
         log "ENTITLEMENT_ERROR (${ACCT}/${TIER} ${SPEC_LABEL}): ${ERR_LINE}"
         notify_tg "🚫 [${SLOT}] ${TIER} (${ACCT}) 无 ${SPEC_LABEL} 卡型权限，已自动熔断停抢"
         exit 75
-      elif printf "%s" "$CREATE_OUT" | grep -qE "DEADLINE_EXCEEDED|UNAVAILABLE"; then
+      elif [ "$CREATE_RC" -eq 124 ] || printf "%s" "$CREATE_OUT" | grep -qE "DEADLINE_EXCEEDED|UNAVAILABLE"; then
         PENDING_REQ_ID="$REQ_ID"
         log "attempt=${ATTEMPT} create_runtime pending/transient (rc=${CREATE_RC}, keep requestId=${REQ_ID}): ${ERR_LINE}"
       else

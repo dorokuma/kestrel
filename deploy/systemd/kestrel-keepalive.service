@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-User=@KESTREL_USER@
+User=root
 WorkingDirectory=@KESTREL_HOME@
 Environment="KESTREL_HOME=@KESTREL_HOME@"
 EnvironmentFile=-@KESTREL_HOME@/.env

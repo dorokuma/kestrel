@@ -7,6 +7,7 @@ INSTALL_SYSTEMD=0
 SYSTEMD_DIR="/etc/systemd/system"
 NO_VENV=0
 SKIP_PIP=0
+UPGRADE_PIP=0
 PY_CMD="${PYTHON:-python3}"
 
 usage() {
@@ -16,6 +17,7 @@ Usage: ./install.sh [options]
 Options:
   --no-venv             Skip creating .venv (use system python3).
   --skip-pip            Create .venv (unless --no-venv) without running pip install.
+  --upgrade-pip         Force pip install/upgrade even when .venv/bin/colab already exists.
   --systemd             Render systemd service files from deploy/systemd/*.
   --systemd-dir <dir>   Target directory for rendered unit files (default: /etc/systemd/system).
   -h, --help            Show this help message and exit.
@@ -26,6 +28,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --no-venv) NO_VENV=1; shift ;;
     --skip-pip) SKIP_PIP=1; shift ;;
+    --upgrade-pip) UPGRADE_PIP=1; shift ;;
     --systemd) INSTALL_SYSTEMD=1; shift ;;
     --systemd-dir) SYSTEMD_DIR="${2:?missing dir for --systemd-dir}"; shift 2 ;;
     --systemd-dir=*) SYSTEMD_DIR="${1#--systemd-dir=}"; shift ;;
@@ -58,9 +61,13 @@ else
 fi
 
 if [ "$SKIP_PIP" -eq 0 ]; then
-  echo "Installing Python dependencies from requirements.txt ..."
-  "$TARGET_PY" -m pip install --upgrade pip >/dev/null
-  "$TARGET_PY" -m pip install -r "$KA/requirements.txt"
+  if [ "$INSTALL_SYSTEMD" -eq 1 ] && [ "$UPGRADE_PIP" -eq 0 ] && [ -x "$KA/.venv/bin/colab" ]; then
+    echo "Detected existing $KA/.venv/bin/colab; skipping redundant pip install (pass --upgrade-pip to force)."
+  else
+    echo "Installing Python dependencies from requirements.txt ..."
+    "$TARGET_PY" -m pip install --upgrade pip >/dev/null
+    "$TARGET_PY" -m pip install -r "$KA/requirements.txt"
+  fi
 fi
 
 mkdir -p "$KA/accounts" "$KA/logs" "$KA/state/tasks" "$KA/state/races" "$KA/want" "$KA/bound" "$KA/dead"
@@ -78,18 +85,27 @@ if [ ! -f "$KA/profiles.json" ]; then
   echo "Created $KA/profiles.json (mode 0600) from profiles.example.json."
 fi
 
+# Preserve non-root workspace ownership under sudo so user CLI commands (kestrel-login) never hit PermissionError
+if [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != "root" ] && id -u "$SUDO_USER" >/dev/null 2>&1; then
+  SUDO_GRP="$(id -gn "$SUDO_USER")"
+  for p in "$KA/.venv" "$KA/.env" "$KA/profiles.json" "$KA/accounts" "$KA/state" "$KA/logs" "$KA/want" "$KA/bound" "$KA/dead"; do
+    if [ -e "$p" ]; then
+      chown -R "$SUDO_USER:$SUDO_GRP" "$p"
+    fi
+  done
+fi
+
 if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
-  RUN_USER="${KESTREL_USER:-${SUDO_USER:-$(id -un)}}"
   mkdir -p "$SYSTEMD_DIR"
   for unit in kestrel-keepalive.service kestrel-bot.service kestrel-sniper@.service; do
-    "$PY_CMD" - "$KA/deploy/systemd/$unit" "$SYSTEMD_DIR/$unit" "$KA" "$RUN_USER" "$TARGET_PY" <<'PY'
+    "$PY_CMD" - "$KA/deploy/systemd/$unit" "$SYSTEMD_DIR/$unit" "$KA" "$TARGET_PY" <<'PY'
 import pathlib, sys
-src, dst, ka, user, py_bin = sys.argv[1:6]
+src, dst, ka, py_bin = sys.argv[1:5]
 text = pathlib.Path(src).read_text(encoding="utf-8")
-text = text.replace("@KESTREL_HOME@", ka).replace("@KESTREL_USER@", user).replace("@KESTREL_PYTHON@", py_bin)
+text = text.replace("@KESTREL_HOME@", ka).replace("@KESTREL_PYTHON@", py_bin)
 pathlib.Path(dst).write_text(text, encoding="utf-8")
 PY
-    echo "Rendered $SYSTEMD_DIR/$unit (User=$RUN_USER)"
+    echo "Rendered $SYSTEMD_DIR/$unit (User=root)"
   done
   if [ "$SYSTEMD_DIR" = "/etc/systemd/system" ] && command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload || true

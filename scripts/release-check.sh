@@ -1,15 +1,19 @@
 #!/bin/bash
-# Pre-release and CI integrity audit for Kestrel.
+# Pre-release, CI integrity audit, and deterministic tarball builder for Kestrel.
 set -euo pipefail
 
 CI_MODE=0
-for arg in "$@"; do
-  case "$arg" in
-    --ci) CI_MODE=1 ;;
+OUT_DIR=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --ci) CI_MODE=1; shift ;;
+    --out) OUT_DIR="${2:?missing directory for --out}"; shift 2 ;;
+    --out=*) OUT_DIR="${1#--out=}"; shift ;;
     -h|--help)
-      echo "Usage: scripts/release-check.sh [--ci]"
+      echo "Usage: scripts/release-check.sh [--ci] [--out <dir>]"
       exit 0
       ;;
+    *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
 
@@ -41,6 +45,7 @@ REQ_FILES=(
   .env.example
   profiles.example.json
   .github/workflows/ci.yml
+  bin/colab_keyring.py
   bin/colab_mcp.py
   bin/colab_token.py
   bin/mcp_lib.sh
@@ -111,6 +116,26 @@ if [ "$CI_MODE" -eq 0 ]; then
     echo "FAIL: working tree is not clean" >&2
     exit 1
   fi
+fi
+
+if [ -n "$OUT_DIR" ]; then
+  mkdir -p "$OUT_DIR"
+  OUT_ABS="$(cd "$OUT_DIR" && pwd)"
+  TARBALL="kestrel-${VER}.tar.gz"
+  SHA_FILE="${TARBALL}.sha256"
+  LC_ALL=C git ls-files -z \
+    | LC_ALL=C sort -z \
+    | tar --null --no-recursion --owner=0 --group=0 --numeric-owner \
+        --mtime='UTC 2026-01-01' --transform="s,^,kestrel-${VER}/," -T - -cf - \
+    | gzip -n > "$OUT_ABS/$TARBALL"
+  (
+    cd "$OUT_ABS"
+    sha256sum "$TARBALL" > "$SHA_FILE"
+    sha256sum -c "$SHA_FILE" >/dev/null
+  )
+  cp -p "$ROOT/install.sh" "$OUT_ABS/install.sh"
+  chmod 755 "$OUT_ABS/install.sh"
+  echo "packaged release bundle at $OUT_ABS: $TARBALL, $SHA_FILE, install.sh"
 fi
 
 echo "release-check OK (version v$VER, mode=$([ "$CI_MODE" -eq 1 ] && echo ci || echo release))."

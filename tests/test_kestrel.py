@@ -2048,6 +2048,379 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             self.assertTrue(call_args[1]["executionId"])
             self.assertIn("STAGE=ready", pathlib.Path(log_p).read_text(encoding="utf-8"))
 
+    def test_account_file_keyring_persists_0600_token_and_login_oauth_bridge(self) -> None:
+        import importlib
+        import stat
+        import subprocess as sp
+        import types
+
+        try:
+            import keyring as real_kr  # type: ignore[import-not-found]
+            has_real_kr = True
+            _ = real_kr
+        except ModuleNotFoundError:
+            has_real_kr = False
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tok_target = os.path.join(tmpdir, "accounts", "primary_pro", ".config", "colab-cli", "token.json")
+            sample_payload = json.dumps({"refresh_token": "rt-demo", "scopes": ["https://www.googleapis.com/auth/colaboratory"]})
+
+            if has_real_kr:
+                import keyring  # type: ignore[import-not-found]
+                import colab_keyring
+
+                prev_kr = keyring.get_keyring()
+                try:
+                    with mock.patch.dict(os.environ, {"COLAB_CLI_TOKEN": tok_target}, clear=False):
+                        keyring.set_keyring(colab_keyring.AccountFileKeyring())
+                        keyring.set_password("google-colab-cli", "oauth_token", sample_payload)
+                        self.assertEqual(keyring.get_password("google-colab-cli", "oauth_token"), sample_payload)
+                        self.assertTrue(os.path.isfile(tok_target))
+                        self.assertEqual(stat.S_IMODE(os.stat(tok_target).st_mode), 0o600)
+                        keyring.delete_password("google-colab-cli", "oauth_token")
+                        self.assertIsNone(keyring.get_password("google-colab-cli", "oauth_token"))
+                finally:
+                    keyring.set_keyring(prev_kr)
+            else:
+                kr_mod = types.ModuleType("keyring")
+                kr_be_mod = types.ModuleType("keyring.backend")
+
+                class _BaseBackend:
+                    priority = 1
+
+                kr_be_mod.KeyringBackend = _BaseBackend  # type: ignore[attr-defined]
+                kr_mod.backend = kr_be_mod  # type: ignore[attr-defined]
+
+                def _load_active_backend():
+                    spec = os.environ["PYTHON_KEYRING_BACKEND"]
+                    mod_name, cls_name = spec.rsplit(".", 1)
+                    mod = importlib.import_module(mod_name)
+                    return getattr(mod, cls_name)()
+
+                def _set_pw(svc: str, usr: str, val: str) -> None:
+                    _load_active_backend().set_password(svc, usr, val)
+
+                def _get_pw(svc: str, usr: str) -> str | None:
+                    return _load_active_backend().get_password(svc, usr)
+
+                def _del_pw(svc: str, usr: str) -> None:
+                    _load_active_backend().delete_password(svc, usr)
+
+                setattr(kr_mod, "set_password", _set_pw)
+                setattr(kr_mod, "get_password", _get_pw)
+                setattr(kr_mod, "delete_password", _del_pw)
+
+                sys.modules.pop("colab_keyring", None)
+                with (
+                    mock.patch.dict(sys.modules, {"keyring": kr_mod, "keyring.backend": kr_be_mod}),
+                    mock.patch.dict(
+                        os.environ,
+                        {
+                            "PYTHON_KEYRING_BACKEND": "colab_keyring.AccountFileKeyring",
+                            "COLAB_CLI_TOKEN": "",
+                            "COLAB_TOKEN_FILE": "",
+                            "XDG_CONFIG_HOME": os.path.join(tmpdir, "accounts", "primary_pro", ".config"),
+                        },
+                        clear=False,
+                    ),
+                ):
+                    import keyring  # type: ignore[import-not-found]
+
+                    keyring.set_password("google-colab-cli", "oauth_token", sample_payload)
+                    self.assertTrue(os.path.isfile(tok_target))
+                    self.assertEqual(stat.S_IMODE(os.stat(tok_target).st_mode), 0o600)
+                    self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(tok_target)).st_mode), 0o700)
+                    self.assertEqual(keyring.get_password("google-colab-cli", "oauth_token"), sample_payload)
+                    keyring.delete_password("google-colab-cli", "oauth_token")
+                    self.assertIsNone(keyring.get_password("google-colab-cli", "oauth_token"))
+
+            # Verify kestrel-login bridges $HOME/.colab-cli-oauth-config.json & forwards extra args & sets keyring env
+            caller_home = os.path.join(tmpdir, "caller_home")
+            os.makedirs(caller_home, exist_ok=True)
+            oauth_cfg = os.path.join(caller_home, ".colab-cli-oauth-config.json")
+            pathlib.Path(oauth_cfg).write_text('{"installed":{"client_id":"demo"}}', encoding="utf-8")
+            fake_colab = os.path.join(tmpdir, "fake_colab.sh")
+            cap_env = os.path.join(tmpdir, "login_cap.json")
+            pathlib.Path(fake_colab).write_text(
+                "#!/bin/bash\n"
+                "python3 - \"$@\" <<'PY'\n"
+                "import json, os, sys\n"
+                f"open({cap_env!r}, 'w', encoding='utf-8').write(json.dumps({{\n"
+                "  'argv': sys.argv[1:],\n"
+                "  'backend': os.environ.get('PYTHON_KEYRING_BACKEND', ''),\n"
+                "  'pythonpath': os.environ.get('PYTHONPATH', ''),\n"
+                "  'tok': os.environ.get('COLAB_CLI_TOKEN', ''),\n"
+                "  'home': os.environ.get('HOME', ''),\n"
+                "}))\n"
+                "PY\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_colab, 0o755)
+            login_proc = sp.run(
+                ["bash", os.path.join(_REPO_ROOT, "bin", "kestrel-login"), "primary_pro", "--no-browser"],
+                env=dict(os.environ, HOME=caller_home, KESTREL_HOME=tmpdir, KESTREL_COLAB_BIN=fake_colab),
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(login_proc.returncode, 0, login_proc.stderr)
+            bridged = os.path.join(tmpdir, "accounts", "primary_pro", ".colab-cli-oauth-config.json")
+            self.assertTrue(os.path.isfile(bridged))
+            self.assertEqual(stat.S_IMODE(os.stat(bridged).st_mode), 0o600)
+            captured = json.loads(pathlib.Path(cap_env).read_text(encoding="utf-8"))
+            self.assertEqual(captured["argv"], ["--auth", "oauth2", "sessions", "--no-browser"])
+            self.assertEqual(captured["backend"], "colab_keyring.AccountFileKeyring")
+            self.assertIn(os.path.join(_REPO_ROOT, "bin"), captured["pythonpath"])
+
+            # Verify tg_bot.get_cu_usage injects AccountFileKeyring + PYTHONPATH
+            seen_env: dict[str, str] = {}
+
+            def _capture_cu_cmd(cmd, env=None, timeout=25):
+                if env:
+                    seen_env.update(env)
+                return 0, "Current balance: 99.5\nUsage rate: 0.00/hr\nActive assignments: 0\n"
+
+            p_path = _write_two_account_fixture(os.path.join(tmpdir, "profiles.json"))
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "run_cmd", side_effect=_capture_cu_cmd),
+            ):
+                cu_res = tg_bot.get_cu_usage("primary_pro")
+            self.assertTrue(cu_res["ok"])
+            self.assertEqual(seen_env.get("PYTHON_KEYRING_BACKEND"), "colab_keyring.AccountFileKeyring")
+            self.assertIn(os.path.join(_REPO_ROOT, "bin"), seen_env.get("PYTHONPATH", ""))
+
+    def test_minimal_readme_profiles_json_without_profiles_dict_and_11_spec_snipe_fallback(self) -> None:
+        import subprocess as sp
+
+        minimal_cfg = {
+            "default_account": "primary_pro",
+            "default_spec": "l4",
+            "accounts": {
+                "primary_pro": {
+                    "tier": "Pro",
+                    "slot_prefix": "pro-slot",
+                    "slot": "pro-slot-01",
+                    "quota_project": "your-gcp-project-id",
+                    "max_slots": 4,
+                }
+            },
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p_path = os.path.join(tmpdir, "profiles.json")
+            pathlib.Path(p_path).write_text(json.dumps(minimal_cfg, ensure_ascii=False), encoding="utf-8")
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+                mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "100.0", "rate": "0.00/hr"}),
+            ):
+                def_id, profs = tg_bot.load_profiles_config()
+                self.assertEqual(def_id, "keepalive-only")
+                self.assertEqual(profs["keepalive-only"]["deploy_script"], "")
+                _, active_prof, _ = tg_bot.get_active_profile()
+                panel_txt = tg_bot.build_panel_text(active_prof)
+                self.assertIn("Kestrel · Colab 算力控制台", panel_txt)
+
+            snipe_sh = os.path.join(_REPO_ROOT, "scripts", "snipe.sh")
+            for spec_id, exp_var, exp_gpu, exp_shp in (
+                ("v6e1", "VARIANT_TPU", "V6E1", "SHAPE_STANDARD"),
+                ("t4-hm", "VARIANT_GPU", "T4", "SHAPE_HIGHMEM"),
+                ("cpu", "VARIANT_CPU", "NONE", "SHAPE_STANDARD"),
+                ("h100", "VARIANT_GPU", "H100", "SHAPE_STANDARD"),
+            ):
+                out = sp.check_output(
+                    ["bash", snipe_sh, "--print-config"],
+                    env=dict(os.environ, KESTREL_HOME=tmpdir, KA_DIR=tmpdir, COLAB_SPEC=spec_id),
+                    text=True,
+                )
+                kv = dict(ln.split("=", 1) for ln in out.strip().splitlines() if "=" in ln)
+                self.assertEqual(kv["PROFILE_ID"], "keepalive-only")
+                self.assertEqual((kv["SPEC_ID"], kv["VARIANT"], kv["GPU"], kv["SHAPE"]), (spec_id, exp_var, exp_gpu, exp_shp))
+                self.assertEqual((kv["DEPLOY_MODE"], kv["LOCAL_PORT"]), ("keepalive_only", "0"))
+
+    def test_free_tier_and_zero_burn_rate_exempt_from_low_cu_stop_and_dotenv_foreground(self) -> None:
+        import subprocess as sp
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for sub in ("want", "bound", "dead", "logs", "state/tasks"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            # Configure .env with KESTREL_CU_MIN=15 (not exported in os.environ)
+            pathlib.Path(tmpdir, ".env").write_text("KESTREL_CU_MIN=15\nKESTREL_INTERVAL=120\n", encoding="utf-8")
+
+            accts_cfg = {
+                "default_account": "free_acct",
+                "accounts": {
+                    "free_acct": {"tier": "Free", "slot": "free-slot-01", "quota_project": "p-free"},
+                    "pro_zero": {"tier": "Pro", "slot": "proz-slot-01", "quota_project": "p-proz"},
+                    "pro_paid": {"tier": "Pro", "slot": "prop-slot-01", "quota_project": "p-prop"},
+                },
+            }
+            pathlib.Path(tmpdir, "profiles.json").write_text(json.dumps(accts_cfg), encoding="utf-8")
+
+            for acct, sl, rt in (
+                ("free_acct", "free-slot-01", "runtimes/rt-free-t4"),
+                ("pro_zero", "proz-slot-01", "runtimes/rt-pro-free-quota"),
+                ("pro_paid", "prop-slot-01", "runtimes/rt-pro-paid-l4"),
+            ):
+                tok_p = os.path.join(tmpdir, "accounts", acct, ".config", "colab-cli", "token.json")
+                os.makedirs(os.path.dirname(tok_p), exist_ok=True)
+                pathlib.Path(tok_p).write_text("{}", encoding="utf-8")
+                os.makedirs(os.path.join(tmpdir, "state", sl), exist_ok=True)
+                pathlib.Path(tmpdir, "state", sl, "account").write_text(acct + "\n", encoding="utf-8")
+                pathlib.Path(tmpdir, "state", sl, "mcp_session").write_text(f"{rt}/sessions/{sl}\n", encoding="utf-8")
+                pathlib.Path(tmpdir, "want", sl).write_text("", encoding="utf-8")
+                pathlib.Path(tmpdir, "bound", sl).write_text(rt + "\n", encoding="utf-8")
+
+            fake_colab = os.path.join(tmpdir, "fake_colab_usage.sh")
+            pathlib.Path(fake_colab).write_text(
+                "#!/bin/bash\n"
+                'if [[ "$COLAB_CLI_TOKEN" == *"/free_acct/"* ]]; then\n'
+                '  printf "Current balance: 0.00\\nUsage rate: 0.00/hr\\n"\n'
+                'elif [[ "$COLAB_CLI_TOKEN" == *"/pro_zero/"* ]]; then\n'
+                '  printf "Current balance: 2.00\\nUsage rate: 0.00/hr\\n"\n'
+                'else\n'
+                '  printf "Current balance: 10.00\\nUsage rate: 12.50/hr\\n"\n'
+                "fi\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_colab, 0o755)
+
+            fake_mcp_py = os.path.join(tmpdir, "fake_colab_mcp.py")
+            pathlib.Path(fake_mcp_py).write_text(
+                "import json, sys\n"
+                "tool = sys.argv[2]\n"
+                "if tool == 'list_runtimes':\n"
+                "    print(json.dumps({'runtimes': [\n"
+                "        {'name': 'runtimes/rt-free-t4'},\n"
+                "        {'name': 'runtimes/rt-pro-free-quota'},\n"
+                "        {'name': 'runtimes/rt-pro-paid-l4'},\n"
+                "    ]}))\n"
+                "elif tool == 'execute_code':\n"
+                "    print(json.dumps({'stdout': 'ka 12345.6\\n'}))\n"
+                "else:\n"
+                "    print('{}')\n",
+                encoding="utf-8",
+            )
+            stopped_log = os.path.join(tmpdir, "stopped.log")
+            clean_env = {k: v for k, v in os.environ.items() if k not in ("KESTREL_CU_MIN", "KA_CU_MIN", "KESTREL_INTERVAL")}
+            clean_env.update({
+                "KESTREL_HOME": tmpdir,
+                "KESTREL_COLAB_BIN": fake_colab,
+                "MCP_PY": sys.executable,
+                "MCP_BIN": fake_mcp_py,
+                "KA_STOP_CMD": f'echo "$M" >> {stopped_log!r}',
+            })
+            ka_proc = sp.run(
+                ["bash", os.path.join(_REPO_ROOT, "keepalive.sh"), "--once"],
+                env=clean_env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(ka_proc.returncode, 0, ka_proc.stderr or ka_proc.stdout)
+            # free_acct (tier=Free, 0.00) and pro_zero (rate=0.00/hr, 2.00) MUST remain alive!
+            self.assertTrue(os.path.isfile(os.path.join(tmpdir, "want", "free-slot-01")))
+            self.assertTrue(os.path.isfile(os.path.join(tmpdir, "want", "proz-slot-01")))
+            # pro_paid (balance=10.00 < .env KESTREL_CU_MIN=15, rate=12.50/hr) MUST be protectively stopped!
+            self.assertFalse(os.path.exists(os.path.join(tmpdir, "want", "prop-slot-01")))
+            self.assertEqual(pathlib.Path(stopped_log).read_text(encoding="utf-8").strip(), "prop-slot-01")
+
+            # Also verify snipe.sh pre-snipe CU guard respects Free / 0.00/hr vs active paid low-balance
+            mock_mcp = os.path.join(tmpdir, "mock_snipe_mcp.sh")
+            pathlib.Path(mock_mcp).write_text(
+                "#!/bin/bash\n"
+                'if [ "$2" = "list_runtimes" ]; then echo \'{"runtimes":[]}\'; exit 0; fi\n'
+                'if [ "$2" = "create_runtime" ]; then echo "{\\"name\\":\\"runtimes/rt-new-$1\\"}"; exit 0; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(mock_mcp, 0o755)
+            snipe_env = dict(
+                clean_env,
+                MCP_ACCT_BIN=mock_mcp,
+                SNIPE_INTERVAL="1",
+                DISABLE_SYSTEMD_STOP="1",
+                DISABLE_SYSTEMD_RUN="1",
+            )
+            snipe_sh = os.path.join(_REPO_ROOT, "scripts", "snipe.sh")
+            # Paid low-balance (10.0 < 15, rate=12.50/hr) -> blocked with rc=75
+            p_paid = sp.run(["bash", snipe_sh, "--slot", "prop-slot-02"], env=dict(snipe_env, COLAB_ACCOUNT="pro_paid"), capture_output=True, text=True, timeout=15)
+            self.assertEqual(p_paid.returncode, 75)
+            # Zero-rate (2.0 < 15, rate=0.00/hr) -> exempted and succeeds (rc=0)
+            p_zero = sp.run(["bash", snipe_sh, "--slot", "proz-slot-02"], env=dict(snipe_env, COLAB_ACCOUNT="pro_zero", COLAB_SPEC="t4"), capture_output=True, text=True, timeout=15)
+            self.assertEqual(p_zero.returncode, 0, p_zero.stderr or p_zero.stdout)
+            # Free tier (0.0 < 15) -> exempted and succeeds (rc=0)
+            p_free = sp.run(["bash", snipe_sh, "--slot", "free-slot-02"], env=dict(snipe_env, COLAB_ACCOUNT="free_acct", COLAB_SPEC="t4"), capture_output=True, text=True, timeout=15)
+            self.assertEqual(p_free.returncode, 0, p_free.stderr or p_free.stdout)
+
+    def test_snipe_create_rc_124_preserves_pending_request_id_and_release_bundle(self) -> None:
+        import subprocess as sp
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _write_two_account_fixture(os.path.join(tmpdir, "profiles.json"))
+            for sub in ("want", "bound", "dead", "logs", "state/tasks"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            req_log = os.path.join(tmpdir, "reqs.jsonl")
+            cnt_file = os.path.join(tmpdir, "cnt")
+            mock_mcp = os.path.join(tmpdir, "mock_124.sh")
+            pathlib.Path(mock_mcp).write_text(
+                "#!/bin/bash\n"
+                'if [ "$2" = "list_runtimes" ]; then echo \'{"runtimes":[]}\'; exit 0; fi\n'
+                'if [ "$2" = "create_runtime" ]; then\n'
+                f'  printf "%s\\n" "$3" >> {req_log!r}\n'
+                f'  n=$(cat {cnt_file!r} 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > {cnt_file!r}\n'
+                '  if [ "$n" -eq 1 ]; then exit 124; fi\n'
+                '  echo \'{"name":"runtimes/rt-after-124"}\'; exit 0\n'
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(mock_mcp, 0o755)
+            sn_proc = sp.run(
+                ["bash", os.path.join(_REPO_ROOT, "scripts", "snipe.sh"), "--slot", "pro-slot-01"],
+                env=dict(
+                    os.environ,
+                    KESTREL_HOME=tmpdir,
+                    KA_DIR=tmpdir,
+                    COLAB_SPEC="v6e1",
+                    MCP_ACCT_BIN=mock_mcp,
+                    SNIPE_INTERVAL="1",
+                    DISABLE_SYSTEMD_STOP="1",
+                    DISABLE_SYSTEMD_RUN="1",
+                ),
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(sn_proc.returncode, 0, sn_proc.stderr or sn_proc.stdout)
+            reqs = [json.loads(line)["requestId"] for line in pathlib.Path(req_log).read_text(encoding="utf-8").splitlines() if line.strip()]
+            self.assertEqual(len(reqs), 2)
+            self.assertEqual(reqs[0], reqs[1])
+            self.assertEqual(pathlib.Path(tmpdir, "bound", "pro-slot-01").read_text(encoding="utf-8").strip(), "runtimes/rt-after-124")
+
+            # Verify systemd template has User=root and KillMode=process
+            sniper_unit_tpl = pathlib.Path(_REPO_ROOT, "deploy", "systemd", "kestrel-sniper@.service").read_text(encoding="utf-8")
+            self.assertIn("User=root", sniper_unit_tpl)
+            self.assertIn("KillMode=process", sniper_unit_tpl)
+
+            # Verify release-check.sh --ci --out <dir> generates deterministic tarball + sha256 + install.sh
+            dist_dir = os.path.join(tmpdir, "dist-out")
+            rel_proc = sp.run(
+                ["bash", os.path.join(_REPO_ROOT, "scripts", "release-check.sh"), "--ci", "--out", dist_dir],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(rel_proc.returncode, 0, rel_proc.stderr or rel_proc.stdout)
+            ver = pathlib.Path(_REPO_ROOT, "VERSION").read_text(encoding="utf-8").strip()
+            self.assertTrue(os.path.isfile(os.path.join(dist_dir, f"kestrel-{ver}.tar.gz")))
+            self.assertTrue(os.path.isfile(os.path.join(dist_dir, f"kestrel-{ver}.tar.gz.sha256")))
+            self.assertTrue(os.access(os.path.join(dist_dir, "install.sh"), os.X_OK))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -45,6 +45,43 @@ done
 DEFAULT_KA="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 KA="${KESTREL_HOME:-${KA_DIR:-$DEFAULT_KA}}"
 D="$KA"
+
+load_kestrel_dotenv() {
+  local env_f="$1" raw line k v
+  [ -f "$env_f" ] || return 0
+  while IFS= read -r raw || [ -n "$raw" ]; do
+    line="${raw#"${raw%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    if [ -z "$line" ] || [[ "$line" == \#* ]] || [[ "$line" != *=* ]]; then
+      continue
+    fi
+    if [[ "$line" == export[[:space:]]* ]]; then
+      line="${line#export}"
+      line="${line#"${line%%[![:space:]]*}"}"
+    fi
+    k="${line%%=*}"
+    v="${line#*=}"
+    k="${k%"${k##*[![:space:]]}"}"
+    v="${v#"${v%%[![:space:]]*}"}"
+    if [[ "$k" =~ ^(KESTREL_[A-Za-z0-9_]+|TG_[A-Za-z0-9_]+)$ ]]; then
+      if [[ "$v" =~ ^\"(.*)\"$ ]]; then
+        v="${BASH_REMATCH[1]}"
+      elif [[ "$v" =~ ^\'(.*)\'$ ]]; then
+        v="${BASH_REMATCH[1]}"
+      fi
+      if [ -z "${!k+x}" ]; then
+        export "$k=$v"
+      fi
+    fi
+  done < "$env_f"
+}
+load_kestrel_dotenv "$KA/.env"
+
+if [ -f "$KA/bin/colab_keyring.py" ]; then
+  KA_BIN_DIR="$KA/bin"
+else
+  KA_BIN_DIR="$DEFAULT_KA/bin"
+fi
 if [ -f "$KA/bin/mcp_lib.sh" ]; then
   # shellcheck disable=SC1091
   . "$KA/bin/mcp_lib.sh"
@@ -60,6 +97,8 @@ elif [ -x "$KA/.venv/bin/colab" ]; then
   CC="$KA/.venv/bin/colab"
 elif [ -x "$KA/venv/bin/colab" ]; then
   CC="$KA/venv/bin/colab"
+elif [ -x "$DEFAULT_KA/.venv/bin/colab" ]; then
+  CC="$DEFAULT_KA/.venv/bin/colab"
 elif command -v colab >/dev/null 2>&1; then
   CC="$(command -v colab)"
 else
@@ -296,7 +335,8 @@ check_gen(){
 # Sets M (name), M_ACCT, M_* paths, and the MCP env (token, quota project,
 # session id, bound/session files). The loop is sequential, so globals are safe.
 setup_machine(){
-  M="$1"
+  export M="$1"
+  export M_ACCT
   M_ACCT=$(acct_of "$M")
   [ -n "$M_ACCT" ] || { log "[$M] unknown machine; no account mapping"; return 1; }
   M_WANT="$KA/want/$M"
@@ -551,7 +591,7 @@ mark_dead(){
 }
 
 cu_balance(){
-  local acct="$1" tf cfg_dir xdg_dir home
+  local acct="$1" mode="${2:-balance}" tf cfg_dir xdg_dir home kbin raw_u
   is_valid_acct_name "$acct" || return 0
   tf=$(token_file_of "$acct") || return 0
   [ -n "$tf" ] && [ -f "$tf" ] || return 0
@@ -564,7 +604,27 @@ cu_balance(){
     xdg_dir="$home/.config"
   fi
   [ -x "$CC" ] || return 0
-  PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring COLAB_CLI_TOKEN="$tf" COLAB_TOKEN_FILE="$tf" COLAB_CLI_CONFIG_DIR="$cfg_dir" HOME="$home" XDG_CONFIG_HOME="$xdg_dir" timeout -k 10 60 "$CC" usage 2>/dev/null | sed -n 's/^Current balance: *\([0-9][0-9.]*\).*/\1/p' | head -1
+  kbin="${KA_BIN_DIR:-$KA/bin}"
+  raw_u=$(PYTHONPATH="${kbin}${PYTHONPATH:+:$PYTHONPATH}" PYTHON_KEYRING_BACKEND=colab_keyring.AccountFileKeyring COLAB_CLI_TOKEN="$tf" COLAB_TOKEN_FILE="$tf" COLAB_CLI_CONFIG_DIR="$cfg_dir" HOME="$home" XDG_CONFIG_HOME="$xdg_dir" timeout -k 10 60 "$CC" usage 2>/dev/null || true)
+  if [ "$mode" = "raw" ]; then
+    printf '%s\n' "$raw_u"
+  else
+    printf '%s\n' "$raw_u" | sed -n 's/^Current balance: *\([0-9][0-9.]*\).*/\1/p' | head -1
+  fi
+}
+
+tier_of(){
+  local a="$1"
+  is_valid_acct_name "$a" || return 0
+  if [ -f "$KA/profiles.json" ]; then
+    python3 -c '
+import json, sys
+raw = json.load(open(sys.argv[1], encoding="utf-8")) or {}
+ac = raw.get("accounts")
+if isinstance(ac, dict) and isinstance(ac.get(sys.argv[2]), dict):
+    print(str(ac[sys.argv[2]].get("tier") or "").strip())
+' "$KA/profiles.json" "$a" 2>/dev/null || true
+  fi
 }
 
 machine_wanted_alive(){
@@ -667,7 +727,16 @@ while true; do
       [ "$(acct_of "$_m")" = "$_acct" ] && machine_wanted_alive "$_m" && _wanted=1
     done
     [ "$_wanted" -eq 1 ] || continue
-    B=$(cu_balance "$_acct")
+    _atier=$(tier_of "$_acct" | tr '[:upper:]' '[:lower:]')
+    if [ "$_atier" = "free" ] || [ "$_atier" = "subscription_tier_free" ]; then
+      continue
+    fi
+    _U_RAW=$(cu_balance "$_acct" raw)
+    B=$(printf '%s\n' "$_U_RAW" | sed -n 's/^Current balance: *\([0-9][0-9.]*\).*/\1/p' | head -1)
+    R=$(printf '%s\n' "$_U_RAW" | sed -n 's/^Usage rate: *\([0-9][0-9.]*\).*/\1/p' | head -1)
+    if [ -n "$R" ] && awk "BEGIN{exit !($R == 0)}"; then
+      continue
+    fi
     if [ -n "$B" ] && awk "BEGIN{exit !($B<$CU_MIN)}"; then
       for _m in $MACHINES; do
         [ "$(acct_of "$_m")" = "$_acct" ] || continue

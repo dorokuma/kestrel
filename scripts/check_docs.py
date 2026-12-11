@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Validate bilingual README hygiene, SVG assets, 11-spec catalog parity, and command coverage."""
+"""Validate bilingual README hygiene, anti-jargon rules, SVG assets, 11-spec catalog parity, and command coverage."""
 
 from __future__ import annotations
 
 import json
-import os
 import pathlib
 import re
 import sys
@@ -22,6 +21,39 @@ HR_RE = re.compile(r"^\s*---\s*$")
 BAD_DASH_RE = re.compile(r"[—–]|——")
 CJK_LATIN_MISSING_SPACE_RE = re.compile(r"([\u4e00-\u9fff])([A-Za-z0-9])|([A-Za-z0-9])([\u4e00-\u9fff])")
 INLINE_STRIP_RE = re.compile(r"`[^`]*`|\[[^\]]*\]\([^)]*\)|<[^>]+>|https?://\S+")
+
+BANNED_ZH_JARGON = (
+    "门控",
+    "门禁",
+    "可插拔",
+    "可拔插",
+    "落盘",
+    "幂等",
+    "故障闭锁",
+    "逃生舱",
+    "入站",
+    "出站",
+    "控制平面",
+    "飞行中",
+    "内联卡片",
+    "斜杠指令",
+)
+
+BANNED_EN_JARGON = (
+    "pluggable",
+    "fail-closed",
+    "escape hatch",
+    "seamlessly",
+    "leverage",
+    "utilize",
+    "delve",
+)
+
+BANNED_INTERNAL_TRIVIA = (
+    "GONE_NEED",
+    "UNKNOWN_WINDOW",
+    "sniper.pid",
+)
 
 
 def _strip_fenced_blocks(lines: list[str]) -> list[tuple[int, str]]:
@@ -88,6 +120,10 @@ def check_readme(filename: str, is_zh: bool, errors: list[str]) -> None:
 
     if "<picture>" not in text or "assets/hero-dark.svg" not in text or "assets/hero-light.svg" not in text:
         errors.append(f"{filename}: missing <picture> dark/light hero banner")
+    if 'src="assets/hero-light.svg" width="100%"' not in text:
+        errors.append(f'{filename}: <picture> fallback <img> must use src="assets/hero-light.svg" width="100%"')
+    if "style=flat-square&labelColor=18181b" not in text:
+        errors.append(f"{filename}: badges must use Herdr dark flat-square style (style=flat-square&labelColor=18181b)")
     if "#gh-dark-mode-only" in text or "#gh-light-mode-only" in text:
         errors.append(f"{filename}: deprecated #gh-*-mode-only suffix found; use <picture> instead")
 
@@ -101,7 +137,7 @@ def check_readme(filename: str, is_zh: bool, errors: list[str]) -> None:
         "kestrel-login",
         "keepalive.sh",
         "scripts/tg_bot.py",
-        "scripts/snipe.py" if False else "scripts/snipe.sh",
+        "scripts/snipe.sh",
     ):
         if req_snippet not in text:
             errors.append(f"{filename}: missing required reference {req_snippet!r}")
@@ -113,9 +149,25 @@ def check_readme(filename: str, is_zh: bool, errors: list[str]) -> None:
     for cmd_item in tg_bot.BOT_COMMANDS:
         cmd = "/" + cmd_item["command"]
         if cmd not in text:
-            errors.append(f"{filename}: missing bot slash command {cmd}")
+            errors.append(f"{filename}: missing bot command {cmd}")
 
-    for lineno, line in _strip_fenced_blocks(lines):
+    prose_lines = _strip_fenced_blocks(lines)
+    prose_joined = "\n".join(line for _, line in prose_lines)
+    for trivia in BANNED_INTERNAL_TRIVIA:
+        if trivia in prose_joined:
+            errors.append(f"{filename}: contains internal trivia token {trivia!r}")
+
+    if is_zh:
+        for term in BANNED_ZH_JARGON:
+            if term in prose_joined:
+                errors.append(f"{filename}: contains banned Chinese jargon/translationese {term!r}")
+    else:
+        for term in BANNED_EN_JARGON:
+            pat = r"\b" + re.escape(term) + r"\b"
+            if re.search(pat, prose_joined, re.IGNORECASE):
+                errors.append(f"{filename}: contains banned English jargon/AI-slop {term!r}")
+
+    for lineno, line in prose_lines:
         if HR_RE.match(line):
             errors.append(f"{filename}:{lineno}: horizontal rule '---' is forbidden")
         if BAD_DASH_RE.search(line):

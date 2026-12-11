@@ -5,7 +5,7 @@ PYTHON ?= python3
 check: lint docs-check release-check test
 
 lint:
-	@$(PYTHON) -m py_compile bin/colab_token.py bin/colab_mcp.py scripts/tg_bot.py scripts/check_docs.py examples/post_boot_hook.py tests/test_kestrel.py
+	@$(PYTHON) -m py_compile bin/colab_keyring.py bin/colab_token.py bin/colab_mcp.py scripts/tg_bot.py scripts/check_docs.py examples/post_boot_hook.py tests/test_kestrel.py
 	@bash -n keepalive.sh install.sh scripts/snipe.sh scripts/release-check.sh bin/mcp_lib.sh bin/mcp_acct.sh bin/tg_notify.sh bin/kestrel-login
 
 docs-check:

@@ -5,7 +5,7 @@ set +x
 
 usage() {
   cat <<'EOF'
-Usage: kestrel-login <account_id>
+Usage: kestrel-login <account_id> [extra_colab_args...]
 
 Authenticate an isolated Google Colab account for Kestrel and store its OAuth
 token under:
@@ -29,9 +29,14 @@ if [ -z "$ACCT" ] || [[ "$ACCT" == *..* ]] || [[ ! "$ACCT" =~ ^[A-Za-z0-9][A-Za-
   exit 2
 fi
 
+ORIG_HOME="${HOME:-}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEFAULT_KA="$(cd "$SCRIPT_DIR/.." && pwd)"
 KA="${KESTREL_HOME:-${KA_DIR:-$DEFAULT_KA}}"
+BIN_DIR="$SCRIPT_DIR"
+if [ -f "$KA/bin/colab_keyring.py" ]; then
+  BIN_DIR="$KA/bin"
+fi
 
 resolve_colab_bin() {
   if [ -n "${KESTREL_COLAB_BIN:-}" ]; then
@@ -50,12 +55,16 @@ resolve_colab_bin() {
     printf '%s' "$KA/venv/bin/colab"
     return 0
   fi
+  if [ -x "$DEFAULT_KA/.venv/bin/colab" ]; then
+    printf '%s' "$DEFAULT_KA/.venv/bin/colab"
+    return 0
+  fi
   if command -v colab >/dev/null 2>&1; then
     command -v colab
     return 0
   fi
-  if [ -x "$HOME/.local/bin/colab" ]; then
-    printf '%s' "$HOME/.local/bin/colab"
+  if [ -n "$ORIG_HOME" ] && [ -x "$ORIG_HOME/.local/bin/colab" ]; then
+    printf '%s' "$ORIG_HOME/.local/bin/colab"
     return 0
   fi
   return 1
@@ -64,12 +73,22 @@ resolve_colab_bin() {
 ACCT_HOME="$KA/accounts/$ACCT"
 ACCT_XDG="$ACCT_HOME/.config"
 ACCT_CFG="$ACCT_XDG/colab-cli"
+TOKEN_TARGET="$ACCT_CFG/token.json"
 mkdir -p "$ACCT_CFG"
 chmod 700 "$ACCT_HOME" "$ACCT_XDG" "$ACCT_CFG"
 
+# Bridge custom OAuth client config from caller HOME if present
+if [ -n "$ORIG_HOME" ] && [ -f "$ORIG_HOME/.colab-cli-oauth-config.json" ] && [ ! -f "$ACCT_HOME/.colab-cli-oauth-config.json" ]; then
+  cp "$ORIG_HOME/.colab-cli-oauth-config.json" "$ACCT_HOME/.colab-cli-oauth-config.json"
+  chmod 600 "$ACCT_HOME/.colab-cli-oauth-config.json"
+fi
+
+KEYRING_BACKEND="colab_keyring.AccountFileKeyring"
+EFF_PYTHONPATH="${BIN_DIR}${PYTHONPATH:+:$PYTHONPATH}"
+
 if [ "${KESTREL_LOGIN_DRY_RUN:-0}" = "1" ]; then
-  printf 'ACCOUNT=%s\nHOME=%s\nXDG_CONFIG_HOME=%s\nTOKEN_FILE=%s\n' \
-    "$ACCT" "$ACCT_HOME" "$ACCT_XDG" "$ACCT_CFG/token.json"
+  printf 'ACCOUNT=%s\nHOME=%s\nXDG_CONFIG_HOME=%s\nTOKEN_FILE=%s\nPYTHON_KEYRING_BACKEND=%s\nPYTHONPATH=%s\n' \
+    "$ACCT" "$ACCT_HOME" "$ACCT_XDG" "$TOKEN_TARGET" "$KEYRING_BACKEND" "$EFF_PYTHONPATH"
   exit 0
 fi
 
@@ -80,9 +99,12 @@ if [ -z "$CC" ] || [ ! -x "$CC" ]; then
 fi
 
 echo "Starting isolated OAuth2 login for account '$ACCT'..."
-echo "Credential path: $ACCT_CFG/token.json"
+echo "Credential path: $TOKEN_TARGET"
 HOME="$ACCT_HOME" \
 XDG_CONFIG_HOME="$ACCT_XDG" \
 COLAB_CLI_CONFIG_DIR="$ACCT_CFG" \
-PYTHON_KEYRING_BACKEND=keyring.backends.null.Keyring \
-exec "$CC" --auth oauth2 sessions
+COLAB_CLI_TOKEN="$TOKEN_TARGET" \
+COLAB_TOKEN_FILE="$TOKEN_TARGET" \
+PYTHON_KEYRING_BACKEND="$KEYRING_BACKEND" \
+PYTHONPATH="$EFF_PYTHONPATH" \
+exec "$CC" --auth oauth2 sessions "${@:2}"

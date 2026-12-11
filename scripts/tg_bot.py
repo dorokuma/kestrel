@@ -298,8 +298,15 @@ def load_profiles_config(path: str | None = None) -> tuple[str, dict[str, dict]]
     if not isinstance(raw, dict):
         raise RuntimeError("profiles.json root must be a JSON object")
     raw_profiles = raw.get("profiles")
-    if not isinstance(raw_profiles, dict) or not raw_profiles:
-        raise RuntimeError("profiles.json missing non-empty 'profiles' dictionary")
+    if raw_profiles is None or (isinstance(raw_profiles, dict) and not raw_profiles):
+        raw_profiles = {
+            "keepalive-only": {
+                "name": "Kestrel · Colab 算力控制台",
+                "deploy_script": "",
+            }
+        }
+    elif not isinstance(raw_profiles, dict):
+        raise RuntimeError("profiles.json 'profiles' field must be a JSON object")
     profiles: dict[str, dict] = {}
     for pid, cfg in raw_profiles.items():
         if not isinstance(cfg, dict):
@@ -1683,7 +1690,10 @@ def get_cu_usage(acct: str, token: str = "", chat_id: str = "") -> dict[str, str
     env["COLAB_CLI_TOKEN"] = tf_cu
     env["COLAB_TOKEN_FILE"] = tf_cu
     env["COLAB_CLI_CONFIG_DIR"] = cfg_d
-    env["PYTHON_KEYRING_BACKEND"] = "keyring.backends.null.Keyring"
+    env["PYTHON_KEYRING_BACKEND"] = "colab_keyring.AccountFileKeyring"
+    kbin = f"{KA_DIR}/bin" if os.path.isfile(f"{KA_DIR}/bin/colab_keyring.py") else os.path.join(_REPO_ROOT, "bin")
+    cur_pp = env.get("PYTHONPATH", "").strip()
+    env["PYTHONPATH"] = f"{kbin}:{cur_pp}" if cur_pp else kbin
     rc, out = run_cmd([COLAB_BIN, "usage"], env=env, timeout=25)
     if rc != 0:
         return {"ok": False, "error": sanitize(out or f"rc={rc}", token, chat_id, 200)}
