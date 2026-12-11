@@ -156,7 +156,7 @@ def read_txt(p):
     except OSError:
         return ""
 
-def norm_slot(v, p="s-"):
+def norm_full(v, p="s-"):
     s = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9-]+", "-", str(v or "").strip().lower())).strip("-")
     if not s:
         return ""
@@ -165,11 +165,31 @@ def norm_slot(v, p="s-"):
         if not ("a" <= p[0] <= "z"):
             p = f"s-{p}"
         s = f"{p}-{s}"
-    return s[:32].rstrip("-")
+    return s
+
+def norm_slot(v, p="s-"):
+    return norm_full(v, p)[:32].rstrip("-")
+
+def disambig_pf(raw_pf, pf_map):
+    import hashlib as _hl
+    full = norm_full(raw_pf) or "s-slot"
+    cand = full[:28].rstrip("-") or "s-slot"
+    if pf_map.get(cand) in (None, full):
+        pf_map[cand] = full
+        return cand
+    stem = full[:23].rstrip("-") or "s"
+    cand = f"{stem}-{_hl.sha1(full.encode('utf-8')).hexdigest()[:4]}"
+    idx = 2
+    while cand in pf_map and pf_map[cand] != full:
+        cand = f"{stem}-{_hl.sha1(f'{full}:{idx}'.encode('utf-8')).hexdigest()[:4]}"
+        idx += 1
+    pf_map[cand] = full
+    return cand
 
 accts = {}
 raw_accts = raw.get("accounts")
 used_prim = set()
+pf_map = {}
 if isinstance(raw_accts, dict) and raw_accts:
     for aid, acfg in raw_accts.items():
         if isinstance(acfg, dict) and str(aid).strip():
@@ -182,7 +202,7 @@ if isinstance(raw_accts, dict) and raw_accts:
                 raw_p0 = re.sub(r"-[0-9]{2}$", "", raw_s0) if re.search(r"-[0-9]{2}$", raw_s0) else f"{k}-slot"
             m["raw_slot"] = raw_s0
             m["raw_slot_prefix"] = raw_p0
-            m["slot_prefix"] = norm_slot(raw_p0)[:28].rstrip("-") or "s-slot"
+            m["slot_prefix"] = disambig_pf(raw_p0, pf_map)
             m["slot"] = (norm_slot(raw_s0) if raw_s0 else "") or f"{m['slot_prefix']}-01"
             if not has_exp_slot and m["slot"] in used_prim:
                 for idx in range(1, len(raw_accts) + 5):
@@ -222,6 +242,9 @@ def res_acct(v):
     return ""
 
 def acct_from_slot(s):
+    st_explicit = res_acct(read_txt(os.path.join(ka_dir, "state", s, "account")))
+    if st_explicit:
+        return st_explicit
     ns = norm_slot(s)
     for aid, acfg in accts.items():
         if s in (acfg.get("slot"), acfg.get("raw_slot")) or (ns and ns == acfg.get("slot")):
@@ -231,10 +254,10 @@ def acct_from_slot(s):
         for pf in (str(acfg.get("slot_prefix") or "").strip(), str(acfg.get("raw_slot_prefix") or "").strip()):
             if pf:
                 prefs.append((len(pf), pf, aid))
-    for _, pref, aid in sorted(prefs, reverse=True):
+    for _, pref, aid in sorted(prefs, key=lambda x: x[0], reverse=True):
         if s.startswith(pref + "-") or (ns and ns.startswith(pref + "-")):
             return aid
-    return res_acct(read_txt(os.path.join(ka_dir, "state", s, "account")))
+    return ""
 
 task = {}
 if cli_slot:
@@ -369,9 +392,12 @@ for k, val in (("LOG", log_f), ("SPEC_LABEL", spec_label)):
     if not val or any(c in val for c in "\n\r\0"):
         sys.exit(f"invalid {k}")
 
-acct_tf = os.path.expanduser(
-    str(acfg.get("token_file") or os.path.join(ka_dir, "accounts", acct, ".config", "colab-cli", "token.json")).strip()
-)
+raw_tf = str(acfg.get("token_file") or "").strip()
+if raw_tf:
+    exp_tf = os.path.expanduser(raw_tf)
+    acct_tf = exp_tf if os.path.isabs(exp_tf) else os.path.abspath(os.path.join(ka_dir, exp_tf))
+else:
+    acct_tf = os.path.join(ka_dir, "accounts", acct, ".config", "colab-cli", "token.json")
 if any(c in acct_tf for c in "\n\r\0"):
     sys.exit("invalid token_file")
 
@@ -415,9 +441,15 @@ fi
 
 mkdir -p "$KA/logs" "$KA/bound" "$KA/want" "$KA/state/$SLOT" "$KA/state/tasks" "$KA/state/races"
 printf "%s\n" "$ACCT" > "$KA/state/$SLOT/account"
+if [ ! -f "$KA/state/$SLOT/sniper.pid" ]; then
+  printf "%s\n" "$$" > "$KA/state/$SLOT/sniper.pid"
+fi
 INFLIGHT_FILE="$KA/state/$SLOT/create-inflight"
 CHILD_PID=""
 IN_CREATE_RPC=0
+LIST_TMP=""
+CREATE_TMP=""
+INFLIGHT_TMP=""
 
 log() {
   local line
@@ -431,14 +463,25 @@ notify_tg() {
 }
 
 sanitize_one_line() {
-  printf "%s" "$1" | tr "\r\n" "  " | sed -E "s/[[:space:]]+/ /g; s/(token|secret|key|cookie|bearer|password|authorization)([=:\"' ]+)[^ ,\"'\}]+/\1\2***/Ig" | tail -c 360
+  local max_chars="${2:-360}"
+  "$VENV_PY" - "$1" "$max_chars" <<'PY' 2>/dev/null || true
+import re, sys
+raw = sys.argv[1].encode("utf-8", errors="replace").decode("utf-8", errors="replace")
+limit = int(sys.argv[2])
+s = re.sub(r"\s+", " ", raw.replace("\r", " ").replace("\n", " ")).strip()
+s = re.sub(r"(?i)(token|secret|key|cookie|bearer|password|authorization)([=:\"' ]+)[^ ,\"'\}]+", r"\1\2***", s)
+s = re.sub(r"\bhf_[A-Za-z0-9]{8,}\b", "hf_***", s)
+s = re.sub(r"ya29\.[A-Za-z0-9._-]+", "ya29.***", s)
+print(s[-limit:] if len(s) > limit else s, end="")
+PY
 }
 
 update_task_json() {
   local t_slot="$1" t_status="$2" t_rt="${3:-}" t_err="${4:-}"
   "$VENV_PY" - "$KA" "$t_slot" "$t_status" "$t_rt" "$t_err" "$PROFILE_ID" "$ACCT" "$TIER" "$SPEC_ID" "$SPEC_LABEL" "$VARIANT" "$GPU" "$SHAPE" "$DEPLOY_MODE" "$LOCAL_PORT" "$RACE_ID" "$RACE_PEERS" "$LOG" "$SLOT" "$SUPPORTS_DEPLOY" "$DEPLOY_PY" <<'PY' >/dev/null 2>&1 || true
 import fcntl, json, os, sys, tempfile, time
-(ka, t_slot, t_status, t_rt, t_err, pid, acct, tier, sid, slbl, var, gpu, shp, dmode, port, rid, peers, logf, own_slot, sup_dep, dpy) = sys.argv[1:22]
+clean_args = [a.encode("utf-8", errors="replace").decode("utf-8", errors="replace") for a in sys.argv[1:22]]
+(ka, t_slot, t_status, t_rt, t_err, pid, acct, tier, sid, slbl, var, gpu, shp, dmode, port, rid, peers, logf, own_slot, sup_dep, dpy) = clean_args
 tasks_dir = os.path.join(ka, "state", "tasks")
 os.makedirs(tasks_dir, exist_ok=True)
 lock_p = os.path.join(ka, "state", "tasks.lock")
@@ -471,23 +514,55 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
     if t_err:
         data["last_error"] = t_err
     fd, tmp = tempfile.mkstemp(prefix=f".{t_slot}.", dir=tasks_dir)
-    with os.fdopen(fd, "w", encoding="utf-8") as wf:
-        json.dump(data, wf, ensure_ascii=False, indent=2)
-    os.replace(tmp, t_path)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as wf:
+            json.dump(data, wf, ensure_ascii=False, indent=2)
+        os.replace(tmp, t_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 PY
+}
+
+_cleanup_sniper_ephemeral() {
+  local force_pid="${1:-0}"
+  [ -n "${LIST_TMP:-}" ] && rm -f "$LIST_TMP"
+  [ -n "${CREATE_TMP:-}" ] && rm -f "$CREATE_TMP"
+  [ -n "${INFLIGHT_TMP:-}" ] && rm -f "$INFLIGHT_TMP"
+  local _spid_f="$KA/state/$SLOT/sniper.pid"
+  if [ -f "$_spid_f" ]; then
+    if [ "$force_pid" -eq 1 ]; then
+      rm -f "$_spid_f"
+    else
+      local _rec_pid
+      _rec_pid=$(tr -d '[:space:]' < "$_spid_f" 2>/dev/null || true)
+      if [ -z "$_rec_pid" ] || [ "$_rec_pid" = "$$" ] || ! kill -0 "$_rec_pid" 2>/dev/null; then
+        rm -f "$_spid_f"
+      fi
+    fi
+  fi
+}
+
+_on_exit() {
+  _cleanup_sniper_ephemeral 0
 }
 
 _on_term() {
   if [ -n "$CHILD_PID" ]; then
+    pkill -TERM -P "$CHILD_PID" 2>/dev/null || true
     kill -TERM "$CHILD_PID" 2>/dev/null || true
     wait "$CHILD_PID" 2>/dev/null || true
+    CHILD_PID=""
   fi
-  if [ "$IN_CREATE_RPC" -eq 0 ]; then
-    rm -f "$INFLIGHT_FILE"
-  fi
+  _cleanup_sniper_ephemeral 1
   log "received termination signal; exiting"
   exit 0
 }
+trap '_on_exit' EXIT
 trap '_on_term' SIGTERM SIGINT
 
 interruptible_sleep() {
@@ -511,23 +586,170 @@ check_race_lost_or_stop() {
   fi
 }
 
+is_port_claimed_by_other_slot() {
+  local check_port="${1:-0}"
+  [ "$check_port" -gt 0 ] 2>/dev/null || return 1
+  "$VENV_PY" - "$KA" "$SLOT" "$check_port" "$RACE_ID" <<'PY'
+import json, os, sys
+ka, my_slot, want_p, my_race = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4].strip()
+t_dir = os.path.join(ka, "state", "tasks")
+if not os.path.isdir(t_dir):
+    sys.exit(1)
+for fn in os.listdir(t_dir):
+    if not fn.endswith(".json") or fn.startswith(".") or fn == f"{my_slot}.json":
+        continue
+    other = fn[:-5]
+    try:
+        with open(os.path.join(t_dir, fn), "r", encoding="utf-8") as rf:
+            td = json.load(rf) or {}
+    except Exception:
+        continue
+    if not isinstance(td, dict) or int(td.get("local_port") or 0) != want_p:
+        continue
+    if my_race and str(td.get("race_id") or "").strip() == my_race:
+        continue
+    st = str(td.get("status") or "").strip()
+    if st in ("sniping", "deploying", "online") or os.path.isfile(os.path.join(ka, "want", other)) or os.path.isfile(os.path.join(ka, "bound", other)):
+        sys.exit(0)
+sys.exit(1)
+PY
+}
+
+allocate_or_confirm_deploy_port() {
+  [ "$DEPLOY_MODE" = "deploy" ] || return 0
+  if [ -n "${COLAB_LOCAL_PORT:-}" ]; then
+    return 0
+  fi
+  local alloc_out
+  alloc_out=$("$VENV_PY" - "$KA" "$SLOT" "$LOCAL_PORT" "$RACE_ID" "$PROFILE_ID" "$ACCT" "$TIER" "$SPEC_ID" "$SPEC_LABEL" "$VARIANT" "$GPU" "$SHAPE" "$DEPLOY_MODE" "$RACE_PEERS" "$LOG" "$SUPPORTS_DEPLOY" "$DEPLOY_PY" <<'PY'
+import fcntl, json, os, pathlib, re, subprocess, sys, tempfile, time
+(ka, slot, cur_p_s, race_id, pid, acct, tier, sid, slbl, var, gpu, shp, dmode, peers, logf, sup_dep, dpy) = sys.argv[1:18]
+cur_p = int(cur_p_s or 0)
+p_path = os.path.join(ka, "profiles.json")
+raw = json.loads(pathlib.Path(p_path).read_text(encoding="utf-8")) if os.path.isfile(p_path) else {}
+raw_pool = raw.get("port_pool") if isinstance(raw, dict) else None
+pool = [int(x) for x in raw_pool if 1024 <= int(x) <= 65535 and int(x) not in (22, 1022)] if isinstance(raw_pool, list) and raw_pool else []
+if not pool:
+    pool = list(range(18090, 18106))
+
+def listening_ports():
+    ports = set()
+    try:
+        out = subprocess.run(["ss", "-ltn"], capture_output=True, text=True, timeout=5, check=False).stdout or ""
+    except Exception:
+        return ports
+    for ln in out.splitlines():
+        for m in re.findall(r":(\d{4,5})(?:\s|$)", ln):
+            ports.add(int(m))
+    return ports
+
+tasks_dir = os.path.join(ka, "state", "tasks")
+os.makedirs(tasks_dir, exist_ok=True)
+lock_p = os.path.join(ka, "state", "tasks.lock")
+t_path = os.path.join(tasks_dir, f"{slot}.json")
+bound_p = os.path.join(ka, "bound", slot)
+own_bound = os.path.isfile(bound_p) and os.path.getsize(bound_p) > 0
+
+with open(lock_p, "a+", encoding="utf-8") as lf:
+    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    my_td = {}
+    if os.path.isfile(t_path):
+        try:
+            my_td = json.loads(pathlib.Path(t_path).read_text(encoding="utf-8")) or {}
+        except Exception:
+            my_td = {}
+    claimed = set()
+    for fn in os.listdir(tasks_dir):
+        if not fn.endswith(".json") or fn.startswith(".") or fn == f"{slot}.json":
+            continue
+        other = fn[:-5]
+        try:
+            otd = json.loads(pathlib.Path(tasks_dir, fn).read_text(encoding="utf-8")) or {}
+        except Exception:
+            continue
+        if not isinstance(otd, dict):
+            continue
+        op = int(otd.get("local_port") or 0)
+        if op <= 0:
+            continue
+        if race_id and str(otd.get("race_id") or "").strip() == race_id:
+            continue
+        ost = str(otd.get("status") or "").strip()
+        if ost in ("sniping", "deploying", "online") or os.path.isfile(os.path.join(ka, "want", other)) or os.path.isfile(os.path.join(ka, "bound", other)):
+            claimed.add(op)
+
+    listen = listening_ports()
+    pre_port = int(my_td.get("local_port") or 0) if isinstance(my_td, dict) else 0
+    my_st = str(my_td.get("status") or "").strip() if isinstance(my_td, dict) else ""
+    chosen = 0
+    if pre_port > 0 and my_st in ("sniping", "deploying", "online") and pre_port not in claimed and (own_bound or pre_port not in listen or bool(race_id)):
+        chosen = pre_port
+    else:
+        cands = ([cur_p] if cur_p > 0 else []) + [p for p in pool if p != cur_p]
+        for cand in cands:
+            if cand not in claimed and (own_bound and cand == cur_p or cand not in listen):
+                chosen = cand
+                break
+    if chosen <= 0:
+        sys.exit(1)
+
+    if not isinstance(my_td, dict) or not my_td:
+        my_td = {"slot": slot, "created_at": time.time()}
+    keep_st = my_st if (own_bound and my_st == "online") else "sniping"
+    my_td.update({
+        "slot": slot, "profile_id": pid, "account": acct, "tier": tier,
+        "spec_id": sid, "spec_label": slbl, "variant": var, "accelerator": gpu,
+        "shape": shp, "supports_deploy": (sup_dep == "1"),
+        "deploy_mode": dmode, "deploy_script": dpy, "local_port": chosen,
+        "race_id": race_id, "race_peers": peers.split() if peers else [], "log_file": logf,
+        "status": keep_st, "updated_at": time.time(),
+    })
+    fd, tmp = tempfile.mkstemp(prefix=f".{slot}.", dir=tasks_dir)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as wf:
+            json.dump(my_td, wf, ensure_ascii=False, indent=2)
+        os.replace(tmp, t_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+    print(chosen)
+PY
+  ) || {
+    echo "ERROR: local tunnel port pool exhausted for slot ${SLOT}" >&2
+    exit 2
+  }
+  if [ -n "$alloc_out" ]; then
+    LOCAL_PORT="$alloc_out"
+  fi
+}
+
 guard_existing_service() {
   check_race_lost_or_stop
   if [ "$DEPLOY_MODE" = "deploy" ] && [ "${LOCAL_PORT:-0}" -gt 0 ]; then
-    if curl -sf --max-time 3 "http://127.0.0.1:${LOCAL_PORT}/health" 2>/dev/null | grep -q '"ok"'; then
-      if [ -n "$RACE_ID" ]; then
+    if [ -n "$RACE_ID" ]; then
+      if curl -sf --max-time 3 "http://127.0.0.1:${LOCAL_PORT}/health" 2>/dev/null | grep -q '"ok"'; then
         local win_slot=""
         [ -f "$KA/state/races/${RACE_ID}.winner" ] && win_slot=$(tr -d '[:space:]' < "$KA/state/races/${RACE_ID}.winner" 2>/dev/null || true)
-        if [ "$win_slot" != "$SLOT" ] || [ ! -f "$KA/bound/$SLOT" ]; then
-          rm -f "$INFLIGHT_FILE"
+        if [ "$win_slot" != "$SLOT" ] || [ ! -s "$KA/bound/$SLOT" ]; then
+          if [ "${CREATED_BY_SELF:-0}" -eq 0 ]; then
+            rm -f "$INFLIGHT_FILE"
+          fi
           update_task_json "$SLOT" "stopped"
           log "共享端口 127.0.0.1:${LOCAL_PORT}/health 已由其他槽位就绪，本竞速槽位停止退出"
           exit 0
         fi
       fi
-      log "已检测到 127.0.0.1:${LOCAL_PORT}/health 正常，跳过重复抢机/部署"
-      update_task_json "$SLOT" "online"
-      exit 0
+    fi
+    if [ -s "$KA/bound/$SLOT" ] && [ "${CREATED_BY_SELF:-0}" -eq 0 ] && ! is_port_claimed_by_other_slot "$LOCAL_PORT"; then
+      if curl -sf --max-time 3 "http://127.0.0.1:${LOCAL_PORT}/health" 2>/dev/null | grep -q '"ok"'; then
+        log "已检测到 127.0.0.1:${LOCAL_PORT}/health 正常，跳过重复抢机/部署"
+        update_task_json "$SLOT" "online"
+        exit 0
+      fi
     fi
   fi
 }
@@ -629,18 +851,39 @@ def read_peer_acct():
         try:
             ac = (json.loads(pathlib.Path(pf).read_text(encoding="utf-8")) or {}).get("accounts") or {}
             if isinstance(ac, dict) and ac:
-                import re as _re
-                def _ns(v):
+                import hashlib as _hl, re as _re
+                def _nf(v):
                     x = _re.sub(r"-{2,}", "-", _re.sub(r"[^a-z0-9-]+", "-", str(v or "").strip().lower())).strip("-")
-                    return (f"s-{x}" if x and not ("a" <= x[0] <= "z") else x)[:32].rstrip("-")
-                np = _ns(peer)
+                    return (f"s-{x}" if x and not ("a" <= x[0] <= "z") else x)
+                def _ns(v):
+                    return _nf(v)[:32].rstrip("-")
+                def _dpf(raw_pf, pf_map):
+                    full = _nf(raw_pf) or "s-slot"
+                    cand = full[:28].rstrip("-") or "s-slot"
+                    if pf_map.get(cand) in (None, full):
+                        pf_map[cand] = full
+                        return cand
+                    stem = full[:23].rstrip("-") or "s"
+                    cand = f"{stem}-{_hl.sha1(full.encode('utf-8')).hexdigest()[:4]}"
+                    idx = 2
+                    while cand in pf_map and pf_map[cand] != full:
+                        cand = f"{stem}-{_hl.sha1(f'{full}:{idx}'.encode('utf-8')).hexdigest()[:4]}"
+                        idx += 1
+                    pf_map[cand] = full
+                    return cand
+                np, pf_map, prefs = _ns(peer), {}, []
                 for a, c in ac.items():
                     if not isinstance(c, dict): continue
                     sl0 = str(c.get("slot") or "").strip()
                     dp = f"{a}-slot"
                     pf0 = str(c.get("slot_prefix") or (sl0[:-3] if len(sl0) > 3 and sl0[-3] == "-" and sl0[-2:].isdigit() else dp)).strip()
-                    nsl0, npf0 = _ns(sl0), _ns(pf0)[:28].rstrip("-")
-                    if peer in (sl0, nsl0) or (np and np == nsl0) or (pf0 and peer.startswith(pf0 + "-")) or (npf0 and (peer.startswith(npf0 + "-") or (np and np.startswith(npf0 + "-")))):
+                    nsl0, npf0 = _ns(sl0), _dpf(pf0, pf_map)
+                    if peer in (sl0, nsl0) or (np and np == nsl0):
+                        return a
+                    if npf0: prefs.append((len(npf0), npf0, a))
+                    if pf0 and pf0 != npf0: prefs.append((len(pf0), pf0, a))
+                for _, pfx, a in sorted(prefs, key=lambda item: item[0], reverse=True):
+                    if peer.startswith(pfx + "-") or (np and np.startswith(pfx + "-")):
                         return a
                 return ""
         except Exception:
@@ -777,6 +1020,7 @@ RPY
 }
 
 check_race_lost_or_stop
+allocate_or_confirm_deploy_port
 guard_existing_service
 
 update_task_json "$SLOT" "sniping"
@@ -803,9 +1047,17 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
     data["updated_at"] = time.time()
     data.pop("runtime_name", None)
     fd, tmp = tempfile.mkstemp(prefix=f".{p_slot}.", dir=t_dir)
-    with os.fdopen(fd, "w", encoding="utf-8") as wf:
-        json.dump(data, wf, ensure_ascii=False, indent=2)
-    os.replace(tmp, t_path)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as wf:
+            json.dump(data, wf, ensure_ascii=False, indent=2)
+        os.replace(tmp, t_path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 PY
 }
 
@@ -854,11 +1106,12 @@ while true; do
   LIST_TMP=$(mktemp /tmp/snipe_list.XXXXXX)
   timeout --foreground 45 "$MCP_ACCT" "$ACCT" list_runtimes >"$LIST_TMP" 2>&1 &
   CHILD_PID=$!
-  wait "$CHILD_PID"
-  LIST_RC=$?
+  LIST_RC=0
+  wait "$CHILD_PID" || LIST_RC=$?
   CHILD_PID=""
   LIST_OUT=$(cat "$LIST_TMP" 2>/dev/null || true)
   rm -f "$LIST_TMP"
+  LIST_TMP=""
 
   if [ "$LIST_RC" -ne 0 ]; then
     log "attempt=${ATTEMPT} list_runtimes failed (rc=${LIST_RC}): $(sanitize_one_line "$LIST_OUT")"
@@ -947,19 +1200,42 @@ try:
                         with open(pf, "r", encoding="utf-8") as pff:
                             ac_m = (json.load(pff) or {}).get("accounts") or {}
                         if isinstance(ac_m, dict) and ac_m:
-                            def _ns2(v):
+                            import hashlib as _hl2
+                            def _nf2(v):
                                 x = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9-]+", "-", str(v or "").strip().lower())).strip("-")
-                                return (f"s-{x}" if x and not ("a" <= x[0] <= "z") else x)[:32].rstrip("-")
-                            nsib = _ns2(sib)
+                                return (f"s-{x}" if x and not ("a" <= x[0] <= "z") else x)
+                            def _ns2(v):
+                                return _nf2(v)[:32].rstrip("-")
+                            def _dpf2(raw_pf, pf_map):
+                                full = _nf2(raw_pf) or "s-slot"
+                                cand = full[:28].rstrip("-") or "s-slot"
+                                if pf_map.get(cand) in (None, full):
+                                    pf_map[cand] = full
+                                    return cand
+                                stem = full[:23].rstrip("-") or "s"
+                                cand = f"{stem}-{_hl2.sha1(full.encode('utf-8')).hexdigest()[:4]}"
+                                idx = 2
+                                while cand in pf_map and pf_map[cand] != full:
+                                    cand = f"{stem}-{_hl2.sha1(f'{full}:{idx}'.encode('utf-8')).hexdigest()[:4]}"
+                                    idx += 1
+                                pf_map[cand] = full
+                                return cand
+                            nsib, pf_map2, prefs2 = _ns2(sib), {}, []
                             s_acct = "__NONE__"
                             for a, c in ac_m.items():
                                 if not isinstance(c, dict): continue
                                 sl0 = str(c.get("slot") or "").strip()
                                 dp = f"{a}-slot"
                                 pf0 = str(c.get("slot_prefix") or (sl0[:-3] if len(sl0) > 3 and sl0[-3] == "-" and sl0[-2:].isdigit() else dp)).strip()
-                                nsl0, npf0 = _ns2(sl0), _ns2(pf0)[:28].rstrip("-")
-                                if sib in (sl0, nsl0) or (nsib and nsib == nsl0) or (pf0 and sib.startswith(pf0 + "-")) or (npf0 and (sib.startswith(npf0 + "-") or (nsib and nsib.startswith(npf0 + "-")))):
+                                nsl0, npf0 = _ns2(sl0), _dpf2(pf0, pf_map2)
+                                if sib in (sl0, nsl0) or (nsib and nsib == nsl0):
                                     s_acct = a; break
+                                if npf0: prefs2.append((len(npf0), npf0, a))
+                                if pf0 and pf0 != npf0: prefs2.append((len(pf0), pf0, a))
+                            if s_acct == "__NONE__":
+                                for _, pfx2, a in sorted(prefs2, key=lambda item: item[0], reverse=True):
+                                    if sib.startswith(pfx2 + "-") or (nsib and nsib.startswith(pfx2 + "-")):
+                                        s_acct = a; break
                     except Exception:
                         pass
                 if s_acct == "__NONE__":
@@ -1108,27 +1384,32 @@ PY
     printf "%s %s %s %s %s\n" "$(date +%s)" "$ACCT" "$REQ_ID" "$VARIANT" "$GPU" > "$INFLIGHT_TMP"
     chmod 640 "$INFLIGHT_TMP"
     mv -f "$INFLIGHT_TMP" "$INFLIGHT_FILE"
+    INFLIGHT_TMP=""
 
     CREATE_TMP=$(mktemp /tmp/snipe_create.XXXXXX)
     IN_CREATE_RPC=1
     timeout --foreground 180 "$MCP_ACCT" "$ACCT" create_runtime "$CREATE_ARGS" >"$CREATE_TMP" 2>&1 &
     CHILD_PID=$!
-    wait "$CHILD_PID"
-    CREATE_RC=$?
+    CREATE_RC=0
+    wait "$CHILD_PID" || CREATE_RC=$?
     CHILD_PID=""
     IN_CREATE_RPC=0
+    if [ "$CREATE_RC" -eq 0 ]; then
+      trap '' SIGTERM SIGINT
+    fi
     CREATE_OUT=$(cat "$CREATE_TMP" 2>/dev/null || true)
     rm -f "$CREATE_TMP"
+    CREATE_TMP=""
 
     if [ "$CREATE_RC" -eq 0 ]; then
-      NEW_RT=$("$VENV_PY" -c '
+      NEW_RT=$(printf '%s' "$CREATE_OUT" | "$VENV_PY" -c '
 import json, sys
 try:
-    d = json.loads(sys.argv[1]) or {}
+    d = json.loads(sys.stdin.read()) or {}
     print(d.get("name", ""))
 except Exception:
     print("")
-' "$CREATE_OUT")
+')
       if [ -n "$NEW_RT" ] && [[ "$NEW_RT" == runtimes/* ]]; then
         RUNTIME_NAME="$NEW_RT"
         CREATED_BY_SELF=1
@@ -1137,6 +1418,7 @@ except Exception:
       else
         PENDING_REQ_ID=""
         rm -f "$INFLIGHT_FILE"
+        trap '_on_term' SIGTERM SIGINT
         log "attempt=${ATTEMPT} create_runtime rc=0 but no runtime name returned; retrying in ${INTERVAL}s"
       fi
     else
@@ -1167,6 +1449,7 @@ except Exception:
   fi
 
   if [ -n "$RUNTIME_NAME" ]; then
+    trap '' SIGTERM SIGINT
     if [ -n "$RACE_ID" ]; then
       RACE_LOCK="$KA/state/races/${RACE_ID}.lock"
       RACE_WIN_FILE="$KA/state/races/${RACE_ID}.winner"
@@ -1182,6 +1465,7 @@ except Exception:
           exec 8>&-
           RUNTIME_NAME=""
           CREATED_BY_SELF=0
+          trap '_on_term' SIGTERM SIGINT
           interruptible_sleep 1
           continue
         fi
@@ -1229,26 +1513,40 @@ except Exception:
             spawn_peer_late_reaper "$PEER" "$PEER_INF"
           fi
         done
+        trap '_on_term' SIGTERM SIGINT
         break
       else
         if [ "$CREATED_BY_SELF" -eq 1 ]; then
           SELF_DEL_FLAG="$KA/state/$SLOT/race-self-deleting"
           touch "$SELF_DEL_FLAG"
-          trap '' SIGTERM SIGINT
           rm -f "$KA/bound/$SLOT"
           flock -u 8
           exec 8>&-
           log "race tie-break lost (winner=${CUR_WIN}); deleting redundant runtime ${RUNTIME_NAME}"
-          if ! is_protected_by_other_slot "$RUNTIME_NAME"; then
+          _del_ok=0
+          if is_protected_by_other_slot "$RUNTIME_NAME"; then
+            _del_ok=1
+          else
             for _try in 1 2; do
-              if timeout 10 "$MCP_ACCT" "$ACCT" delete_runtime "{\"name\":\"${RUNTIME_NAME}\"}" >/dev/null 2>&1; then
+              if timeout 30 "$MCP_ACCT" "$ACCT" delete_runtime "{\"name\":\"${RUNTIME_NAME}\"}" >/dev/null 2>&1; then
                 log "redundant runtime ${RUNTIME_NAME} deleted (attempt=${_try})"
+                _del_ok=1
                 break
               fi
               [ "$_try" -lt 2 ] && sleep 1
             done
           fi
-          rm -f "$INFLIGHT_FILE" "$KA/want/$SLOT" "$KA/bound/$SLOT" "$SELF_DEL_FLAG"
+          if [ "$_del_ok" -eq 1 ]; then
+            rm -f "$INFLIGHT_FILE" "$KA/want/$SLOT" "$KA/bound/$SLOT" "$SELF_DEL_FLAG"
+          else
+            rm -f "$KA/want/$SLOT" "$KA/bound/$SLOT" "$SELF_DEL_FLAG"
+            SELF_INF=""
+            if [ -f "$INFLIGHT_FILE" ]; then
+              SELF_INF=$(tr -d '\r' < "$INFLIGHT_FILE" | head -n1 | sed -E 's/^[[:space:]]+//;s/[[:space:]]+$//')
+            fi
+            log "WARN: failed to delete redundant runtime ${RUNTIME_NAME}; keeping create-inflight and spawning late reaper"
+            [ -n "$SELF_INF" ] && spawn_peer_late_reaper "$SLOT" "$SELF_INF"
+          fi
         else
           rm -f "$KA/bound/$SLOT"
           flock -u 8
@@ -1263,9 +1561,11 @@ except Exception:
       if ! arm_slot_keepalive; then
         RUNTIME_NAME=""
         CREATED_BY_SELF=0
+        trap '_on_term' SIGTERM SIGINT
         interruptible_sleep 1
         continue
       fi
+      trap '_on_term' SIGTERM SIGINT
       break
     fi
   fi
@@ -1285,7 +1585,7 @@ fi
 update_task_json "$SLOT" "deploying" "$RUNTIME_NAME"
 notify_tg "✅ [${SLOT}] 抢到 Colab ${SPEC_LABEL}（${ACCT} · ${TIER} · :${LOCAL_PORT}），已接入保活并开始自动部署：${RUNTIME_NAME}"
 
-guard_existing_service
+check_race_lost_or_stop
 log "starting auto-deploy on ${RUNTIME_NAME} (account=${ACCT}, slot=${SLOT}, spec=${SPEC_LABEL}, port=${LOCAL_PORT})"
 mapfile -t _DEPLOY_ENV_JSON < <("$VENV_PY" - "$KA" "$PROFILE_ID" "$SPEC_ID" <<'PY' 2>/dev/null || true
 import json, pathlib, sys
@@ -1318,16 +1618,26 @@ _EXTRA_DEPLOY_ARGS=()
 if grep -q "KESTREL_SUPPORTS_DEPLOY_PHASES" "$DEPLOY_PY" 2>/dev/null; then
   _EXTRA_DEPLOY_ARGS=(--profile "$PROFILE_ID" --phase full)
 fi
-if "$VENV_PY" "$DEPLOY_PY" "$RUNTIME_NAME" --account "$ACCT" --slot "$SLOT" --spec-label "$SPEC_LABEL" --local-port "$LOCAL_PORT" --log-file "$LOG" "${_EXTRA_DEPLOY_ARGS[@]}"; then
-  update_task_json "$SLOT" "online" "$RUNTIME_NAME"
+"$VENV_PY" "$DEPLOY_PY" "$RUNTIME_NAME" --account "$ACCT" --slot "$SLOT" --spec-label "$SPEC_LABEL" --local-port "$LOCAL_PORT" --log-file "$LOG" "${_EXTRA_DEPLOY_ARGS[@]}" &
+CHILD_PID=$!
+DEPLOY_RC=0
+wait "$CHILD_PID" || DEPLOY_RC=$?
+CHILD_PID=""
+if [ "$DEPLOY_RC" -eq 0 ]; then
+  if [ -f "$KA/want/$SLOT" ]; then
+    update_task_json "$SLOT" "online" "$RUNTIME_NAME"
+  fi
   log "deployment completed and verified; sniper exiting cleanly (keepalive held by ${KEEPALIVE_UNIT})"
   exit 0
 else
-  DEPLOY_RC=$?
-  update_task_json "$SLOT" "deploy_failed" "$RUNTIME_NAME" "rc=${DEPLOY_RC}"
-  log "ERROR: deployment script failed (rc=${DEPLOY_RC})"
-  LAST_ERR=$(tail -n 5 "$LOG" 2>/dev/null || true)
-  LAST_ERR=$(sanitize_one_line "$LAST_ERR" | tail -c 220)
-  notify_tg "❌ [${SLOT}] ${PROFILE_ID} (${TIER} · ${SPEC_LABEL} · :${LOCAL_PORT}) 自动部署失败 (rc=${DEPLOY_RC})：${LAST_ERR:-see $(basename "$LOG")}"
+  if [ -f "$KA/want/$SLOT" ]; then
+    update_task_json "$SLOT" "deploy_failed" "$RUNTIME_NAME" "rc=${DEPLOY_RC}"
+    log "ERROR: deployment script failed (rc=${DEPLOY_RC})"
+    LAST_ERR=$(tail -n 5 "$LOG" 2>/dev/null || true)
+    LAST_ERR=$(sanitize_one_line "$LAST_ERR" 220)
+    notify_tg "❌ [${SLOT}] ${PROFILE_ID} (${TIER} · ${SPEC_LABEL} · :${LOCAL_PORT}) 自动部署失败 (rc=${DEPLOY_RC})：${LAST_ERR:-see $(basename "$LOG")}"
+  else
+    log "deployment exited after want/${SLOT} cleared (rc=${DEPLOY_RC})"
+  fi
   exit "$DEPLOY_RC"
 fi

@@ -20,7 +20,10 @@ ALLOWED_SPEC_KEYS = {"label", "short_label", "variant", "accelerator", "shape", 
 HR_RE = re.compile(r"^\s*---\s*$")
 BAD_DASH_RE = re.compile(r"[—–]|——")
 CJK_LATIN_MISSING_SPACE_RE = re.compile(r"([\u4e00-\u9fff])([A-Za-z0-9])|([A-Za-z0-9])([\u4e00-\u9fff])")
-INLINE_STRIP_RE = re.compile(r"`[^`]*`|\[[^\]]*\]\([^)]*\)|<[^>]+>|https?://\S+")
+FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
+MD_LINK_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+INLINE_CODE_HTML_URL_RE = re.compile(r"`[^`]*`|<[^>]+>|https?://\S+")
 
 BANNED_ZH_JARGON = (
     "门控",
@@ -58,14 +61,35 @@ BANNED_INTERNAL_TRIVIA = (
 
 def _strip_fenced_blocks(lines: list[str]) -> list[tuple[int, str]]:
     out: list[tuple[int, str]] = []
-    in_fence = False
+    fence_char = ""
+    fence_len = 0
     for idx, line in enumerate(lines, start=1):
-        if line.strip().startswith("```"):
-            in_fence = not in_fence
-            continue
-        if not in_fence:
+        if not fence_char:
+            m = FENCE_OPEN_RE.match(line)
+            if m:
+                tok = m.group(1)
+                fence_char = tok[0]
+                fence_len = len(tok)
+                continue
             out.append((idx, line))
+        else:
+            stripped = line.strip()
+            if len(stripped) >= fence_len and set(stripped) == {fence_char}:
+                fence_char = ""
+                fence_len = 0
     return out
+
+
+def _strip_inline_non_prose(line: str) -> str:
+    without_imgs = MD_IMAGE_RE.sub(" ", line)
+    unwrapped_links = MD_LINK_RE.sub(r"\1", without_imgs)
+    return INLINE_CODE_HTML_URL_RE.sub(" ", unwrapped_links)
+
+
+def _has_bot_command_token(text: str, cmd_name: str) -> bool:
+    clean = cmd_name.lstrip("/")
+    pat = re.compile(r"(?<![A-Za-z0-9_/:.-])/" + re.escape(clean) + r"(?![A-Za-z0-9_./-])")
+    return bool(pat.search(text))
 
 
 def check_svg_assets(errors: list[str]) -> None:
@@ -108,25 +132,7 @@ def check_profiles_example(errors: list[str]) -> dict:
     return raw
 
 
-def check_readme(filename: str, is_zh: bool, errors: list[str]) -> None:
-    p = REPO_ROOT / filename
-    if not p.is_file():
-        errors.append(f"missing {filename}")
-        return
-    text = p.read_text(encoding="utf-8")
-    lines = text.splitlines()
-    if not (150 <= len(lines) <= 235):
-        errors.append(f"{filename}: line count {len(lines)} outside target range [150, 235]")
-
-    if "<picture>" not in text or "assets/hero-dark.svg" not in text or "assets/hero-light.svg" not in text:
-        errors.append(f"{filename}: missing <picture> dark/light hero banner")
-    if 'src="assets/hero-light.svg" width="100%"' not in text:
-        errors.append(f'{filename}: <picture> fallback <img> must use src="assets/hero-light.svg" width="100%"')
-    if "style=flat-square&labelColor=18181b" not in text:
-        errors.append(f"{filename}: badges must use Herdr dark flat-square style (style=flat-square&labelColor=18181b)")
-    if "#gh-dark-mode-only" in text or "#gh-light-mode-only" in text:
-        errors.append(f"{filename}: deprecated #gh-*-mode-only suffix found; use <picture> instead")
-
+def _check_readme_required_tokens(filename: str, text: str, is_zh: bool, errors: list[str]) -> None:
     other_doc = "README.md" if is_zh else "README.zh-CN.md"
     if other_doc not in text:
         errors.append(f"{filename}: missing language link to {other_doc}")
@@ -147,16 +153,15 @@ def check_readme(filename: str, is_zh: bool, errors: list[str]) -> None:
             errors.append(f"{filename}: missing hardware spec `{sid}` in documentation")
 
     for cmd_item in tg_bot.BOT_COMMANDS:
-        cmd = "/" + cmd_item["command"]
-        if cmd not in text:
-            errors.append(f"{filename}: missing bot command {cmd}")
+        cmd_name = cmd_item["command"]
+        if not _has_bot_command_token(text, cmd_name):
+            errors.append(f"{filename}: missing bot command /{cmd_name}")
 
-    prose_lines = _strip_fenced_blocks(lines)
-    prose_joined = "\n".join(line for _, line in prose_lines)
+
+def _check_readme_jargon(filename: str, prose_joined: str, is_zh: bool, errors: list[str]) -> None:
     for trivia in BANNED_INTERNAL_TRIVIA:
         if trivia in prose_joined:
             errors.append(f"{filename}: contains internal trivia token {trivia!r}")
-
     if is_zh:
         for term in BANNED_ZH_JARGON:
             if term in prose_joined:
@@ -167,16 +172,43 @@ def check_readme(filename: str, is_zh: bool, errors: list[str]) -> None:
             if re.search(pat, prose_joined, re.IGNORECASE):
                 errors.append(f"{filename}: contains banned English jargon/AI-slop {term!r}")
 
+
+def _check_readme_prose_lines(filename: str, prose_lines: list[tuple[int, str]], is_zh: bool, errors: list[str]) -> None:
     for lineno, line in prose_lines:
         if HR_RE.match(line):
             errors.append(f"{filename}:{lineno}: horizontal rule '---' is forbidden")
-        if BAD_DASH_RE.search(line):
+        stripped = _strip_inline_non_prose(line)
+        if BAD_DASH_RE.search(stripped):
             errors.append(f"{filename}:{lineno}: em/en dash is forbidden in README prose")
-        stripped = INLINE_STRIP_RE.sub(" ", line)
-        if "！" in stripped or (is_zh and "!" in stripped and not line.lstrip().startswith("![")):
+        if "！" in stripped or (is_zh and "!" in stripped):
             errors.append(f"{filename}:{lineno}: exclamation mark is forbidden in README prose")
         if is_zh and CJK_LATIN_MISSING_SPACE_RE.search(stripped):
             errors.append(f"{filename}:{lineno}: missing space between CJK and Latin/digit: {line.strip()!r}")
+
+
+def check_readme(filename: str, is_zh: bool, errors: list[str]) -> None:
+    p = REPO_ROOT / filename
+    if not p.is_file():
+        errors.append(f"missing {filename}")
+        return
+    text = p.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    if not (150 <= len(lines) <= 235):
+        errors.append(f"{filename}: line count {len(lines)} outside target range [150, 235]")
+    if "<picture>" not in text or "assets/hero-dark.svg" not in text or "assets/hero-light.svg" not in text:
+        errors.append(f"{filename}: missing <picture> dark/light hero banner")
+    if 'src="assets/hero-light.svg" width="100%"' not in text:
+        errors.append(f'{filename}: <picture> fallback <img> must use src="assets/hero-light.svg" width="100%"')
+    if "style=flat-square&labelColor=18181b" not in text:
+        errors.append(f"{filename}: badges must use Herdr dark flat-square style (style=flat-square&labelColor=18181b)")
+    if "#gh-dark-mode-only" in text or "#gh-light-mode-only" in text:
+        errors.append(f"{filename}: deprecated #gh-*-mode-only suffix found; use <picture> instead")
+
+    _check_readme_required_tokens(filename, text, is_zh, errors)
+    prose_lines = _strip_fenced_blocks(lines)
+    prose_joined = "\n".join(line for _, line in prose_lines)
+    _check_readme_jargon(filename, prose_joined, is_zh, errors)
+    _check_readme_prose_lines(filename, prose_lines, is_zh, errors)
 
 
 def main() -> int:
