@@ -2148,14 +2148,14 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             pathlib.Path(fake_colab).write_text(
                 "#!/bin/bash\n"
                 "python3 - \"$@\" <<'PY'\n"
-                "import json, os, sys\n"
-                f"open({cap_env!r}, 'w', encoding='utf-8').write(json.dumps({{\n"
+                "import json, os, pathlib, sys\n"
+                f"pathlib.Path({cap_env!r}).write_text(json.dumps({{\n"
                 "  'argv': sys.argv[1:],\n"
                 "  'backend': os.environ.get('PYTHON_KEYRING_BACKEND', ''),\n"
                 "  'pythonpath': os.environ.get('PYTHONPATH', ''),\n"
                 "  'tok': os.environ.get('COLAB_CLI_TOKEN', ''),\n"
                 "  'home': os.environ.get('HOME', ''),\n"
-                "}))\n"
+                "}), encoding='utf-8')\n"
                 "PY\n",
                 encoding="utf-8",
             )

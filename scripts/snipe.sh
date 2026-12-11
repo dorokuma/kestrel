@@ -448,7 +448,8 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
     data = {}
     if os.path.isfile(t_path):
         try:
-            data = json.loads(open(t_path, "r", encoding="utf-8").read()) or {}
+            with open(t_path, "r", encoding="utf-8") as rf:
+                data = json.load(rf) or {}
         except Exception:
             data = {}
     if not data:
@@ -595,8 +596,9 @@ with open(os.path.join(st_dir, "bound_claim.lock"), "a+", encoding="utf-8") as l
             if fn == my_slot or fn.startswith("."):
                 continue
             try:
-                if open(os.path.join(b_dir, fn), "r", encoding="utf-8").read().strip() == target:
-                    sys.exit(0)
+                with open(os.path.join(b_dir, fn), "r", encoding="utf-8") as bf:
+                    if bf.read().strip() == target:
+                        sys.exit(0)
             except OSError:
                 sys.exit(0)
 sys.exit(1)
@@ -608,7 +610,7 @@ spawn_peer_late_reaper() {
   [ -n "$peer" ] && [ -n "$exp_inf" ] || return 0
   local reaper_py
   reaper_py=$(cat <<'RPY'
-import errno, fcntl, json, os, subprocess, sys, time
+import errno, fcntl, json, os, pathlib, subprocess, sys, time
 ka, mcp_bin, peer, exp_inf, delays_raw, dis_sys = sys.argv[1:7]
 sys_scope = (sys.argv[7] if len(sys.argv) > 7 else os.environ.get("KESTREL_RESOLVED_SYSTEMD_SCOPE", "system")).strip().lower()
 inf_p = os.path.join(ka, "state", peer, "create-inflight")
@@ -617,15 +619,15 @@ stopped_st = {"inactive", "failed", "not-found", "none", "unknown", ""}
 def read_peer_acct():
     ap = os.path.join(ka, "state", peer, "account")
     if os.path.isfile(ap):
-        return open(ap, "r", encoding="utf-8").read().strip()
+        return pathlib.Path(ap).read_text(encoding="utf-8").strip()
     tp = os.path.join(ka, "state", "tasks", f"{peer}.json")
     if os.path.isfile(tp):
-        return str((json.load(open(tp, "r", encoding="utf-8")) or {}).get("account") or "").strip()
+        return str((json.loads(pathlib.Path(tp).read_text(encoding="utf-8")) or {}).get("account") or "").strip()
     if len(exp_inf.split()) >= 2: return exp_inf.split()[1]
     pf = os.path.join(ka, "profiles.json")
     if os.path.isfile(pf):
         try:
-            ac = (json.load(open(pf, "r", encoding="utf-8")) or {}).get("accounts") or {}
+            ac = (json.loads(pathlib.Path(pf).read_text(encoding="utf-8")) or {}).get("accounts") or {}
             if isinstance(ac, dict) and ac:
                 import re as _re
                 def _ns(v):
@@ -693,7 +695,7 @@ def snapshot_guard():
                     sib_pf = os.path.join(ka, "state", sib, "sniper.pid")
                     if os.path.isfile(sib_pf):
                         try:
-                            os.kill(int(open(sib_pf, "r", encoding="utf-8").read().strip()), 0)
+                            os.kill(int(pathlib.Path(sib_pf).read_text(encoding="utf-8").strip()), 0)
                             return "defer", set()
                         except Exception:
                             pass
@@ -719,7 +721,7 @@ def snapshot_guard():
                 sib_inf = os.path.join(st_dir, fn, "create-inflight")
                 if os.path.isfile(sib_inf) and not os.path.isfile(os.path.join(ka, "bound", fn)):
                     try:
-                        parts = open(sib_inf, "r", encoding="utf-8").read().strip().split()
+                        parts = pathlib.Path(sib_inf).read_text(encoding="utf-8").strip().split()
                         if len(parts) >= 2 and parts[1] == p_acct and (time.time() - float(parts[0])) <= 210:
                             return "defer", set()
                     except Exception:
@@ -752,11 +754,11 @@ for d_str in delays_raw.split():
             if dp.returncode != 0: all_ok = False
         if not deferred and all_ok:
             try:
-                if open(inf_p, "r", encoding="utf-8").read().strip() == exp_inf: os.unlink(inf_p)
+                if pathlib.Path(inf_p).read_text(encoding="utf-8").strip() == exp_inf: os.unlink(inf_p)
             except OSError: pass
             sys.exit(0)
 try:
-    if os.path.isfile(inf_p) and open(inf_p, "r", encoding="utf-8").read().strip() == exp_inf: os.unlink(inf_p)
+    if os.path.isfile(inf_p) and pathlib.Path(inf_p).read_text(encoding="utf-8").strip() == exp_inf: os.unlink(inf_p)
 except OSError: pass
 RPY
 )
@@ -793,7 +795,8 @@ lock_p = os.path.join(ka, "state", "tasks.lock")
 with open(lock_p, "a+", encoding="utf-8") as lf:
     fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
     try:
-        data = json.loads(open(t_path, "r", encoding="utf-8").read()) or {}
+        with open(t_path, "r", encoding="utf-8") as rf:
+            data = json.load(rf) or {}
     except Exception:
         sys.exit(0)
     data["status"] = "stopped"
@@ -864,7 +867,7 @@ while true; do
   fi
 
   PARSED_LIST=$("$VENV_PY" - "$KA" "$SLOT" "$LIST_OUT" "$VARIANT" "$GPU" "$SHAPE" "$ACCT" <<'PY' 2>&1
-import errno, fcntl, json, os, subprocess, sys, time
+import errno, fcntl, json, os, re, subprocess, sys, time
 ka, my_slot, list_raw, t_var, t_gpu, t_shp, my_acct = sys.argv[1:8]
 try:
     data = json.loads(list_raw) or {}
@@ -912,7 +915,8 @@ try:
                 if not fn.endswith(".json") or fn.startswith("."):
                     continue
                 try:
-                    td = json.load(open(os.path.join(t_dir, fn), "r", encoding="utf-8")) or {}
+                    with open(os.path.join(t_dir, fn), "r", encoding="utf-8") as tf:
+                        td = json.load(tf) or {}
                 except Exception:
                     td = {}
                 if isinstance(td, dict):
@@ -940,7 +944,8 @@ try:
                 pf = os.path.join(ka, "profiles.json")
                 if os.path.isfile(pf):
                     try:
-                        ac_m = (json.load(open(pf, "r", encoding="utf-8")) or {}).get("accounts") or {}
+                        with open(pf, "r", encoding="utf-8") as pff:
+                            ac_m = (json.load(pff) or {}).get("accounts") or {}
                         if isinstance(ac_m, dict) and ac_m:
                             def _ns2(v):
                                 x = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9-]+", "-", str(v or "").strip().lower())).strip("-")

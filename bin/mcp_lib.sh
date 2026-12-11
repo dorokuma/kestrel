@@ -117,10 +117,11 @@ mcp_exec() {
   errf=$(mktemp /tmp/kestrel_mcp_exec_err.XXXX)
   cat > "$code_file"
   "$MCP_PY" - "$session" "$code_file" "$args_file" <<'PYEOF'
-import json, sys, uuid
+import json, pathlib, sys, uuid
 session, code_file, args_file = sys.argv[1], sys.argv[2], sys.argv[3]
-code = open(code_file, encoding="utf-8").read()
-json.dump({"session": session, "code": code, "executionId": str(uuid.uuid4())}, open(args_file, "w", encoding="utf-8"))
+code = pathlib.Path(code_file).read_text(encoding="utf-8")
+with open(args_file, "w", encoding="utf-8") as af:
+    json.dump({"session": session, "code": code, "executionId": str(uuid.uuid4())}, af)
 PYEOF
   local args out rc
   args=$(cat "$args_file")

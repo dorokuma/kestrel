@@ -110,9 +110,9 @@ load_base_machines(){
   if [ -f "$KA/profiles.json" ]; then
     local dyn
     dyn=$(python3 -c '
-import json, os, re, sys
+import json, os, pathlib, re, sys
 p_path, ka = sys.argv[1], sys.argv[2]
-raw = json.load(open(p_path, encoding="utf-8")) or {}
+raw = json.loads(pathlib.Path(p_path).read_text(encoding="utf-8")) or {}
 accts = raw.get("accounts")
 id_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 def norm_slot(v, p="s-"):
@@ -159,12 +159,12 @@ acct_of(){
     st_a=$(tr -d '[:space:]' < "$KA/state/$s/account" 2>/dev/null || true)
   fi
   if [ -z "$st_a" ] && [ -f "$KA/state/tasks/$s.json" ]; then
-    st_a=$(python3 -c 'import json,sys; print(str((json.load(open(sys.argv[1],encoding="utf-8")) or {}).get("account") or "").strip())' "$KA/state/tasks/$s.json" 2>/dev/null || true)
+    st_a=$(python3 -c 'import json,pathlib,sys; print(str((json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}).get("account") or "").strip())' "$KA/state/tasks/$s.json" 2>/dev/null || true)
   fi
   if [ -f "$KA/profiles.json" ]; then
     res=$(python3 -c '
-import json, re, sys
-raw = json.load(open(sys.argv[1], encoding="utf-8")) or {}
+import json, pathlib, re, sys
+raw = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}
 s, st_a = sys.argv[2], sys.argv[3]
 id_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 def norm_slot(v, p="s-"):
@@ -213,8 +213,8 @@ project_of(){
   local a="$1" res=""
   if [ -f "$KA/profiles.json" ]; then
     res=$(python3 -c '
-import json, sys
-raw = json.load(open(sys.argv[1], encoding="utf-8")) or {}
+import json, pathlib, sys
+raw = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}
 accts = raw.get("accounts")
 if isinstance(accts, dict) and accts:
     qp = str((accts.get(sys.argv[2]) or {}).get("quota_project") or "").strip()
@@ -239,8 +239,8 @@ token_file_of(){
   is_valid_acct_name "$a" || { echo ""; return 1; }
   if [ -f "$KA/profiles.json" ]; then
     res=$(python3 -c '
-import json, os, sys
-raw = json.load(open(sys.argv[1], encoding="utf-8")) or {}
+import json, os, pathlib, sys
+raw = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}
 accts = raw.get("accounts")
 if isinstance(accts, dict) and isinstance(accts.get(sys.argv[2]), dict):
     tf = str(accts[sys.argv[2]].get("token_file") or "").strip()
@@ -475,7 +475,8 @@ os.makedirs(os.path.dirname(lock_p), exist_ok=True)
 with open(lock_p, "a+", encoding="utf-8") as lf:
     fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
     if os.path.isfile(t_path):
-        data = json.load(open(t_path, "r", encoding="utf-8")) or {}
+        with open(t_path, "r", encoding="utf-8") as rf:
+            data = json.load(rf) or {}
         if isinstance(data, dict):
             data["status"] = "stopped"
             data["last_error"] = "protective_stop_low_cu"
@@ -581,7 +582,8 @@ fails, win, now = int(fails_s), int(win_s), int(time.time())
 prev = {}
 if os.path.isfile(alert_p):
     try:
-        prev = json.load(open(alert_p, "r", encoding="utf-8")) or {}
+        with open(alert_p, "r", encoding="utf-8") as rf:
+            prev = json.load(rf) or {}
     except Exception:
         prev = {}
 first_ts = int(prev.get("first_ts") or now)
@@ -728,8 +730,8 @@ tier_of(){
   is_valid_acct_name "$a" || return 0
   if [ -f "$KA/profiles.json" ]; then
     python3 -c '
-import json, sys
-raw = json.load(open(sys.argv[1], encoding="utf-8")) or {}
+import json, pathlib, sys
+raw = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}
 ac = raw.get("accounts")
 if isinstance(ac, dict) and isinstance(ac.get(sys.argv[2]), dict):
     print(str(ac[sys.argv[2]].get("tier") or "").strip())
@@ -833,7 +835,7 @@ while true; do
   _ACCT_ARR=()
   _CFG_ARR=()
   if [ -f "$KA/profiles.json" ]; then
-    mapfile -t _CFG_ARR < <(python3 -c 'import json,sys; ac=(json.load(open(sys.argv[1],encoding="utf-8")) or {}).get("accounts"); [print(str(k).strip()) for k,v in (ac.items() if isinstance(ac,dict) else ()) if isinstance(v,dict)]' "$KA/profiles.json" 2>/dev/null || true)
+    mapfile -t _CFG_ARR < <(python3 -c 'import json,pathlib,sys; ac=(json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}).get("accounts"); [print(str(k).strip()) for k,v in (ac.items() if isinstance(ac,dict) else ()) if isinstance(v,dict)]' "$KA/profiles.json" 2>/dev/null || true)
   fi
   for _ca in "${_CFG_ARR[@]}"; do
     if is_valid_acct_name "$_ca" && [ -z "${_SEEN_ACCTS[$_ca]:-}" ]; then
