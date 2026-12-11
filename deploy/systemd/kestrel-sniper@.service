@@ -1,0 +1,19 @@
+[Unit]
+Description=Kestrel Google Colab Runtime Sniper (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=@KESTREL_HOME@
+Environment="KESTREL_HOME=@KESTREL_HOME@"
+EnvironmentFile=-@KESTREL_HOME@/.env
+ExecStart="@KESTREL_HOME@/scripts/snipe.sh" --slot %i
+KillMode=process
+Restart=on-failure
+RestartSec=15
+RestartPreventExitStatus=75
+
+[Install]
+WantedBy=multi-user.target

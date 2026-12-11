@@ -1,0 +1,17 @@
+[Unit]
+Description=Kestrel Telegram Control Console Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+WorkingDirectory=@KESTREL_HOME@
+Environment="KESTREL_HOME=@KESTREL_HOME@"
+EnvironmentFile=-@KESTREL_HOME@/.env
+ExecStart="@KESTREL_PYTHON@" "@KESTREL_HOME@/scripts/tg_bot.py"
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
