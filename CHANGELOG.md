@@ -4,6 +4,11 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.3] - 2026-12-11
+
+### Fixed
+- Eliminated a pre-`execve` `/proc/<pid>/cmdline` race and process-group split in `scripts/tg_bot.py` (`_start_local_sniper_fallback` / `_stop_local_sniper_fallback`) where asynchronous `setsid` shell wrappers returned a forked PID before `execve` populated the `--slot` argument vector (`os.posix_spawn` under single-core contention); local sniper fallback launches now spawn `["bash", snipe_sh, "--slot", slot]` directly (`proc.pid == $$ == PGID`) under per-slot lock serialization with post-spawn `execve` `/proc/<pid>/cmdline` visibility confirmation, tracked-process lookup precedence, match-guarded atomic PID-file cleanup across `keepalive.sh` and `scripts/snipe.sh`, and full-PGID liveness polling with `SIGKILL` escalation.
+
 ## [0.2.2] - 2026-12-11
 
 ### Fixed

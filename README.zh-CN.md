@@ -11,7 +11,7 @@
     <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-0f766e?style=flat-square&labelColor=18181b"></a>
     <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-2563eb?style=flat-square&labelColor=18181b">
     <img alt="Transport: Colab MCP" src="https://img.shields.io/badge/Transport-Colab_MCP-0284c7?style=flat-square&labelColor=18181b">
-    <img alt="Release: v0.2.2" src="https://img.shields.io/badge/Release-v0.2.2-10b981?style=flat-square&labelColor=18181b">
+    <img alt="Release: v0.2.3" src="https://img.shields.io/badge/Release-v0.2.3-10b981?style=flat-square&labelColor=18181b">
   </p>
 
   <p><a href="README.md">English</a> | 简体中文</p>

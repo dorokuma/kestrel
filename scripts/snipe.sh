@@ -448,9 +448,16 @@ fi
 
 mkdir -p "$KA/logs" "$KA/bound" "$KA/want" "$KA/state/$SLOT" "$KA/state/tasks" "$KA/state/races"
 printf "%s\n" "$ACCT" > "$KA/state/$SLOT/account"
-if [ ! -f "$KA/state/$SLOT/sniper.pid" ]; then
-  printf "%s\n" "$$" > "$KA/state/$SLOT/sniper.pid"
-fi
+_sync_own_sniper_pid() {
+  local _spf="$KA/state/$SLOT/sniper.pid" _cur=""
+  if [ -f "$_spf" ]; then
+    _cur=$(tr -d '[:space:]' < "$_spf" 2>/dev/null || true)
+  fi
+  if [ -z "$_cur" ] || [ "$_cur" = "$$" ] || ! kill -0 "$_cur" 2>/dev/null; then
+    printf "%s\n" "$$" > "$KA/state/$SLOT/.sniper.pid.$$" && mv -f "$KA/state/$SLOT/.sniper.pid.$$" "$_spf"
+  fi
+}
+_sync_own_sniper_pid
 INFLIGHT_FILE="$KA/state/$SLOT/create-inflight"
 CHILD_PID=""
 IN_CREATE_RPC=0
@@ -542,20 +549,16 @@ PY
 }
 
 _cleanup_sniper_ephemeral() {
-  local force_pid="${1:-0}"
   [ -n "${LIST_TMP:-}" ] && rm -f "$LIST_TMP"
   [ -n "${CREATE_TMP:-}" ] && rm -f "$CREATE_TMP"
   [ -n "${INFLIGHT_TMP:-}" ] && rm -f "$INFLIGHT_TMP"
+  rm -f "$KA/state/$SLOT/.sniper.pid.$$"
   local _spid_f="$KA/state/$SLOT/sniper.pid"
   if [ -f "$_spid_f" ]; then
-    if [ "$force_pid" -eq 1 ]; then
+    local _rec_pid
+    _rec_pid=$(tr -d '[:space:]' < "$_spid_f" 2>/dev/null || true)
+    if [ -z "$_rec_pid" ] || [ "$_rec_pid" = "$$" ] || ! kill -0 "$_rec_pid" 2>/dev/null; then
       rm -f "$_spid_f"
-    else
-      local _rec_pid
-      _rec_pid=$(tr -d '[:space:]' < "$_spid_f" 2>/dev/null || true)
-      if [ -z "$_rec_pid" ] || [ "$_rec_pid" = "$$" ] || ! kill -0 "$_rec_pid" 2>/dev/null; then
-        rm -f "$_spid_f"
-      fi
     fi
   fi
 }

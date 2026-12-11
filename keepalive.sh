@@ -363,7 +363,7 @@ if ! flock -n 9; then
 fi
 KA_TMP=$(mktemp /tmp/kestrel_ka_code.XXXXXX.py)
 OUT=$(mktemp /tmp/kestrel_ka_out.XXXXXX)
-cleanup(){ rm -f "$OUT" "$OUT.s" "$KA_TMP"; [ "$(cat "$PID" 2>/dev/null)" = "$$" ] && rm -f "$PID"; }
+cleanup(){ rm -f "$OUT" "$OUT.s" "$KA_TMP" "$PID.$$"; [ "$(cat "$PID" 2>/dev/null)" = "$$" ] && rm -f "$PID"; }
 cpid=""; trap cleanup EXIT; trap 'log "keepalive stopped by signal"; [ -n "$cpid" ] && { pkill -TERM -P "$cpid" 2>/dev/null || true; kill -TERM "$cpid" 2>/dev/null || true; }; exit 0' TERM INT HUP
 log(){
   local line; line="$(date '+%F %T') $*"
@@ -559,7 +559,7 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
 PY
 }
 
-echo $$ > "$PID"; last_loop=$(date +%s)
+echo $$ > "$PID.$$" && mv -f "$PID.$$" "$PID"; last_loop=$(date +%s)
 log "keepalive start pid $$ machines=[$MACHINES] interval ${INT}s gen=$MY_GEN transport=mcp cu_min=$CU_MIN"
 
 is_auth_err(){

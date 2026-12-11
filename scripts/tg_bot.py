@@ -142,6 +142,15 @@ _INFLIGHT_REAPERS_LOCK = threading.Lock()
 _ACTIVE_INFLIGHT_REAPERS: dict[str, str] = {}
 _ACTIVE_SWAP_PROCS_LOCK = threading.Lock()
 _ACTIVE_SWAP_PROCS: dict[str, subprocess.Popen] = {}
+_ACTIVE_SNIPER_PROCS_LOCK = threading.Lock()
+_ACTIVE_SNIPER_PROCS: dict[str, subprocess.Popen] = {}
+_SNIPER_SLOT_LOCKS_GUARD = threading.Lock()
+_SNIPER_SLOT_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_sniper_slot_lock(slot: str) -> threading.Lock:
+    with _SNIPER_SLOT_LOCKS_GUARD:
+        return _SNIPER_SLOT_LOCKS.setdefault(slot, threading.Lock())
 _THREAD_HTTP_LOCAL = threading.local()
 _THREAD_HTTP_SESSIONS_LOCK = threading.Lock()
 _THREAD_HTTP_SESSIONS: list[requests.Session] = []
@@ -1278,36 +1287,85 @@ def _is_verified_keepalive_pid(pid: int) -> bool:
     return bool(parts and any(os.path.basename(p) == "keepalive.sh" for p in parts))
 
 
+def _read_pid_raw_and_tokens(pid_file: str) -> tuple[str, list[str]]:
+    for attempt in range(2):
+        raw = _read_text_file(pid_file).strip()
+        toks = raw.split()
+        if toks or attempt == 1:
+            return raw, toks
+        time.sleep(0.01)
+    return "", []
+
+
+def _remove_pid_file_if_matches_raw(pid_file: str, expected_raw: str) -> None:
+    if not pid_file or not os.path.isfile(pid_file):
+        return
+    try:
+        cur_raw = _read_text_file(pid_file).strip()
+    except OSError:
+        return
+    if cur_raw == expected_raw:
+        remove_file_if_exists(pid_file)
+
+
+def _remove_pid_file_if_matches(pid_file: str, expected_pid: int) -> None:
+    if expected_pid <= 1 or not pid_file or not os.path.isfile(pid_file):
+        return
+    try:
+        toks = _read_text_file(pid_file).strip().split()
+        cur = int(toks[0]) if toks else 0
+    except (OSError, ValueError):
+        return
+    if cur == expected_pid:
+        remove_file_if_exists(pid_file)
+
+
 def _read_live_local_pid(pid_file: str) -> int:
     if not pid_file or not os.path.isfile(pid_file):
         return 0
+    raw_seen = ""
+    pid = 0
     try:
-        toks = _read_text_file(pid_file).strip().split()
+        raw_seen, toks = _read_pid_raw_and_tokens(pid_file)
         pid = int(toks[0]) if toks else 0
         if pid <= 1:
-            remove_file_if_exists(pid_file)
+            _remove_pid_file_if_matches_raw(pid_file, raw_seen)
             return 0
         os.kill(pid, 0)
-    except (ValueError, ProcessLookupError):
-        remove_file_if_exists(pid_file)
+    except ValueError:
+        _remove_pid_file_if_matches_raw(pid_file, raw_seen)
+        return 0
+    except ProcessLookupError:
+        _remove_pid_file_if_matches(pid_file, pid)
         return 0
     except OSError:
         return 0
     if not _is_proc_non_zombie(pid):
-        remove_file_if_exists(pid_file)
+        _remove_pid_file_if_matches(pid_file, pid)
         return 0
     return pid
+
+
+def _get_live_tracked_sniper_pid(slot: str) -> int:
+    with _ACTIVE_SNIPER_PROCS_LOCK:
+        tracked = _ACTIVE_SNIPER_PROCS.get(slot)
+    if tracked is not None and tracked.poll() is None and tracked.pid > 1:
+        return tracked.pid
+    return 0
 
 
 def _read_verified_sniper_pid(slot: str) -> int:
     if not slot or not SAFE_ID_RE.match(slot):
         return 0
+    tracked_pid = _get_live_tracked_sniper_pid(slot)
+    if tracked_pid > 1:
+        return tracked_pid
     pid_file = f"{KA_DIR}/state/{slot}/sniper.pid"
     pid = _read_live_local_pid(pid_file)
     if pid > 1 and _is_verified_sniper_pid(pid, slot):
         return pid
     if pid > 1:
-        remove_file_if_exists(pid_file)
+        _remove_pid_file_if_matches(pid_file, pid)
     return 0
 
 
@@ -1317,7 +1375,7 @@ def _read_verified_keepalive_pid() -> int:
         if pid > 1 and _is_verified_keepalive_pid(pid):
             return pid
         if pid > 1:
-            remove_file_if_exists(pid_file)
+            _remove_pid_file_if_matches(pid_file, pid)
     return 0
 
 
@@ -1410,6 +1468,93 @@ def _is_systemd_unavailable_error(rc: int, out: str) -> bool:
     return any(m in low for m in markers)
 
 
+def _resolve_target_pgid(pid: int) -> int:
+    if pid <= 1:
+        return 0
+    try:
+        return os.getpgid(pid)
+    except OSError:
+        return pid
+
+
+def _is_pgid_alive(pgid: int) -> bool:
+    if pgid <= 1 or pgid == os.getpgrp():
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _wait_for_sniper_execve_cmdline(proc: subprocess.Popen, slot: str, timeout: float = 1.0) -> None:
+    deadline = time.monotonic() + timeout
+    while proc.poll() is None and not _is_verified_sniper_pid(proc.pid, slot):
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.002)
+
+
+def _spawn_local_sniper_proc(snipe_sh: str, slot: str, log_p: str, env: dict[str, str]) -> subprocess.Popen:
+    log_fd = os.open(log_p, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        proc = subprocess.Popen(
+            ["bash", snipe_sh, "--slot", slot],
+            cwd=KA_DIR if os.path.isdir(KA_DIR) else None,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=log_fd,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+            close_fds=True,
+        )
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(log_fd)
+    _wait_for_sniper_execve_cmdline(proc, slot)
+    return proc
+
+
+def _has_existing_verified_sniper_locked(slot: str, pid_file: str) -> bool:
+    with _ACTIVE_SNIPER_PROCS_LOCK:
+        tracked = _ACTIVE_SNIPER_PROCS.get(slot)
+    if tracked is not None and tracked.poll() is None and tracked.pid > 1:
+        return True
+    pid = _read_live_local_pid(pid_file)
+    if pid > 1 and _is_verified_sniper_pid(pid, slot):
+        return True
+    if pid > 1:
+        _remove_pid_file_if_matches(pid_file, pid)
+    return False
+
+
+def _start_sniper_reaper_thread(slot: str, pid_file: str, proc: subprocess.Popen) -> None:
+    def _reap() -> None:
+        try:
+            proc.wait()
+        finally:
+            with _ACTIVE_SNIPER_PROCS_LOCK:
+                if _ACTIVE_SNIPER_PROCS.get(slot) is proc:
+                    _ACTIVE_SNIPER_PROCS.pop(slot, None)
+            _remove_pid_file_if_matches(pid_file, proc.pid)
+
+    threading.Thread(target=_reap, name=f"sniper-reap-{slot}-{proc.pid}", daemon=True).start()
+
+
+def _abort_failed_sniper_registration(slot: str, pid_file: str, proc: subprocess.Popen) -> None:
+    with _ACTIVE_SNIPER_PROCS_LOCK:
+        if _ACTIVE_SNIPER_PROCS.get(slot) is proc:
+            _ACTIVE_SNIPER_PROCS.pop(slot, None)
+    _signal_process_tree(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=1.0)
+    _remove_pid_file_if_matches(pid_file, proc.pid)
+
+
 def _start_local_sniper_fallback(slot: str) -> tuple[bool, str]:
     snipe_sh = _resolve_repo_tool(SNIPE_SCRIPT, "scripts/snipe.sh")
     if not os.path.isfile(snipe_sh):
@@ -1417,63 +1562,135 @@ def _start_local_sniper_fallback(slot: str) -> tuple[bool, str]:
     os.makedirs(f"{KA_DIR}/logs", exist_ok=True)
     os.makedirs(f"{KA_DIR}/state/{slot}", exist_ok=True)
     pid_file = f"{KA_DIR}/state/{slot}/sniper.pid"
-    if _read_verified_sniper_pid(slot) > 0:
-        return True, ""
     env = os.environ.copy()
     env["KESTREL_HOME"] = KA_DIR
     env["KA_DIR"] = KA_DIR
     log_p = slot_log_path(slot)
     try:
-        proc = subprocess.run(
-            [
-                "bash",
-                "-c",
-                'setsid bash -c "$4" _ "$1" --slot "$2" >>"$3" 2>&1 </dev/null & echo $!',
-                "_",
-                snipe_sh,
-                slot,
-                log_p,
-                'trap : EXIT; bash "$@"',
-            ],
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=10,
-            check=False,
-        )
-        pid_str = (proc.stdout or "").strip().splitlines()[-1] if (proc.stdout or "").strip() else ""
-        pid = int(pid_str)
-        if proc.returncode != 0 or pid <= 1:
-            return False, (proc.stderr or proc.stdout or f"rc={proc.returncode}").strip()
-        _write_state_atomic(pid_file, f"{pid}\n")
+        with _get_sniper_slot_lock(slot):
+            if _has_existing_verified_sniper_locked(slot, pid_file):
+                return True, ""
+            proc = _spawn_local_sniper_proc(snipe_sh, slot, log_p, env)
+            if proc.pid <= 1:
+                proc.wait()
+                return False, f"invalid pid={proc.pid}"
+            fast_rc = proc.poll()
+            if fast_rc is not None:
+                if fast_rc == 0:
+                    return True, ""
+                tail = "\n".join(read_tail_lines(log_p, 3)).strip()
+                return False, (tail or f"rc={fast_rc}")
+            with _ACTIVE_SNIPER_PROCS_LOCK:
+                _ACTIVE_SNIPER_PROCS[slot] = proc
+            _start_sniper_reaper_thread(slot, pid_file, proc)
+            try:
+                _write_state_atomic(pid_file, str(proc.pid))
+            except BaseException:
+                _abort_failed_sniper_registration(slot, pid_file, proc)
+                raise
         return True, ""
     except Exception as exc:
         return False, f"{type(exc).__name__}: {exc}"
+
+
+def _record_sniper_pid_and_pgid(pid: int, pids: list[int], pgids: set[int], own_pgrp: int) -> None:
+    if pid not in pids:
+        pids.append(pid)
+    pg = _resolve_target_pgid(pid)
+    if pg > 1 and pg != own_pgrp:
+        pgids.add(pg)
+
+
+def _collect_local_sniper_stop_targets(
+    slot: str, pid_file: str
+) -> tuple[list[int], set[int], subprocess.Popen | None]:
+    with _ACTIVE_SNIPER_PROCS_LOCK:
+        tracked = _ACTIVE_SNIPER_PROCS.get(slot)
+    pids: list[int] = []
+    pgids: set[int] = set()
+    own_pgrp = os.getpgrp()
+    if tracked is not None and tracked.poll() is None and tracked.pid > 1:
+        _record_sniper_pid_and_pgid(tracked.pid, pids, pgids, own_pgrp)
+    file_pid = _read_live_local_pid(pid_file)
+    if file_pid > 1:
+        if file_pid in pids or _is_verified_sniper_pid(file_pid, slot):
+            _record_sniper_pid_and_pgid(file_pid, pids, pgids, own_pgrp)
+        else:
+            _remove_pid_file_if_matches(pid_file, file_pid)
+    return pids, pgids, tracked
+
+
+def _signal_sniper_targets(pids: list[int], pgids: set[int], sig: int) -> None:
+    own_pgrp = os.getpgrp()
+    for pg in pgids:
+        if pg > 1 and pg != own_pgrp:
+            with contextlib.suppress(OSError):
+                os.killpg(pg, sig)
+    for pid in pids:
+        _signal_process_tree(pid, sig)
+
+
+def _are_sniper_targets_alive(
+    slot: str, pids: list[int], pgids: set[int], tracked: subprocess.Popen | None
+) -> bool:
+    if tracked is not None:
+        tracked.poll()
+    if any(_is_pgid_alive(pg) for pg in pgids):
+        return True
+    for pid in pids:
+        if tracked is not None and pid == tracked.pid:
+            if tracked.poll() is None:
+                return True
+        elif _is_verified_sniper_pid(pid, slot):
+            return True
+    return False
+
+
+def _retire_stopped_sniper_proc(slot: str, tracked: subprocess.Popen | None) -> None:
+    if tracked is None:
+        return
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        tracked.wait(timeout=1.0)
+    if tracked.poll() is not None:
+        with _ACTIVE_SNIPER_PROCS_LOCK:
+            if _ACTIVE_SNIPER_PROCS.get(slot) is tracked:
+                _ACTIVE_SNIPER_PROCS.pop(slot, None)
+
+
+def _wait_for_sniper_sigterm_grace(
+    slot: str, pids: list[int], pgids: set[int], tracked: subprocess.Popen | None, grace: float = 2.0
+) -> None:
+    deadline = time.monotonic() + grace
+    ticks = 0
+    while time.monotonic() < deadline and _are_sniper_targets_alive(slot, pids, pgids, tracked):
+        time.sleep(0.02)
+        ticks += 1
+        if ticks % 5 == 0:
+            _signal_sniper_targets(pids, pgids, signal.SIGTERM)
+
+
+def _drain_sniper_pgids(pgids: set[int], attempts: int = 50) -> None:
+    for _ in range(attempts):
+        if not any(_is_pgid_alive(pg) for pg in pgids):
+            return
+        time.sleep(0.01)
 
 
 def _stop_local_sniper_fallback(slot: str) -> bool:
     if not slot or not SAFE_ID_RE.match(slot):
         return False
     pid_file = f"{KA_DIR}/state/{slot}/sniper.pid"
-    pid = _read_verified_sniper_pid(slot)
-    if pid <= 1:
-        remove_file_if_exists(pid_file)
+    pids, pgids, tracked = _collect_local_sniper_stop_targets(slot, pid_file)
+    if not pids:
         return False
-    try:
-        os.killpg(pid, signal.SIGTERM)
-    except OSError:
-        with contextlib.suppress(OSError):
-            os.kill(pid, signal.SIGTERM)
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline and _is_verified_sniper_pid(pid, slot):
-        time.sleep(0.05)
-    if _is_verified_sniper_pid(pid, slot):
-        try:
-            os.killpg(pid, signal.SIGKILL)
-        except OSError:
-            with contextlib.suppress(OSError):
-                os.kill(pid, signal.SIGKILL)
-    remove_file_if_exists(pid_file)
+    _signal_sniper_targets(pids, pgids, signal.SIGTERM)
+    _wait_for_sniper_sigterm_grace(slot, pids, pgids, tracked)
+    if _are_sniper_targets_alive(slot, pids, pgids, tracked):
+        _signal_sniper_targets(pids, pgids, signal.SIGKILL)
+    _retire_stopped_sniper_proc(slot, tracked)
+    _drain_sniper_pgids(pgids)
+    for pid in pids:
+        _remove_pid_file_if_matches(pid_file, pid)
     return True
 
 
@@ -5024,10 +5241,25 @@ def _is_verified_slot_hot_swap_pid(pid: int, slot: str) -> bool:
     return any(os.path.basename(p) == "hot_swap.py" for p in parts) and _cmdline_has_slot_arg(parts, slot)
 
 
-def _signal_process_tree(pid: int, sig: int) -> None:
+def _try_killpg(pgid: int, sig: int) -> bool:
     try:
-        os.killpg(pid, sig)
+        os.killpg(pgid, sig)
+        return True
     except OSError:
+        return False
+
+
+def _signal_process_tree(pid: int, sig: int) -> None:
+    if pid <= 1:
+        return
+    own_pgrp = os.getpgrp()
+    pgid = _resolve_target_pgid(pid)
+    sent = False
+    if pgid > 1 and pgid != own_pgrp:
+        sent = _try_killpg(pgid, sig) or sent
+    if pid != pgid and pid != own_pgrp:
+        sent = _try_killpg(pid, sig) or sent
+    if not sent and pid != os.getpid():
         with contextlib.suppress(OSError):
             os.kill(pid, sig)
 

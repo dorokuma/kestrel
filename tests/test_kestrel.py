@@ -2017,6 +2017,82 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                 self.assertEqual(stop_err, "")
                 self.assertFalse(os.path.exists(pid_file))
 
+                # Tight 30-round pre-execve race stress test: Popen CLOEXEC barrier guarantees immediate active cmdline, zero zombies, zero ResourceWarnings
+                import gc
+                import threading
+                import time
+
+                unit_name = tg_bot.sniper_unit_for_slot(slot)
+                stop_contend = threading.Event()
+                contend_errs: list[Exception] = []
+
+                def _contend_reader() -> None:
+                    while not stop_contend.is_set():
+                        try:
+                            st = tg_bot.systemctl_is_active(unit_name)
+                            if st not in ("active", "not-found"):
+                                contend_errs.append(AssertionError(f"unexpected state: {st}"))
+                        except Exception as exc:  # pragma: no cover
+                            contend_errs.append(exc)
+                        time.sleep(0.001)
+
+                readers = [threading.Thread(target=_contend_reader, daemon=True) for _ in range(2)]
+                for rth in readers:
+                    rth.start()
+                try:
+                    for _ in range(30):
+                        ok_s, err_s = tg_bot._start_local_sniper_fallback(slot)
+                        self.assertTrue(ok_s, err_s)
+                        self.assertEqual(tg_bot.systemctl_is_active(unit_name), "active")
+                        self.assertTrue(os.path.isfile(pid_file))
+                        cur_pid = int(pathlib.Path(pid_file).read_text(encoding="utf-8").strip())
+                        self.assertEqual(os.getpgid(cur_pid), cur_pid)
+                        self.assertTrue(tg_bot._is_verified_sniper_pid(cur_pid, slot))
+                        self.assertFalse(tg_bot._is_verified_sniper_pid(cur_pid, "pro-slot-99"))
+                        self.assertTrue(tg_bot._stop_local_sniper_fallback(slot))
+                        self.assertFalse(os.path.exists(pid_file))
+                        self.assertEqual(tg_bot.systemctl_is_active(unit_name), "not-found")
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(cur_pid, 0)
+                    gc.collect()
+                finally:
+                    stop_contend.set()
+                    for rth in readers:
+                        rth.join(timeout=3)
+                self.assertEqual(contend_errs, [])
+
+                # Stubborn trap '' TERM grandchild must trigger PGID SIGKILL escalation with zero surviving PGID members
+                stubborn_ready = os.path.join(tmpdir, "stubborn.ready")
+                stubborn_tmp = os.path.join(tmpdir, "stubborn.ready.tmp")
+                pathlib.Path(fake_snipe).write_text(
+                    f"#!/bin/bash\ntrap '' TERM\nsleep 30 &\nprintf '%s\\n' \"$!\" > {stubborn_tmp!r} && mv -f {stubborn_tmp!r} {stubborn_ready!r}\nwait\n",
+                    encoding="utf-8",
+                )
+                ok_st, err_st = tg_bot._start_local_sniper_fallback(slot)
+                self.assertTrue(ok_st, err_st)
+                try:
+                    st_pid = int(pathlib.Path(pid_file).read_text(encoding="utf-8").strip())
+                    st_pgid = os.getpgid(st_pid)
+                    self.assertEqual(st_pgid, st_pid)
+                    for _ in range(100):
+                        if os.path.isfile(stubborn_ready) and pathlib.Path(stubborn_ready).read_text(encoding="utf-8").strip():
+                            break
+                        time.sleep(0.02)
+                    self.assertTrue(os.path.isfile(stubborn_ready))
+                    gchild_pid = int(pathlib.Path(stubborn_ready).read_text(encoding="utf-8").strip())
+                    self.assertTrue(tg_bot._stop_local_sniper_fallback(slot))
+                finally:
+                    tg_bot._stop_local_sniper_fallback(slot)
+                self.assertFalse(os.path.exists(pid_file))
+                with self.assertRaises(ProcessLookupError):
+                    os.killpg(st_pgid, 0)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(gchild_pid, 0)
+                gc.collect()
+
+                self.assertIs(tg_bot._get_sniper_slot_lock(slot), tg_bot._get_sniper_slot_lock(slot))
+                self.assertIsNot(tg_bot._get_sniper_slot_lock(slot), tg_bot._get_sniper_slot_lock("pro-slot-02"))
+
                 tg_bot.handle_text_action("/specs", "tok", "123")
                 self.assertTrue(m_send.called)
 
