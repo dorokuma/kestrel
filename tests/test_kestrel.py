@@ -230,20 +230,21 @@ class TimelineAndNoiseTest(unittest.TestCase):
     def test_hw_button_added_to_panel_row3(self) -> None:
         panel_markup = tg_bot.build_panel_markup({})
         rows = panel_markup["inline_keyboard"]
-        self.assertEqual(len(rows), 4)
+        self.assertEqual(len(rows), 5)
         self.assertEqual([b["callback_data"] for b in rows[0]], ["launch_menu", "down_menu"])
         self.assertEqual([b["callback_data"] for b in rows[1]], ["refresh", "hw"])
         self.assertEqual(rows[1][1]["text"], "📊 硬件占用 (多卡)")
         self.assertEqual([b["callback_data"] for b in rows[2]], ["logs", "specs"])
         self.assertEqual([b["callback_data"] for b in rows[3]], ["accounts", "profiles"])
         self.assertEqual(rows[3][0]["text"], "👤 默认账号：Pro")
+        self.assertEqual([b["callback_data"] for b in rows[4]], ["sw_menu"])
 
         hw_markup = tg_bot.build_hw_markup()
         hw_texts = [btn["text"] for row in hw_markup["inline_keyboard"] for btn in row]
         self.assertEqual(hw_texts, ["🔄 刷新硬件", "↩️ 返回控制台"])
 
         cmd_names = [c["command"] for c in tg_bot.BOT_COMMANDS]
-        for expected_cmd in ("hw", "account", "race", "spec", "down"):
+        for expected_cmd in ("hw", "account", "race", "spec", "switch", "down"):
             self.assertIn(expected_cmd, cmd_names)
 
     def test_build_hw_text_renders_html_card(self) -> None:
@@ -836,6 +837,8 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
             {"slot": "pro-slot-01", "tier": "Pro", "spec_short": "L4", "local_port": 18090, "state": "online"},
             {"slot": "ultra-slot-04", "tier": "Ultra", "spec_short": "A100-80G", "local_port": 0, "state": "sniping"},
         ]
+        max_slot = "s" * 29 + "-01"
+        max_prof = "p" * 32
         markups = [
             tg_bot.build_panel_markup(prof),
             tg_bot.build_launch_menu_markup(prof),
@@ -847,6 +850,8 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
             tg_bot.build_down_menu_markup(sample_slots),
             tg_bot.build_slot_down_confirm_markup("ultra-slot-04"),
             tg_bot.build_accounts_markup(accts, "primary_pro"),
+            tg_bot.build_swap_slots_markup([*sample_slots, {"slot": max_slot, "tier": "Pro", "spec_short": "L4", "local_port": 18090, "state": "online"}]),
+            tg_bot.build_swap_profiles_markup(max_slot, {max_prof: {"name": "Max-Len-Profile"}}, current_profile_id=max_prof, multi_slot=True),
         ]
         for mk in markups:
             for row in mk["inline_keyboard"]:
@@ -1883,7 +1888,9 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             ["bash", os.path.join(_REPO_ROOT, "scripts", "snipe.sh"), "--help"],
             ["bash", os.path.join(_REPO_ROOT, "scripts", "release-check.sh"), "--help"],
             [sys.executable, os.path.join(_REPO_ROOT, "scripts", "tg_bot.py"), "--help"],
+            [sys.executable, os.path.join(_REPO_ROOT, "scripts", "hot_swap.py"), "--help"],
             [sys.executable, os.path.join(_REPO_ROOT, "examples", "post_boot_hook.py"), "--help"],
+            [sys.executable, os.path.join(_REPO_ROOT, "examples", "llama_swap_hook.py"), "--help"],
             [sys.executable, os.path.join(_REPO_ROOT, "bin", "colab_mcp.py"), "--help"],
             [sys.executable, os.path.join(_REPO_ROOT, "bin", "colab_token.py"), "--help"],
         ]
@@ -3121,6 +3128,357 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             ):
                 ok_panel = tg_bot.build_panel_text(prof_deg)
                 self.assertIn("保活正常", ok_panel)
+
+    def test_hot_swap_three_phase_prepull_cutover_rollback_and_keepalive_port_upgrade(self) -> None:
+        import http.server
+        import socketserver
+        import threading
+        import hot_swap
+
+        health_state = {"code": 200}
+
+        class _HealthHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(int(health_state["code"]))
+                self.end_headers()
+                self.wfile.write(b'{"status":"ok"}')
+
+            def log_message(self, *_a: object) -> None:
+                return
+
+        with socketserver.TCPServer(("127.0.0.1", 0), _HealthHandler) as httpd:
+            ep_port = int(httpd.server_address[1])
+            t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
+            t_srv.start()
+            try:
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01", "state/pro-slot-02"):
+                        os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+                    phase_log = os.path.join(tmpdir, "phases.jsonl")
+                    hook_py = os.path.join(tmpdir, "phase_hook.py")
+                    pathlib.Path(hook_py).write_text(
+                        "#!/usr/bin/env python3\n"
+                        "# KESTREL_SUPPORTS_DEPLOY_PHASES = 1\n"
+                        "import json, os, pathlib, sys\n"
+                        "phase = os.environ.get('KESTREL_DEPLOY_PHASE', '')\n"
+                        "pid = os.environ.get('KESTREL_PROFILE_ID', '')\n"
+                        "rec = {'phase': phase, 'pid': pid, 'sid': os.environ.get('KESTREL_MCP_SESSION_ID', ''), 'argv': sys.argv[1:]}\n"
+                        f"with open({phase_log!r}, 'a', encoding='utf-8') as f: f.write(json.dumps(rec) + '\\n')\n"
+                        "if pid == 'model-bad-prepull' and phase == 'prepull': sys.exit(11)\n"
+                        "if pid == 'model-bad-cutover' and phase == 'cutover': sys.exit(12)\n"
+                        "sys.exit(0)\n",
+                        encoding="utf-8",
+                    )
+                    os.chmod(hook_py, 0o755)
+                    cfg = {
+                        "default": "keepalive-only",
+                        "default_account": "primary_pro",
+                        "default_spec": "l4",
+                        "port_pool": [ep_port],
+                        "accounts": {
+                            "primary_pro": {"tier": "Pro", "slot_prefix": "pro-slot", "slot": "pro-slot-01", "quota_project": "proj-1", "max_slots": 4}
+                        },
+                        "profiles": {
+                            "keepalive-only": {"name": "Keepalive", "deploy_script": ""},
+                            "model-alpha": {"name": "Alpha-LLM", "short_name": "Alpha", "local_port": ep_port, "deploy_script": hook_py, "compatible_specs": ["l4"]},
+                            "model-bad-prepull": {"name": "BadPre", "local_port": ep_port, "deploy_script": hook_py, "compatible_specs": ["l4"]},
+                            "model-bad-cutover": {"name": "BadCut", "local_port": ep_port, "deploy_script": hook_py, "compatible_specs": ["l4"]},
+                        },
+                    }
+                    pathlib.Path(tmpdir, "profiles.json").write_text(json.dumps(cfg), encoding="utf-8")
+                    # Seed keepalive.sh's kernel session file to prove hot_swap NEVER touches or deletes it
+                    ka_sess_f = pathlib.Path(tmpdir, "state", "pro-slot-01", "mcp_session")
+                    ka_sess_f.write_text("runtimes/rt-keep-01/sessions/pro-slot-01\n", encoding="utf-8")
+                    for sl, rt in (("pro-slot-01", "runtimes/rt-keep-01"), ("pro-slot-02", "runtimes/rt-keep-02")):
+                        pathlib.Path(tmpdir, "want", sl).write_text("", encoding="utf-8")
+                        pathlib.Path(tmpdir, "bound", sl).write_text(rt + "\n", encoding="utf-8")
+                        pathlib.Path(tmpdir, "state", "tasks", f"{sl}.json").write_text(
+                            json.dumps({"slot": sl, "profile_id": "keepalive-only", "account": "primary_pro", "tier": "Pro", "spec_id": "l4", "spec_label": "L4", "deploy_mode": "keepalive_only", "local_port": 0, "status": "online", "runtime_name": rt}),
+                            encoding="utf-8",
+                        )
+
+                    fake_mcp = mock.Mock()
+                    with (
+                        mock.patch.object(hot_swap, "_load_colab_mcp", return_value=fake_mcp),
+                        mock.patch.object(hot_swap, "_get_listening_tcp_ports", return_value=set()),
+                    ):
+                        # 1) Pure-keepalive (port 0) upgrades in place to model-alpha on ep_port
+                        rc1 = hot_swap.main(["--slot", "pro-slot-01", "--profile", "model-alpha", "--ka-dir", tmpdir])
+                        self.assertEqual(rc1, hot_swap.EXIT_OK)
+                        t1 = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+                        self.assertEqual((t1["profile_id"], t1["deploy_mode"], t1["local_port"], t1["status"]), ("model-alpha", "deploy", ep_port, "online"))
+                        self.assertEqual(ka_sess_f.read_text(encoding="utf-8").strip(), "runtimes/rt-keep-01/sessions/pro-slot-01")
+                        fake_mcp.call.assert_called_with("delete_session", {"name": "runtimes/rt-keep-01/sessions/swap-pro-slot-01"})
+
+                        # 2) Prepull failure leaves model-alpha online with zero cutover call
+                        rc2 = hot_swap.main(["--slot", "pro-slot-01", "--profile", "model-bad-prepull", "--ka-dir", tmpdir])
+                        self.assertEqual(rc2, hot_swap.EXIT_PREPULL_FAILED)
+                        t2 = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+                        self.assertEqual((t2["profile_id"], t2["status"], t2["local_port"]), ("model-alpha", "online", ep_port))
+
+                        # 3) Cutover failure automatically rolls back to model-alpha and preserves bound runtime
+                        rc3 = hot_swap.main(["--slot", "pro-slot-01", "--profile", "model-bad-cutover", "--ka-dir", tmpdir])
+                        self.assertEqual(rc3, hot_swap.EXIT_CUTOVER_FAILED)
+                        t3 = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+                        self.assertEqual((t3["profile_id"], t3["status"]), ("model-alpha", "online"))
+                        self.assertIn("hot_swap_rolled_back:model-bad-cutover", t3["last_error"])
+                        self.assertEqual(pathlib.Path(tmpdir, "bound", "pro-slot-01").read_text(encoding="utf-8").strip(), "runtimes/rt-keep-01")
+
+                        # 4) Pure-keepalive pro-slot-02 cutover failure rolls local_port back to 0 and keeps runtime bound
+                        cfg["port_pool"] = [ep_port, ep_port + 1]
+                        pathlib.Path(tmpdir, "profiles.json").write_text(json.dumps(cfg), encoding="utf-8")
+                        rc4 = hot_swap.main(["--slot", "pro-slot-02", "--profile", "model-bad-cutover", "--ka-dir", tmpdir])
+                        self.assertEqual(rc4, hot_swap.EXIT_CUTOVER_FAILED)
+                        t4 = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-02.json").read_text(encoding="utf-8"))
+                        self.assertEqual((t4["deploy_mode"], t4["local_port"], t4["status"]), ("keepalive_only", 0, "online"))
+                        self.assertTrue(os.path.isfile(os.path.join(tmpdir, "bound", "pro-slot-02")))
+
+                    recs = [json.loads(ln) for ln in pathlib.Path(phase_log).read_text(encoding="utf-8").splitlines()]
+                    self.assertTrue(all(r["sid"].startswith("swap-pro-slot-0") for r in recs))
+                    self.assertIn(("rollback", "model-alpha"), [(r["phase"], r["pid"]) for r in recs])
+            finally:
+                httpd.shutdown()
+
+    def test_hot_swap_slot_lock_mutex_and_midflight_slot_down_abort(self) -> None:
+        import fcntl
+        import subprocess as sp
+        import time
+        import hot_swap
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            ready_flag = os.path.join(tmpdir, "prepull_entered")
+            slow_hook = os.path.join(tmpdir, "slow_hook.py")
+            pathlib.Path(slow_hook).write_text(
+                "#!/usr/bin/env python3\n"
+                "# KESTREL_SUPPORTS_DEPLOY_PHASES = 1\n"
+                "import pathlib, sys, time\n"
+                f"pathlib.Path({ready_flag!r}).write_text('1', encoding='utf-8')\n"
+                "time.sleep(20)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            os.chmod(slow_hook, 0o755)
+            p_path = os.path.join(tmpdir, "profiles.json")
+            pathlib.Path(p_path).write_text(
+                json.dumps({
+                    "default": "keepalive-only",
+                    "default_account": "primary_pro",
+                    "accounts": {"primary_pro": {"tier": "Pro", "slot_prefix": "pro-slot", "slot": "pro-slot-01", "quota_project": "proj-1"}},
+                    "profiles": {"slow-model": {"name": "Slow-LLM", "short_name": "SlowLLM", "deploy_script": slow_hook, "skip_local_health_check": True}},
+                }),
+                encoding="utf-8",
+            )
+            pathlib.Path(tmpdir, "want", "pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmpdir, "bound", "pro-slot-01").write_text("runtimes/rt-lock-01\n", encoding="utf-8")
+            pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").write_text(
+                json.dumps({"slot": "pro-slot-01", "profile_id": "keepalive-only", "account": "primary_pro", "tier": "Pro", "spec_id": "l4", "spec_label": "L4", "deploy_mode": "keepalive_only", "local_port": 0, "status": "online", "runtime_name": "runtimes/rt-lock-01"}),
+                encoding="utf-8",
+            )
+
+            # 1) Held switch.lock rejects concurrent swap with EXIT_LOCK_BUSY (73)
+            lock_f = os.path.join(tmpdir, "state", "pro-slot-01", "switch.lock")
+            with open(lock_f, "a+", encoding="utf-8") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                rc_busy = hot_swap.main(["--slot", "pro-slot-01", "--profile", "slow-model", "--ka-dir", tmpdir])
+                self.assertEqual(rc_busy, hot_swap.EXIT_LOCK_BUSY)
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+            # 2) In-flight hot_swap shows live panel phase badge & gets cleanly terminated by execute_slot_down
+            proc = sp.Popen(
+                [sys.executable, os.path.join(_REPO_ROOT, "scripts", "hot_swap.py"), "--slot", "pro-slot-01", "--profile", "slow-model", "--ka-dir", tmpdir],
+                start_new_session=True,
+                stdout=sp.DEVNULL,
+                stderr=sp.DEVNULL,
+            )
+            try:
+                for _ in range(60):
+                    if os.path.isfile(ready_flag):
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(os.path.isfile(ready_flag))
+                fake_mcp_sh = os.path.join(tmpdir, "fake_mcp_acct.sh")
+                pathlib.Path(fake_mcp_sh).write_text('#!/bin/bash\necho "{}"\nexit 0\n', encoding="utf-8")
+                os.chmod(fake_mcp_sh, 0o755)
+                with (
+                    mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                    mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                    mock.patch.object(tg_bot, "MCP_ACCT", fake_mcp_sh),
+                    mock.patch.object(tg_bot, "systemctl_is_active", return_value="active"),
+                    mock.patch.object(tg_bot, "_stop_systemd_unit", return_value=""),
+                    mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+                    mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "80.0", "rate": "2.0/hr"}),
+                ):
+                    _, prof, _ = tg_bot.get_active_profile()
+                    panel_mid = tg_bot.build_panel_text(prof)
+                    self.assertIn("🔄 热切 → SlowLLM · 预拉取中", panel_mid)
+                    _, _, warns = tg_bot.execute_slot_down("pro-slot-01", profile=prof)
+                    self.assertEqual(warns, [])
+                proc.wait(timeout=5)
+                td_after = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+                self.assertEqual(td_after["status"], "stopped")
+                self.assertFalse(os.path.exists(os.path.join(tmpdir, "bound", "pro-slot-01")))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+    def test_llama_swap_hook_yaml_injection_tmpfs_guard_and_queued_http_switch(self) -> None:
+        import http.server
+        import socketserver
+        import threading
+        import llama_swap_hook
+
+        sample_mounts = (
+            "overlay / overlay rw,relatime 0 0\n"
+            "tmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0\n"
+            "tmpfs /run tmpfs rw,nosuid,nodev,mode=755 0 0\n"
+        )
+        with self.assertRaisesRegex(ValueError, "tmpfs"):
+            llama_swap_hook.validate_weight_storage_target("/dev/shm/weights.gguf", sample_mounts, 50 * 1024**3)
+        with self.assertRaisesRegex(ValueError, "tmpfs"):
+            llama_swap_hook.validate_weight_storage_target("/run/cache/weights.gguf", sample_mounts, 50 * 1024**3)
+        with self.assertRaisesRegex(ValueError, "insufficient disk space"):
+            llama_swap_hook.validate_weight_storage_target("/content/models/w.gguf", sample_mounts, 2 * 1024**3, 10 * 1024**3)
+        llama_swap_hook.validate_weight_storage_target("/content/models/w.gguf", sample_mounts, 30 * 1024**3, 10 * 1024**3)
+
+        profs = {
+            "p-coder": {
+                "llama_swap": {
+                    "model_id": "qwen-coder",
+                    "cmd": '/content/llama-server --host 127.0.0.1 --port ${PORT} --prompt "hi: #inject\npwn: 1"',
+                    "aliases": ["coder:v1"],
+                    "env": ["FLAG=a:b#c"],
+                }
+            },
+            "p-reason": {
+                "llama_swap": {
+                    "model_id": "r1-reason",
+                    "cmd": "/content/llama-server --host 127.0.0.1 --port ${PORT} -m /content/r1.gguf",
+                }
+            },
+        }
+        yaml_txt, act_mid = llama_swap_hook.generate_llama_swap_config("p-coder", profs)
+        self.assertEqual(act_mid, "qwen-coder")
+        self.assertIn("globalTTL: 0", yaml_txt)
+        self.assertIn("disableKeepAlives: true", yaml_txt)
+        self.assertIn('"default": "qwen-coder"', yaml_txt)
+        self.assertNotIn("\npwn: 1", yaml_txt)
+        self.assertIn("\\npwn: 1", yaml_txt)
+
+        swap_calls: list[tuple[str, str]] = []
+
+        class _MockLlamaSwap(http.server.BaseHTTPRequestHandler):
+            def do_PUT(self) -> None:
+                ln = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(ln).decode("utf-8"))
+                swap_calls.append(("PUT", f"{self.path}:{body.get('profile')}"))
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+            def do_GET(self) -> None:
+                swap_calls.append(("GET", self.path))
+                code = 503 if "broken-model" in self.path else 200
+                self.send_response(code)
+                self.end_headers()
+                self.wfile.write(b'{"status":"ok"}')
+
+            def log_message(self, *_a: object) -> None:
+                return
+
+        with socketserver.TCPServer(("127.0.0.1", 0), _MockLlamaSwap) as httpd:
+            port = int(httpd.server_address[1])
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            try:
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    cfg_p = os.path.join(tmpdir, "config.yaml")
+                    pathlib.Path(cfg_p).write_text("# initial-v1\n", encoding="utf-8")
+                    llama_swap_hook.switch_local_llama_swap(f"http://127.0.0.1:{port}", cfg_p, yaml_txt, "p-coder", "qwen-coder", timeout=5.0)
+                    self.assertEqual(pathlib.Path(f"{cfg_p}.prev").read_text(encoding="utf-8"), "# initial-v1\n")
+                    self.assertIn(("PUT", "/api/profiles/active:p-coder"), swap_calls)
+                    self.assertIn(("GET", "/upstream/qwen-coder/health"), swap_calls)
+
+                    with self.assertRaises(RuntimeError):
+                        llama_swap_hook.switch_local_llama_swap(f"http://127.0.0.1:{port}", cfg_p, "# bad", "p-bad", "broken-model", timeout=5.0)
+                    # Rollback restores previous config.yaml.prev & re-activates p-coder
+                    llama_swap_hook.switch_local_llama_swap(
+                        f"http://127.0.0.1:{port}", cfg_p, yaml_txt, "p-coder", "qwen-coder", timeout=5.0, restore_prev_backup=True
+                    )
+                    self.assertEqual(pathlib.Path(cfg_p).read_text(encoding="utf-8"), yaml_txt)
+            finally:
+                httpd.shutdown()
+
+    def test_telegram_switch_command_two_step_callbacks_and_nonblocking_dispatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for sub in ("want", "bound", "dead", "logs", "state/tasks"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            hook_f = os.path.join(tmpdir, "noop_hook.py")
+            pathlib.Path(hook_f).write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            os.chmod(hook_f, 0o755)
+            p_path = os.path.join(tmpdir, "profiles.json")
+            pathlib.Path(p_path).write_text(
+                json.dumps({
+                    "default": "p-coder",
+                    "default_account": "primary_pro",
+                    "accounts": {"primary_pro": {"tier": "Pro", "slot_prefix": "pro-slot", "slot": "pro-slot-01", "quota_project": "proj-1", "max_slots": 4}},
+                    "profiles": {
+                        "p-coder": {"name": "Qwen Coder", "short_name": "Qwen-Coder", "deploy_script": hook_f, "compatible_specs": ["l4"]},
+                        "p-reason": {"name": "R1 Distill", "short_name": "R1-Distill", "deploy_script": hook_f, "compatible_specs": ["l4"]},
+                        "p-h100-only": {"name": "H100 Giant", "deploy_script": hook_f, "compatible_specs": ["h100"]},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            pathlib.Path(tmpdir, "want", "pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmpdir, "bound", "pro-slot-01").write_text("runtimes/rt-sw-1\n", encoding="utf-8")
+            pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").write_text(
+                json.dumps({"slot": "pro-slot-01", "profile_id": "p-coder", "account": "primary_pro", "tier": "Pro", "spec_id": "l4", "spec_label": "L4", "deploy_mode": "deploy", "local_port": 18090, "status": "online", "runtime_name": "runtimes/rt-sw-1"}),
+                encoding="utf-8",
+            )
+            fake_proc = mock.Mock(pid=43210)
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="active"),
+                mock.patch.object(tg_bot, "check_health", return_value=(True, "ok")),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+                mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "95.0", "rate": "2.0/hr"}),
+                mock.patch.object(tg_bot.subprocess, "Popen", return_value=fake_proc) as m_popen,
+                mock.patch.object(tg_bot, "send_message") as m_send,
+                mock.patch.object(tg_bot, "edit_message_text") as m_edit,
+                mock.patch.object(tg_bot, "answer_callback_query") as m_ans,
+            ):
+                _, prof, _ = tg_bot.get_active_profile()
+                self.assertIn("[Qwen-Coder]", tg_bot.build_panel_text(prof))
+
+                # 1 bound slot: sw_menu jumps straight to compatible profile picker (hiding h100-only)
+                tg_bot.handle_callback_action({"id": "c1", "data": "sw_menu", "message": {"message_id": 11}}, "tok", "1")
+                mk1 = m_edit.call_args.kwargs["reply_markup"]
+                cbs1 = [b["callback_data"] for r in mk1["inline_keyboard"] for b in r]
+                exp_tok = tg_bot.make_swap_callback_token("pro-slot-01", "p-reason")
+                self.assertIn(exp_tok, cbs1)
+                self.assertNotIn(tg_bot.make_swap_callback_token("pro-slot-01", "p-h100-only"), cbs1)
+
+                # Clicking sw_go:<digest12> dispatches background hot_swap.py without blocking
+                tg_bot.handle_callback_action({"id": "c2", "data": exp_tok, "message": {"message_id": 11}}, "tok", "1")
+                self.assertEqual(m_popen.call_count, 1)
+                p_cmd = m_popen.call_args.args[0]
+                self.assertIn("--slot", p_cmd)
+                self.assertIn("p-reason", p_cmd)
+
+                # /switch <profile> with 1 bound slot dispatches directly; with 2 bound slots prompts slot selection
+                tg_bot.handle_text_action("/switch p-reason", "tok", "1")
+                self.assertEqual(m_popen.call_count, 2)
+                pathlib.Path(tmpdir, "want", "pro-slot-02").write_text("", encoding="utf-8")
+                pathlib.Path(tmpdir, "bound", "pro-slot-02").write_text("runtimes/rt-sw-2\n", encoding="utf-8")
+                tg_bot.handle_text_action("/switch p-reason", "tok", "1")
+                self.assertEqual(m_popen.call_count, 2)
+                self.assertIn("2</b> 个在线槽位", m_send.call_args.args[2])
+                tg_bot.handle_text_action("/switch pro-slot-02 p-reason", "tok", "1")
+                self.assertEqual(m_popen.call_count, 3)
+                _ = m_ans
 
 
 if __name__ == "__main__":

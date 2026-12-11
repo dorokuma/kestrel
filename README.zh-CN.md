@@ -11,7 +11,7 @@
     <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-0f766e?style=flat-square&labelColor=18181b"></a>
     <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-2563eb?style=flat-square&labelColor=18181b">
     <img alt="Transport: Colab MCP" src="https://img.shields.io/badge/Transport-Colab_MCP-0284c7?style=flat-square&labelColor=18181b">
-    <img alt="Release: v0.1.1" src="https://img.shields.io/badge/Release-v0.1.1-10b981?style=flat-square&labelColor=18181b">
+    <img alt="Release: v0.2.0" src="https://img.shields.io/badge/Release-v0.2.0-10b981?style=flat-square&labelColor=18181b">
   </p>
 
   <p><a href="README.md">English</a> | 简体中文</p>
@@ -32,7 +32,8 @@
 - **`1..N` 账号自适应管理**：单账号（仅 Free、仅 Pro 或仅 Ultra）开箱即用，面板自动隐藏多号竞速按钮。配置 2 个及以上账号时自动开启多号竞速抢卡（先抢到者保留，其余槽位立即停止并自动清理后台在途建机）与多卡并行同开。
 - **官方 Colab MCP 流式直连**：`bin/colab_mcp.py` 支持 JSON-RPC 与 SSE 事件流。遇到 `DEADLINE_EXCEEDED`、`UNAVAILABLE` 或本地等待超时时，自动携带原 `requestId` 或 `executionId` 重连，避免重复开出多台机器或二次执行代码。
 - **实例身份校验保活与低余额保护**：`keepalive.sh` 默认每 240 秒发送一次轻量内核心跳，并经多轮复核确认真掉线，避免短暂网络抖动误报。余额巡检基于 `colab usage` 按账号独立运行，低于 `KESTREL_CU_MIN`（默认 `5` CU）时先核对槽位绑定的实例身份再安全停机；`Free` 档位账号与 `0.00/hr` 免费配额实例自动豁免低余额停机。
-- **硬件规格与业务任务分离**：通过 `list_runtime_specs` 动态探测各账号对 11 种官方 GPU / TPU / CPU 规格的真实可用权限，不写死任何静态费率估算。默认提供纯抢卡保活，也可在 `profiles.json` 中配置 `deploy_script`（如 `examples/post_boot_hook.py`）实现抢到卡后自动拉起任务并分配 `18090..18099` 本地端口。
+- **硬件规格与业务任务分离**：通过 `list_runtime_specs` 动态探测各账号对 11 种官方 GPU / TPU / CPU 规格的真实可用权限，不写死任何静态费率估算。默认提供纯抢卡保活，也可在 `profiles.json` 中配置 `deploy_script`（如 `examples/post_boot_hook.py` 或 `examples/llama_swap_hook.py`）实现抢到卡后自动拉起任务并分配 `18090..18099` 本地端口。
+- **不退卡原机换模与请求排队**：对已绑定的在线显卡，可通过 `/switch`、面板按钮或 `scripts/hot_swap.py` 在原机器上直接切换模型配置，无需释放重抢显卡，也不影响 `keepalive.sh` 心跳。配合 `examples/llama_swap_hook.py`（`llama-swap`）可在切换权重期间按序挂起请求，避免客户端收到 HTTP `502` 或连接拒绝报错。
 - **免 `sudo` 用户级守护与前台直跑**：原生支持普通用户 `systemd --user` 常驻（`kestrel-keepalive.service`、`kestrel-bot.service`、`kestrel-sniper@.service`），也支持安装为非 `root` 系统级服务，或在容器及无 `systemd` 环境下直接前台运行。
 
 ## 环境要求
@@ -152,20 +153,31 @@ Kestrel 按账号调用 `list_runtime_specs` 缓存 30 分钟内的实时 `eligi
 | `/hw` | 并发采集所有在线槽位的 GPU 显存、功耗、内存、磁盘与 TPU 状态 |
 | `/logs` | 查看多槽位归并时间线与脱敏调试日志 |
 | `/spec [卡型]` | 查看或切换默认目标硬件规格（兼容 `/specs`） |
+| `/switch [槽位] [配置]` | 在已绑定的在线槽位上不退卡原机热切模型 |
 | `/account [账号]` | 查看或切换默认 Colab 账号（运行中会弹出防漏费切换确认） |
 | `/help` | 查看命令说明与当前生效配置摘要 |
 
-## 自定义启动后脚本（Post-Boot Hook）
+## 启动后脚本与不退卡原机换模
 
-若需要在抢到卡后自动部署业务进程，可在 `profiles.json` 的对应配置项中指定 `"deploy_script": "examples/post_boot_hook.py"`（支持通过 `"compatible_specs"` 限定适用卡型）。`scripts/snipe.sh` 会在绑定保活后自动调用该脚本，并传入 `<runtime_name> --account <id> --slot <slot> --spec-label <label> --local-port <port> --log-file <path>`。可参考 `examples/post_boot_hook.py` 接入 SSH 反向隧道、推理服务、ComfyUI 或训练任务。
+若需要在抢到卡后自动部署业务进程，可在 `profiles.json` 的对应配置项中指定 `"deploy_script"`（支持通过 `"compatible_specs"` 限定适用卡型）。`scripts/snipe.sh` 会在绑定保活后自动调用该脚本，并传入 `<runtime_name> --account <id> --slot <slot> --spec-label <label> --local-port <port> --log-file <path>`。
+
+显卡在线期间如需更换模型，可直接点击面板 `🔄 原机换模`、发送 `/switch`，或在命令行调用 `scripts/hot_swap.py`，全程保留当前已抢到的云端显卡：
+
+```bash
+./.venv/bin/python scripts/hot_swap.py --slot pro-slot-01 --profile llama-swap-reasoning --notify-tg
+```
+
+- **三阶段切换与失败自动回滚**：`scripts/hot_swap.py` 使用独立的 `swap-<slot>` MCP 内核会话执行后台预拉取（`prepull`），期间原模型继续正常对外服务；预拉完成后执行切流（`cutover`）并校验本地 `/health` 返回 HTTP `200`，若切流或探活失败则自动回滚至原模型，绝不删除 `bound/<slot>` 释放显卡。
+- **结合 `llama-swap` 排队零报错换模**：`examples/llama_swap_hook.py` 在 Colab 容器内的 `127.0.0.1:18080` 启动 `mostlygeek/llama-swap`（自动拦截 `/dev/shm` 等 `tmpfs` 内存盘路径以防撑爆容器内存），将同卡型兼容的多模型配置写入 `config.yaml`，并通过 `PUT /api/profiles/active` 与 `/upstream/<model>/health` 完成热切；客户端既可请求固定的 `"model": "default"` 跟随面板切换，也可直接传入目标模型名由 `llama-swap` 自动排队换模。
 
 ## 目录结构与本地验证
 
 - `keepalive.sh`：多槽位 MCP 内核心跳保活与低余额保护守护脚本。
 - `scripts/snipe.sh`：支持单号开抢、多号竞速与多卡并发的抢卡引擎。
+- `scripts/hot_swap.py`：支持单槽锁、预拉不断流与失败自动回滚的原机换模引擎。
 - `scripts/tg_bot.py`：Telegram 算力控制台与后台在途建机回收器。
 - `bin/`：`colab_mcp.py`、`colab_token.py`、`colab_keyring.py`、`mcp_lib.sh`、`mcp_acct.sh`、`kestrel-login` 与 `tg_notify.sh`。
-- `examples/post_boot_hook.py`：基于 Colab MCP `execute_code` 的启动后脚本示例。
+- `examples/`：`post_boot_hook.py` 与 `llama_swap_hook.py` 启动后脚本示例。
 
 在本地运行完整语法校验、文档检查、打包校验与单元测试：
 

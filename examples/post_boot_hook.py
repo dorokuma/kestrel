@@ -24,6 +24,8 @@ import sys
 import time
 import uuid
 
+KESTREL_SUPPORTS_DEPLOY_PHASES = 1
+
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KA_DIR = (os.environ.get("KESTREL_HOME") or os.environ.get("KA_DIR") or _REPO_ROOT).strip()
 PROFILES_PATH = os.path.join(KA_DIR, "profiles.json")
@@ -66,6 +68,8 @@ class CliArgs(tuple):
     slot: str
     spec_label: str
     log_file: str
+    profile: str
+    phase: str
 
     def __new__(
         cls,
@@ -76,6 +80,8 @@ class CliArgs(tuple):
         slot: str = "",
         spec_label: str = "",
         log_file: str = "",
+        profile: str = "",
+        phase: str = "full",
     ) -> "CliArgs":
         obj = super().__new__(cls, (runtime, force, account, local_port))
         obj.runtime = runtime
@@ -85,6 +91,8 @@ class CliArgs(tuple):
         obj.slot = slot
         obj.spec_label = spec_label
         obj.log_file = log_file
+        obj.profile = profile
+        obj.phase = phase
         return obj
 
 
@@ -133,7 +141,7 @@ def resolve_account_credentials(account: str, profiles_path: str | None = None) 
     return token_file, quota_project, tier
 
 
-def parse_cli_args(argv: list[str] | None = None) -> CliArgs:
+def _build_post_boot_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="post_boot_hook.py",
         description="Kestrel reference post-boot hook executed over Google Colab MCP.",
@@ -145,10 +153,30 @@ def parse_cli_args(argv: list[str] | None = None) -> CliArgs:
     parser.add_argument("--spec-label", default="", help="Short hardware spec label (e.g. L4, G4, A100).")
     parser.add_argument("--local-port", type=int, default=18090, help="Allocated local tunnel port (1024..65535).")
     parser.add_argument("--log-file", default="", help="Optional slot log file path.")
+    parser.add_argument("--profile", default="", help="Optional active workload profile ID.")
+    parser.add_argument(
+        "--phase",
+        choices=("full", "prepull", "cutover", "rollback"),
+        default="full",
+        help="Deployment phase (full, prepull, cutover, or rollback).",
+    )
+    return parser
 
+
+def _validate_optional_ids(parser: argparse.ArgumentParser, slot: str, profile_id: str, port: int) -> None:
+    if slot and not SAFE_ID_RE.match(slot):
+        parser.error(f"invalid slot id: {slot!r}")
+    if profile_id and not SAFE_ID_RE.match(profile_id):
+        parser.error(f"invalid profile id: {profile_id!r}")
+    if port != 0 and (port < 1024 or port > 65535 or port in (22, 1022)):
+        parser.error(f"invalid local_port: {port}")
+
+
+def parse_cli_args(argv: list[str] | None = None) -> CliArgs:
+    parser = _build_post_boot_parser()
     ns = parser.parse_args(argv)
     runtime = str(ns.runtime or "").strip()
-    if not runtime or not runtime.startswith("runtimes/"):
+    if not runtime.startswith("runtimes/"):
         parser.error(f"invalid runtime resource name: {runtime!r}")
 
     acct = str(ns.account or "").strip() or _resolve_default_account(PROFILES_PATH)
@@ -156,12 +184,9 @@ def parse_cli_args(argv: list[str] | None = None) -> CliArgs:
         parser.error(f"invalid account id: {acct!r}")
 
     slot = str(ns.slot or "").strip()
-    if slot and not SAFE_ID_RE.match(slot):
-        parser.error(f"invalid slot id: {slot!r}")
-
     port = int(ns.local_port)
-    if port != 0 and (port < 1024 or port > 65535 or port in (22, 1022)):
-        parser.error(f"invalid local_port: {port}")
+    profile_id = str(ns.profile or os.environ.get("KESTREL_PROFILE_ID") or "").strip()
+    _validate_optional_ids(parser, slot, profile_id, port)
 
     return CliArgs(
         runtime=runtime,
@@ -171,6 +196,8 @@ def parse_cli_args(argv: list[str] | None = None) -> CliArgs:
         slot=slot,
         spec_label=str(ns.spec_label or "").strip(),
         log_file=str(ns.log_file or "").strip(),
+        profile=profile_id,
+        phase=str(ns.phase or "full").strip(),
     )
 
 
@@ -253,12 +280,16 @@ def main(argv: list[str] | None = None) -> int:
     from colab_mcp import ColabMCP  # type: ignore
 
     _emit_log(
-        f"STAGE=starting account={args.account}/{tier} slot={args.slot or '-'} "
-        f"runtime={args.runtime} spec={args.spec_label or '-'} port={args.local_port}",
+        f"STAGE=starting phase={args.phase} profile={args.profile or '-'} account={args.account}/{tier} "
+        f"slot={args.slot or '-'} runtime={args.runtime} spec={args.spec_label or '-'} port={args.local_port}",
         args.log_file,
     )
     mcp = ColabMCP(timeout=320.0, token_file=token_file, quota_project=quota_project)
-    session = ensure_hook_session(mcp, args.runtime, session_id="kestrel-hook")
+    hook_sid = os.environ.get("KESTREL_MCP_SESSION_ID", "").strip() or "kestrel-hook"
+    session = ensure_hook_session(mcp, args.runtime, session_id=hook_sid)
+    if args.phase == "prepull":
+        _emit_log(f"STAGE=prepull_ok profile={args.profile or '-'}", args.log_file)
+        return 0
     res = mcp.call_reattaching(
         "execute_code",
         {

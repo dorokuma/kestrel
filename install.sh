@@ -120,6 +120,11 @@ fi
 
 mkdir -p "$KA/accounts" "$KA/logs" "$KA/state/tasks" "$KA/state/races" "$KA/want" "$KA/bound" "$KA/dead"
 chmod 700 "$KA/accounts" "$KA/state"
+for _exec_rel in keepalive.sh bin/kestrel-login bin/mcp_acct.sh bin/tg_notify.sh scripts/snipe.sh scripts/tg_bot.py scripts/hot_swap.py scripts/release-check.sh examples/post_boot_hook.py examples/llama_swap_hook.py; do
+  if [ -f "$KA/$_exec_rel" ]; then
+    chmod 755 "$KA/$_exec_rel"
+  fi
+done
 
 if [ ! -f "$KA/.env" ]; then
   cp "$KA/.env.example" "$KA/.env"

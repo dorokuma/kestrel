@@ -54,9 +54,11 @@ REQ_FILES=(
   bin/kestrel-login
   scripts/snipe.sh
   scripts/tg_bot.py
+  scripts/hot_swap.py
   scripts/check_docs.py
   scripts/release-check.sh
   examples/post_boot_hook.py
+  examples/llama_swap_hook.py
   deploy/systemd/kestrel-keepalive.service
   deploy/systemd/kestrel-bot.service
   deploy/systemd/kestrel-sniper@.service
@@ -82,8 +84,10 @@ EXEC_FILES=(
   bin/tg_notify.sh
   scripts/snipe.sh
   scripts/tg_bot.py
+  scripts/hot_swap.py
   scripts/release-check.sh
   examples/post_boot_hook.py
+  examples/llama_swap_hook.py
 )
 
 for f in "${EXEC_FILES[@]}"; do
