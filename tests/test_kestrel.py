@@ -1769,7 +1769,7 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
                 self.assertIn("• Ultra：<b>420.0 CU</b>", p_txt_u)
                 self.assertNotIn("• Pro：", p_txt_u)
             sn_cfg = sp.check_output(["bash", snipe_sh, "--print-config"], env=dict(os.environ, KA_DIR=tmpdir), text=True)
-            self.assertIn("ACCT=bob_ultra\nTIER=Ultra\nSLOT=bob_ultra-slot-01", sn_cfg)
+            self.assertIn("ACCT=bob_ultra\nTIER=Ultra\nSLOT=bob-ultra-slot-01", sn_cfg)
 
             cfg_pu = dict(raw_prof, default_account="pro_u", accounts={
                 "pro_u": {"tier": "Pro", "quota_project": "p-pu1"},
@@ -2836,6 +2836,236 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                 _, _, warns_fb = tg_bot.execute_slot_down(fb_slot, profile=prof_fb)
                 self.assertEqual(warns_fb, [])
                 self.assertFalse(os.path.exists(pid_f))
+
+    def test_aip122_session_id_legacy_slot_hot_upgrade_and_exec_alert_panel(self) -> None:
+        import re
+        import subprocess as sp
+        import post_boot_hook
+
+        aip122_re = re.compile(r"^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$")
+        cases = (
+            ("20x-slot-01", "k-20x-slot-01"),
+            ("Pro_Slot.01", "pro-slot-01"),
+            ("___", "k-session"),
+            ("9", "k-9"),
+            ("A" * 80, None),
+        )
+        for raw_in, exp_out in cases:
+            py_sid = tg_bot.sanitize_colab_session_id(raw_in)
+            hk_sid = post_boot_hook.sanitize_colab_session_id(raw_in)
+            sh_sid = sp.check_output(
+                ["bash", "-c", f'D={_REPO_ROOT!r}; . "$D/bin/mcp_lib.sh"; mcp_sanitize_session_id "$1"', "_", raw_in],
+                text=True,
+            )
+            self.assertEqual(py_sid, hk_sid)
+            self.assertEqual(py_sid, sh_sid)
+            self.assertRegex(py_sid, aip122_re)
+            if exp_out is not None:
+                self.assertEqual(py_sid, exp_out)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for sub in ("want", "bound", "dead", "logs", "state/tasks"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            cfg = {
+                "default_account": "20x",
+                "default_spec": "l4",
+                "accounts": {
+                    "20x": {
+                        "tier": "Pro",
+                        "slot_prefix": "20x-slot",
+                        "slot": "20x-slot-01",
+                        "quota_project": "proj-20x",
+                        "max_slots": 2,
+                    },
+                    "Pro_Team": {
+                        "tier": "Ultra",
+                        "slot_prefix": "Pro_Slot",
+                        "slot": "Pro_Slot.01",
+                        "quota_project": "proj-pt",
+                        "max_slots": 2,
+                    },
+                },
+            }
+            p_path = os.path.join(tmpdir, "profiles.json")
+            pathlib.Path(p_path).write_text(json.dumps(cfg), encoding="utf-8")
+            for acct in ("20x", "Pro_Team"):
+                tf = os.path.join(tmpdir, "accounts", acct, ".config", "colab-cli", "token.json")
+                os.makedirs(os.path.dirname(tf), exist_ok=True)
+                pathlib.Path(tf).write_text("{}", encoding="utf-8")
+
+            # Seed an active pre-upgrade legacy slot want/20x-slot-01 + bound/20x-slot-01 (no state/20x-slot-01/account)
+            pathlib.Path(tmpdir, "want", "20x-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmpdir, "bound", "20x-slot-01").write_text("runtimes/rt-legacy-20x\n", encoding="utf-8")
+
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+            ):
+                _, accts = tg_bot.load_accounts_config()
+                self.assertEqual((accts["20x"]["slot_prefix"], accts["20x"]["slot"]), ("s-20x-slot", "s-20x-slot-01"))
+                self.assertEqual((accts["Pro_Team"]["slot_prefix"], accts["Pro_Team"]["slot"]), ("pro-slot", "pro-slot-01"))
+                self.assertEqual(tg_bot.account_of_slot("20x-slot-01", accts), "20x")
+                # Because legacy 20x-slot-01 is live, next allocated slot skips s-20x-slot-01 and yields s-20x-slot-02
+                self.assertEqual(tg_bot.allocate_slot_for_account("20x", accts["20x"]), "s-20x-slot-02")
+
+                # Verify fetch_hw_stats & post_boot_hook sanitize sessionId on legacy/uppercase/underscore slots
+                pathlib.Path(tmpdir, "want", "Pro_Slot.01").write_text("", encoding="utf-8")
+                pathlib.Path(tmpdir, "bound", "Pro_Slot.01").write_text("runtimes/rt-hw-pt\n", encoding="utf-8")
+                fake_mcp = mock.Mock()
+
+                def _strict_mcp_call(tool_name: str, args: dict):
+                    if tool_name == "list_sessions":
+                        return {"sessions": []}
+                    if tool_name == "create_session":
+                        sid = args["sessionId"]
+                        assert aip122_re.match(sid), f"invalid AIP-122 sessionId: {sid!r}"
+                        return {"name": f"{args['parent']}/sessions/{sid}"}
+                    if tool_name == "execute_code":
+                        return {"stdout": tg_bot.HW_STAT_MARKER + json.dumps({"gpu": [], "mem": {"used_gib": 1.0, "total_gib": 12.0}}) + "\n"}
+                    return {}
+
+                fake_mcp.call.side_effect = _strict_mcp_call
+                with mock.patch.object(tg_bot, "_load_colab_mcp", return_value=fake_mcp):
+                    hw_res = tg_bot.fetch_hw_stats({"slot": "Pro_Slot.01", "account": "Pro_Team", "local_port": 0})
+                self.assertTrue(hw_res["ok"], hw_res)
+                os.unlink(os.path.join(tmpdir, "want", "Pro_Slot.01"))
+                os.unlink(os.path.join(tmpdir, "bound", "Pro_Slot.01"))
+
+                hk_sess = post_boot_hook.ensure_hook_session(fake_mcp, "runtimes/rt-hk", session_id="20x_Hook.01")
+                self.assertEqual(hk_sess, "runtimes/rt-hk/sessions/k-20x-hook-01")
+
+            pc = sp.check_output(
+                ["bash", os.path.join(_REPO_ROOT, "scripts", "snipe.sh"), "--print-config"],
+                env=dict(os.environ, KESTREL_HOME=tmpdir, KA_DIR=tmpdir),
+                text=True,
+            )
+            self.assertIn("SLOT=s-20x-slot-01", pc)
+
+            # End-to-end keepalive.sh verification:
+            # - 20x-slot-01 (legacy live slot) succeeds via k-20x-slot-01
+            # - s-20x-slot-02 fails create_session 3x -> writes exec-alert + pushes Telegram alert + panel renders degraded -> recovers on round 4
+            # - pro-slot-01 fails create_session with 401 -> enters auth-state via handle_auth
+            pathlib.Path(tmpdir, "want", "s-20x-slot-02").write_text("", encoding="utf-8")
+            pathlib.Path(tmpdir, "bound", "s-20x-slot-02").write_text("runtimes/rt-wedged-20x\n", encoding="utf-8")
+            pathlib.Path(tmpdir, "want", "pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmpdir, "bound", "pro-slot-01").write_text("runtimes/rt-401check-pt\n", encoding="utf-8")
+            mode_flag = os.path.join(tmpdir, "wedged_mode")
+            pathlib.Path(mode_flag).write_text("fail", encoding="utf-8")
+            notify_log = os.path.join(tmpdir, "tg_alerts.log")
+            fake_notify = os.path.join(tmpdir, "fake_notify.sh")
+            pathlib.Path(fake_notify).write_text(
+                f'#!/bin/bash\nprintf "%s\\n" "$1" >> {notify_log!r}\n',
+                encoding="utf-8",
+            )
+            os.chmod(fake_notify, 0o755)
+            fake_colab = os.path.join(tmpdir, "fake_colab_ok.sh")
+            pathlib.Path(fake_colab).write_text(
+                '#!/bin/bash\nprintf "Subscription tier: Colab Pro\\nCurrent balance: 90.00 compute units\\nUsage rate: 2.00/hr\\nActive assignments: 1\\n"\n',
+                encoding="utf-8",
+            )
+            os.chmod(fake_colab, 0o755)
+            fake_mcp_py = os.path.join(tmpdir, "fake_mcp_strict.py")
+            pathlib.Path(fake_mcp_py).write_text(
+                "import json, pathlib, re, sys\n"
+                "aip = re.compile(r'^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$')\n"
+                "tool = sys.argv[2]\n"
+                "args = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}\n"
+                "if tool == 'list_runtimes':\n"
+                "    print(json.dumps({'runtimes': [\n"
+                "        {'name': 'runtimes/rt-legacy-20x'},\n"
+                "        {'name': 'runtimes/rt-wedged-20x'},\n"
+                "        {'name': 'runtimes/rt-401check-pt'},\n"
+                "    ]}))\n"
+                "elif tool == 'list_sessions':\n"
+                "    print(json.dumps({'sessions': []}))\n"
+                "elif tool == 'create_session':\n"
+                "    parent, sid = args.get('parent', ''), args.get('sessionId', '')\n"
+                "    if not aip.match(sid):\n"
+                "        sys.stderr.write('ToolError: INVALID_ARGUMENT: Request contains an invalid argument.\\n')\n"
+                "        sys.exit(1)\n"
+                "    if parent == 'runtimes/rt-401check-pt':\n"
+                "        sys.stderr.write('HTTPError: 401 Unauthorized: invalid credentials\\n')\n"
+                "        sys.exit(1)\n"
+                f"    if parent == 'runtimes/rt-wedged-20x' and pathlib.Path({mode_flag!r}).read_text().strip() == 'fail':\n"
+                "        sys.stderr.write('ToolError: FAILED_PRECONDITION: kernel runtime unresponsive\\n')\n"
+                "        sys.exit(1)\n"
+                "    print(json.dumps({'name': f'{parent}/sessions/{sid}'}))\n"
+                "elif tool == 'execute_code':\n"
+                "    print(json.dumps({'stdout': 'ka 999.1\\n'}))\n"
+                "else:\n"
+                "    print('{}')\n",
+                encoding="utf-8",
+            )
+            ka_env = dict(
+                os.environ,
+                KESTREL_HOME=tmpdir,
+                KESTREL_COLAB_BIN=fake_colab,
+                MCP_PY=sys.executable,
+                MCP_BIN=fake_mcp_py,
+                TG_NOTIFY=fake_notify,
+                KA_AUTH_BACKOFF="0",
+                KESTREL_EXEC_ALERT_THRESHOLD="3",
+            )
+            ka_sh = os.path.join(_REPO_ROOT, "keepalive.sh")
+            for idx in range(1, 4):
+                r_ka = sp.run(["bash", ka_sh, "--once"], env=ka_env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(r_ka.returncode, 0, r_ka.stderr or r_ka.stdout)
+                if idx < 3:
+                    self.assertFalse(os.path.exists(os.path.join(tmpdir, "state", "s-20x-slot-02", "exec-alert")))
+
+            # Legacy 20x-slot-01 created valid k-20x-slot-01 session and succeeded!
+            self.assertEqual(
+                pathlib.Path(tmpdir, "state", "20x-slot-01", "mcp_session").read_text(encoding="utf-8").strip(),
+                "runtimes/rt-legacy-20x/sessions/k-20x-slot-01",
+            )
+            # 401 on create_session entered auth-state!
+            self.assertTrue(os.path.isfile(os.path.join(tmpdir, "state", "pro-slot-01", "auth-state")))
+            ka_log = pathlib.Path(tmpdir, "logs", "keepalive.log").read_text(encoding="utf-8")
+            self.assertIn("no session: ToolError: FAILED_PRECONDITION: kernel runtime unresponsive", ka_log)
+            self.assertIn("[pro-slot-01] ALERT AUTH failure", ka_log)
+
+            # 3rd failure wrote exec-alert and pushed Telegram alert!
+            ea_path = os.path.join(tmpdir, "state", "s-20x-slot-02", "exec-alert")
+            self.assertTrue(os.path.isfile(ea_path))
+            ea_obj = json.loads(pathlib.Path(ea_path).read_text(encoding="utf-8"))
+            self.assertEqual(ea_obj["fails"], 3)
+            alerts_txt = pathlib.Path(notify_log).read_text(encoding="utf-8")
+            self.assertIn("⚠️ Colab 保活心跳连续失败 [s-20x-slot-02]（账户: 20x，连续 3 次）", alerts_txt)
+
+            # Panel MUST display degraded heartbeat warning instead of false-green "保活正常"!
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "systemctl_is_active", side_effect=lambda u: "active" if u == tg_bot.KEEPALIVE_SERVICE else "inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+                mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "90.0", "rate": "2.00/hr"}),
+            ):
+                _, prof_deg, _ = tg_bot.get_active_profile()
+                deg_panel = tg_bot.build_panel_text(prof_deg)
+                self.assertNotIn("保活正常", deg_panel)
+                self.assertIn("⚠️ 心跳异常", deg_panel)
+                self.assertIn("连续 3 次", deg_panel)
+
+            # Round 4 recovery clears exec-alert, sends recovery notice, and restores "保活正常"
+            pathlib.Path(mode_flag).write_text("ok", encoding="utf-8")
+            os.unlink(os.path.join(tmpdir, "want", "pro-slot-01"))
+            r_rec = sp.run(["bash", ka_sh, "--once"], env=ka_env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r_rec.returncode, 0, r_rec.stderr or r_rec.stdout)
+            self.assertFalse(os.path.exists(ea_path))
+            alerts_after = pathlib.Path(notify_log).read_text(encoding="utf-8")
+            self.assertIn("✅ Colab 保活心跳已恢复 [s-20x-slot-02]（账户: 20x）", alerts_after)
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "systemctl_is_active", side_effect=lambda u: "active" if u == tg_bot.KEEPALIVE_SERVICE else "inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+                mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "90.0", "rate": "2.00/hr"}),
+            ):
+                ok_panel = tg_bot.build_panel_text(prof_deg)
+                self.assertIn("保活正常", ok_panel)
 
 
 if __name__ == "__main__":

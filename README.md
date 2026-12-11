@@ -85,6 +85,8 @@ Edit `profiles.json` to list one or more accounts (Free, Pro, or Ultra) and set 
 }
 ```
 
+Keep `slot_prefix` and `slot` lowercase with letters, digits, and hyphens, starting with a letter (if a name starts with a digit or includes underscores, Kestrel normalizes it automatically into a valid Colab session ID).
+
 ### 3. Sign in to isolated Colab OAuth sessions
 
 Run `bin/kestrel-login` once per configured account ID. Each account stores its own `0600` OAuth token under `accounts/<account_id>/.config/colab-cli/token.json` across `google-colab-cli` `0.7.x` and `0.8.x+`:

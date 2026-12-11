@@ -158,6 +158,17 @@ def read_txt(p):
     except OSError:
         return ""
 
+def norm_slot(v, p="s-"):
+    s = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9-]+", "-", str(v or "").strip().lower())).strip("-")
+    if not s:
+        return ""
+    if not ("a" <= s[0] <= "z"):
+        p = re.sub(r"[^a-z0-9-]+", "-", str(p or "s-").strip().lower()).strip("-") or "s"
+        if not ("a" <= p[0] <= "z"):
+            p = f"s-{p}"
+        s = f"{p}-{s}"
+    return s[:32].rstrip("-")
+
 accts = {}
 raw_accts = raw.get("accounts")
 used_prim = set()
@@ -166,12 +177,15 @@ if isinstance(raw_accts, dict) and raw_accts:
         if isinstance(acfg, dict) and str(aid).strip():
             k = str(aid).strip()
             m = {mk: str(mv) for mk, mv in acfg.items() if mv is not None}
-            has_exp_slot = bool(str(acfg.get("slot") or "").strip())
-            if not m.get("slot_prefix"):
-                s0 = m.get("slot", "")
-                m["slot_prefix"] = re.sub(r"-[0-9]{2}$", "", s0) if re.search(r"-[0-9]{2}$", s0) else f"{k}-slot"
-            if not m.get("slot"):
-                m["slot"] = f"{m['slot_prefix']}-01"
+            raw_s0 = m.get("slot", "").strip()
+            raw_p0 = m.get("slot_prefix", "").strip()
+            has_exp_slot = bool(raw_s0)
+            if not raw_p0:
+                raw_p0 = re.sub(r"-[0-9]{2}$", "", raw_s0) if re.search(r"-[0-9]{2}$", raw_s0) else f"{k}-slot"
+            m["raw_slot"] = raw_s0
+            m["raw_slot_prefix"] = raw_p0
+            m["slot_prefix"] = norm_slot(raw_p0)[:28].rstrip("-") or "s-slot"
+            m["slot"] = (norm_slot(raw_s0) if raw_s0 else "") or f"{m['slot_prefix']}-01"
             if not has_exp_slot and m["slot"] in used_prim:
                 for idx in range(1, len(raw_accts) + 5):
                     cs = f"{m['slot_prefix']}-{idx:02d}"
@@ -210,9 +224,17 @@ def res_acct(v):
     return ""
 
 def acct_from_slot(s):
+    ns = norm_slot(s)
     for aid, acfg in accts.items():
-        pref = str(acfg.get("slot_prefix") or "").strip()
-        if acfg.get("slot") == s or (pref and s.startswith(pref + "-")):
+        if s in (acfg.get("slot"), acfg.get("raw_slot")) or (ns and ns == acfg.get("slot")):
+            return aid
+    prefs = []
+    for aid, acfg in accts.items():
+        for pf in (str(acfg.get("slot_prefix") or "").strip(), str(acfg.get("raw_slot_prefix") or "").strip()):
+            if pf:
+                prefs.append((len(pf), pf, aid))
+    for _, pref, aid in sorted(prefs, reverse=True):
+        if s.startswith(pref + "-") or (ns and ns.startswith(pref + "-")):
             return aid
     return res_acct(read_txt(os.path.join(ka_dir, "state", s, "account")))
 
@@ -606,12 +628,18 @@ def read_peer_acct():
         try:
             ac = (json.load(open(pf, "r", encoding="utf-8")) or {}).get("accounts") or {}
             if isinstance(ac, dict) and ac:
+                import re as _re
+                def _ns(v):
+                    x = _re.sub(r"-{2,}", "-", _re.sub(r"[^a-z0-9-]+", "-", str(v or "").strip().lower())).strip("-")
+                    return (f"s-{x}" if x and not ("a" <= x[0] <= "z") else x)[:32].rstrip("-")
+                np = _ns(peer)
                 for a, c in ac.items():
                     if not isinstance(c, dict): continue
                     sl0 = str(c.get("slot") or "").strip()
                     dp = f"{a}-slot"
                     pf0 = str(c.get("slot_prefix") or (sl0[:-3] if len(sl0) > 3 and sl0[-3] == "-" and sl0[-2:].isdigit() else dp)).strip()
-                    if sl0 == peer or (pf0 and peer.startswith(pf0 + "-")):
+                    nsl0, npf0 = _ns(sl0), _ns(pf0)[:28].rstrip("-")
+                    if peer in (sl0, nsl0) or (np and np == nsl0) or (pf0 and peer.startswith(pf0 + "-")) or (npf0 and (peer.startswith(npf0 + "-") or (np and np.startswith(npf0 + "-")))):
                         return a
                 return ""
         except Exception:
@@ -904,13 +932,18 @@ try:
                     try:
                         ac_m = (json.load(open(pf, "r", encoding="utf-8")) or {}).get("accounts") or {}
                         if isinstance(ac_m, dict) and ac_m:
+                            def _ns2(v):
+                                x = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9-]+", "-", str(v or "").strip().lower())).strip("-")
+                                return (f"s-{x}" if x and not ("a" <= x[0] <= "z") else x)[:32].rstrip("-")
+                            nsib = _ns2(sib)
                             s_acct = "__NONE__"
                             for a, c in ac_m.items():
                                 if not isinstance(c, dict): continue
                                 sl0 = str(c.get("slot") or "").strip()
                                 dp = f"{a}-slot"
                                 pf0 = str(c.get("slot_prefix") or (sl0[:-3] if len(sl0) > 3 and sl0[-3] == "-" and sl0[-2:].isdigit() else dp)).strip()
-                                if sl0 == sib or (pf0 and sib.startswith(pf0 + "-")):
+                                nsl0, npf0 = _ns2(sl0), _ns2(pf0)[:28].rstrip("-")
+                                if sib in (sl0, nsl0) or (nsib and nsib == nsl0) or (pf0 and sib.startswith(pf0 + "-")) or (npf0 and (sib.startswith(npf0 + "-") or (nsib and nsib.startswith(npf0 + "-")))):
                                     s_acct = a; break
                     except Exception:
                         pass

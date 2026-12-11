@@ -7,6 +7,7 @@ import argparse
 import concurrent.futures
 import errno
 import fcntl
+import hashlib
 import html
 import json
 import os
@@ -128,7 +129,7 @@ SNIPER_BUSY_STATES = ("active", "activating", "reloading", "deactivating")
 SNIPER_STOPPED_STATES = ("inactive", "failed", "not-found", "none")
 INFLIGHT_RESWEEP_DELAYS = (2.5, 2.5)
 INFLIGHT_REAPER_POLL_SEC = 10.0
-SLOT_TRANSIENT_STATE_FILES = ("stop-pending", "identity-alert", "unknown-alert")
+SLOT_TRANSIENT_STATE_FILES = ("stop-pending", "identity-alert", "unknown-alert", "exec-alert", "exec-fails")
 _INFLIGHT_REAPERS_LOCK = threading.Lock()
 _ACTIVE_INFLIGHT_REAPERS: dict[str, str] = {}
 ACTION_RE = re.compile(r"\bACTION=([A-Za-z0-9_]+)\b")
@@ -348,6 +349,33 @@ def load_profiles_config(path: str | None = None) -> tuple[str, dict[str, dict]]
     return default_id, profiles
 
 
+def sanitize_colab_session_id(raw: object) -> str:
+    """Normalize an arbitrary string into a Colab AIP-122 sessionId."""
+    orig = str(raw or "").strip()
+    s = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9-]+", "-", orig.lower())).strip("-")
+    if not s:
+        s = "k-session"
+    elif not ("a" <= s[0] <= "z"):
+        s = f"k-{s}"
+    if len(s) > 63:
+        digest = hashlib.sha1(orig.encode("utf-8")).hexdigest()[:8]
+        s = f"{(s[:54].rstrip('-') or 'k')}-{digest}"
+    return s
+
+
+def normalize_slot_id(raw: object, prefix: str = "s-") -> str:
+    """Normalize slot/slot_prefix to lowercase [a-z][a-z0-9-]* (<= 32 chars)."""
+    s = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9-]+", "-", str(raw or "").strip().lower())).strip("-")
+    if not s:
+        return ""
+    if not ("a" <= s[0] <= "z"):
+        p = re.sub(r"[^a-z0-9-]+", "-", str(prefix or "s-").strip().lower()).strip("-") or "s"
+        if not ("a" <= p[0] <= "z"):
+            p = f"s-{p}"
+        s = f"{p}-{s}"
+    return s[:32].rstrip("-")
+
+
 def _build_account_entry(acct_id: str, cfg: dict | None = None) -> dict[str, str]:
     if not SAFE_ID_RE.match(acct_id):
         raise RuntimeError(f"invalid account id: {acct_id!r}")
@@ -355,14 +383,16 @@ def _build_account_entry(acct_id: str, cfg: dict | None = None) -> dict[str, str
     src = cfg if isinstance(cfg, dict) else {}
     tier = str(src.get("tier") or base.get("tier") or ACCOUNT_TIER_MAP.get(acct_id, acct_id)).strip()
     def_pref = f"{acct_id}-slot"
-    slot_pref = str(src.get("slot_prefix") or base.get("slot_prefix") or "").strip()
+    raw_pref = str(src.get("slot_prefix") or base.get("slot_prefix") or "").strip()
     raw_slot = str(src.get("slot") or base.get("slot") or "").strip()
-    if not slot_pref:
-        slot_pref = re.sub(r"-[0-9]{2}$", "", raw_slot) if re.search(r"-[0-9]{2}$", raw_slot) else def_pref
-    slot = raw_slot or f"{slot_pref}-01"
+    if (raw_slot and not SAFE_ID_RE.match(raw_slot)) or (raw_pref and not SAFE_ID_RE.match(raw_pref)):
+        raise RuntimeError(f"invalid slot/slot_prefix for {acct_id}: {raw_slot!r}/{raw_pref!r}")
+    eff_raw_pref = raw_pref or (re.sub(r"-[0-9]{2}$", "", raw_slot) if re.search(r"-[0-9]{2}$", raw_slot) else def_pref)
+    slot_pref = normalize_slot_id(eff_raw_pref)[:28].rstrip("-")
+    slot = normalize_slot_id(raw_slot) if raw_slot else (f"{slot_pref}-01" if slot_pref else "")
     qp = str(src.get("quota_project") or base.get("quota_project") or "").strip()
     tf = str(src.get("token_file") or f"{KA_DIR}/accounts/{acct_id}/.config/colab-cli/token.json").strip()
-    if not SAFE_ID_RE.match(slot) or not SAFE_ID_RE.match(slot_pref):
+    if not slot or not slot_pref or not SAFE_ID_RE.match(slot) or not SAFE_ID_RE.match(slot_pref):
         raise RuntimeError(f"invalid slot/slot_prefix for {acct_id}: {slot!r}/{slot_pref!r}")
     if not qp:
         raise RuntimeError(f"account '{acct_id}' missing quota_project")
@@ -371,7 +401,17 @@ def _build_account_entry(acct_id: str, cfg: dict | None = None) -> dict[str, str
         ms = ms if 1 <= ms <= 16 else DEFAULT_MAX_SLOTS_PER_ACCOUNT
     except (TypeError, ValueError):
         ms = DEFAULT_MAX_SLOTS_PER_ACCOUNT
-    return {"id": acct_id, "tier": tier, "slot_prefix": slot_pref, "slot": slot, "quota_project": qp, "token_file": tf, "max_slots": ms}
+    return {
+        "id": acct_id,
+        "tier": tier,
+        "slot_prefix": slot_pref,
+        "slot": slot,
+        "raw_slot_prefix": eff_raw_pref,
+        "raw_slot": raw_slot,
+        "quota_project": qp,
+        "token_file": tf,
+        "max_slots": ms,
+    }
 
 
 def load_pool_settings(path: str | None = None) -> tuple[int, list[int]]:
@@ -1281,16 +1321,22 @@ def account_of_slot(slot: str, all_accounts: dict[str, dict] | None = None) -> s
         for cand in (ta, sa):
             if cand and SAFE_ID_RE.match(cand):
                 return cand
+    ns = normalize_slot_id(s)
     for aid, cfg in accts.items():
-        if str(cfg.get("slot") or "").strip() == s:
+        c_slot = str(cfg.get("slot") or "").strip()
+        r_slot = str(cfg.get("raw_slot") or "").strip()
+        if s == c_slot or (r_slot and s == r_slot) or (ns and ns == c_slot):
             return aid
-    by_pref = sorted(
-        ((str(cfg.get("slot_prefix") or "").strip(), aid) for aid, cfg in accts.items()),
-        key=lambda x: len(x[0]),
-        reverse=True,
-    )
-    for pref, aid in by_pref:
-        if pref and s.startswith(pref + "-"):
+    pref_pairs: list[tuple[str, str]] = []
+    for aid, cfg in accts.items():
+        c_pref = str(cfg.get("slot_prefix") or "").strip()
+        r_pref = str(cfg.get("raw_slot_prefix") or "").strip()
+        if c_pref:
+            pref_pairs.append((c_pref, aid))
+        if r_pref and r_pref != c_pref:
+            pref_pairs.append((r_pref, aid))
+    for pref, aid in sorted(pref_pairs, key=lambda x: len(x[0]), reverse=True):
+        if s.startswith(pref + "-") or (ns and ns.startswith(pref + "-")):
             return aid
 
     for cand in (ta, sa):
@@ -1353,21 +1399,51 @@ def is_slot_occupied(slot: str) -> bool:
     return False
 
 
+def _iter_disk_slot_names() -> set[str]:
+    names: set[str] = set()
+    for sub in ("want", "bound"):
+        sdir = f"{KA_DIR}/{sub}"
+        if os.path.isdir(sdir):
+            names.update(fn for fn in os.listdir(sdir) if SAFE_ID_RE.match(fn))
+    tdir = f"{KA_DIR}/state/tasks"
+    if os.path.isdir(tdir):
+        names.update(fn[:-5] for fn in os.listdir(tdir) if fn.endswith(".json") and SAFE_ID_RE.match(fn[:-5]))
+    return names
+
+
+def _occupied_account_slots_on_disk(acct: str, all_accts: dict[str, dict]) -> set[str]:
+    return {
+        fn for fn in _iter_disk_slot_names()
+        if is_slot_occupied(fn) and account_of_slot(fn, all_accts) == acct
+    }
+
+
+def _prioritize_preferred_slot(cands: list[str], preferred_slot: str) -> list[str]:
+    if not preferred_slot:
+        return cands
+    for p_cand in (preferred_slot, normalize_slot_id(preferred_slot)):
+        if p_cand and p_cand in cands:
+            return [p_cand] + [c for c in cands if c != p_cand]
+    return cands
+
+
 def allocate_slot_for_account(
     acct: str,
     acct_cfg: dict | None = None,
     preferred_slot: str = "",
     excluded_slots: set[str] | None = None,
 ) -> str | None:
-    cands = account_slot_candidates(acct, acct_cfg)
-    if preferred_slot and preferred_slot in cands:
-        cands = [preferred_slot] + [c for c in cands if c != preferred_slot]
-    excl = excluded_slots or set()
+    cands = _prioritize_preferred_slot(account_slot_candidates(acct, acct_cfg), preferred_slot)
+    all_accts = _safe_load_accounts()
+    live_acct_slots = _occupied_account_slots_on_disk(acct, all_accts) if all_accts else set()
+    if cands and len(live_acct_slots) >= len(cands):
+        return None
+    blocked = (excluded_slots or set()) | {normalize_slot_id(x) for x in live_acct_slots if x}
     for s in cands:
-        if s in excl or is_slot_occupied(s):
+        if s in blocked or is_slot_occupied(s):
             continue
-        for stale in ("bound", "dead"):
-            remove_file_if_exists(f"{KA_DIR}/{stale}/{s}")
+        remove_file_if_exists(f"{KA_DIR}/bound/{s}")
+        remove_file_if_exists(f"{KA_DIR}/dead/{s}")
         _clear_slot_transient_state(s, include_inflight=False)
         mark_slot_task_stopped(s)
         return s
@@ -2107,14 +2183,14 @@ def _find_hw_session(mcp, runtime: str, slot: str, allow_file_cache: bool = True
                     return cached
             except OSError:
                 pass
-    want = f"{runtime}/sessions/{slot}"
     try:
         data = mcp.call("list_sessions", {"parent": runtime})
     except (Exception, SystemExit):
         return ""
     names = [str(s.get("name") or "") for s in (data.get("sessions") or []) if isinstance(s, dict)]
-    if want in names:
-        return want
+    for cand_sid in (slot, sanitize_colab_session_id(slot) if slot else "", sanitize_colab_session_id(f"hw-{slot}" if slot else "hw-probe")):
+        if cand_sid and f"{runtime}/sessions/{cand_sid}" in names:
+            return f"{runtime}/sessions/{cand_sid}"
     for name in names:
         if name.startswith(runtime + "/sessions/hw") or name.startswith(runtime + "/sessions/"):
             return name
@@ -2164,7 +2240,8 @@ def fetch_hw_stats(profile: dict, token: str = "", chat_id: str = "") -> dict:
     session_name = _find_hw_session(mcp, runtime, slot)
     if not session_name:
         try:
-            res = mcp.call("create_session", {"parent": runtime, "sessionId": f"hw-{slot}"})
+            hw_sid = sanitize_colab_session_id(f"hw-{slot}" if slot else "hw-probe")
+            res = mcp.call("create_session", {"parent": runtime, "sessionId": hw_sid})
             session_name = str(res.get("name") or "")
             created_session = session_name
         except (Exception, SystemExit) as exc:
@@ -2322,6 +2399,32 @@ def match_runtime_spec_short(rt: dict, catalog: dict[str, dict] | None = None) -
     return "CPU" if var == "VARIANT_CPU" else "TPU" if var == "VARIANT_TPU" else "GPU"
 
 
+def _read_slot_exec_alert(slot: str) -> dict | None:
+    s = str(slot or "").strip()
+    if not s or not SAFE_ID_RE.match(s):
+        return None
+    ap = f"{KA_DIR}/state/{s}/exec-alert"
+    if not os.path.isfile(ap):
+        return None
+    try:
+        raw = _read_text_file(ap).strip()
+    except OSError:
+        return None
+    if not raw:
+        return {"fails": 0, "last_error": "heartbeat failed"}
+    try:
+        obj = json.loads(raw)
+        if isinstance(obj, dict):
+            return {
+                "fails": int(obj.get("fails") or 0),
+                "last_error": str(obj.get("last_error") or "").strip(),
+                "first_ts": int(obj.get("first_ts") or 0),
+            }
+    except Exception:
+        pass
+    return {"fails": 0, "last_error": raw[:160]}
+
+
 def discover_slot_states(
     profile: dict | None = None,
     all_accounts: dict[str, dict] | None = None,
@@ -2402,11 +2505,13 @@ def discover_slot_states(
         prog = ""
         if state in ("sniping", "deploying"):
             prog = parse_sniper_progress(read_tail_lines(slot_log_path(slot), 30))
+        exec_alert = _read_slot_exec_alert(slot) if state == "online" else None
         results.append({
             "slot": slot, "account": aid, "tier": tier, "state": state,
             "spec_id": spec_id, "spec_short": spec_short, "deploy_mode": dep_mode,
             "local_port": port, "runtime": bound_rt or str(td.get("runtime_name") or ""),
             "health_ok": health_ok, "race_id": race_id, "progress": prog,
+            "exec_alert": exec_alert,
             "last_error": str(td.get("last_error") or ""), "token_file": acfg["token_file"],
             "quota_project": acfg["quota_project"],
         })
@@ -2487,19 +2592,32 @@ def render_panel_text(
     recipe = get_short_recipe(profile)
     slot_states: list[dict] = snap.get("slot_states") or []
     online_slots = [s for s in slot_states if s["state"] == "online"]
+    degraded_online = [s for s in online_slots if s.get("exec_alert")]
     busy_slots = [s for s in slot_states if s["state"] in ("sniping", "deploying")]
     alert_slots = [s for s in slot_states if s["state"] in ("quota_capped", "entitlement_error", "deploy_failed", "dead")]
     sniper_active = bool(busy_slots) or (snap.get("sniper_state") in SNIPER_BUSY_STATES)
 
     if online_slots or snap.get("health_ok"):
         cnt = max(len(online_slots), 1)
-        title = f"🟢 <b>{esc(short_name)} · 在线 {cnt} 槽位</b>" if cnt > 1 else f"🟢 <b>{esc(short_name)} · 运行中</b>"
+        if degraded_online:
+            title = (
+                f"⚠️ <b>{esc(short_name)} · 在线 {cnt} 槽位（{len(degraded_online)} 心跳异常）</b>"
+                if cnt > 1
+                else f"⚠️ <b>{esc(short_name)} · 运行中（心跳异常）</b>"
+            )
+        else:
+            title = f"🟢 <b>{esc(short_name)} · 在线 {cnt} 槽位</b>" if cnt > 1 else f"🟢 <b>{esc(short_name)} · 运行中</b>"
     elif sniper_active:
         title = f"🟡 <b>{esc(short_name)} · 抢卡/部署中（{max(len(busy_slots), 1)} 槽位）</b>"
     else:
         title = f"⚪ <b>{esc(short_name)} · 空闲待命</b>"
 
-    ka_word = "保活正常" if snap.get("ka_state") == "active" else "保活异常"
+    if snap.get("ka_state") != "active":
+        ka_word = "保活异常"
+    elif degraded_online:
+        ka_word = "⚠️ 心跳异常"
+    else:
+        ka_word = "保活正常"
     sub_base = f"默认：{esc(tier)} · {esc(spec_short)}"
     subtitle = f"{sub_base} · {esc(recipe)}" if recipe else sub_base
 
@@ -2526,7 +2644,17 @@ def render_panel_text(
         if s.get("runtime"):
             bound_rt_set.add(s["runtime"])
         rt_part = f" · <code>{esc(rt_short)}</code>" if rt_short else ""
-        lines.append(f"• 🟢 <code>{esc(s['slot'])}</code> {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> ({esc(p_lbl)}){rt_part}")
+        ea = s.get("exec_alert")
+        if isinstance(ea, dict) and ea:
+            ea_fails = int(ea.get("fails") or 0)
+            ea_err = sanitize(str(ea.get("last_error") or ""), token, chat_id, 72)
+            cnt_part = f"（连续 {ea_fails} 次）" if ea_fails > 0 else ""
+            err_part = f"：<code>{esc(ea_err)}</code>" if ea_err else ""
+            lines.append(
+                f"• ⚠️ <code>{esc(s['slot'])}</code> {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> ({esc(p_lbl)}){rt_part} — ⚠️ 心跳异常{esc(cnt_part)}{err_part}"
+            )
+        else:
+            lines.append(f"• 🟢 <code>{esc(s['slot'])}</code> {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> ({esc(p_lbl)}){rt_part}")
 
     for s in busy_slots:
         if s.get("runtime"):
@@ -2836,7 +2964,8 @@ def build_down_menu_text(slot_states: list[dict]) -> str:
     lines = [f"🛑 <b>停卡 / 关机管理（活跃 {len(slot_states)} 个槽位）</b>", "", "可单独关停/撤单任意单个槽位（不影响同账号其他在线卡），或一键全部关机："]
     for s in slot_states:
         p_lbl = f":{s['local_port']}" if s.get("local_port", 0) > 0 else "纯保活"
-        lines.append(f"• <code>{esc(s['slot'])}</code> · {esc(s['tier'])} · <b>{esc(s['spec_short'])}</b> ({esc(p_lbl)} · {esc(s['state'])})")
+        st_lbl = "online · ⚠️心跳异常" if (s["state"] == "online" and s.get("exec_alert")) else s["state"]
+        lines.append(f"• <code>{esc(s['slot'])}</code> · {esc(s['tier'])} · <b>{esc(s['spec_short'])}</b> ({esc(p_lbl)} · {esc(st_lbl)})")
     return "\n".join(lines)
 
 

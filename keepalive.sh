@@ -110,19 +110,27 @@ load_base_machines(){
   if [ -f "$KA/profiles.json" ]; then
     local dyn
     dyn=$(python3 -c '
-import json, re, sys
-raw = json.load(open(sys.argv[1], encoding="utf-8")) or {}
+import json, os, re, sys
+p_path, ka = sys.argv[1], sys.argv[2]
+raw = json.load(open(p_path, encoding="utf-8")) or {}
 accts = raw.get("accounts")
 id_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+def norm_slot(v, p="s-"):
+    s = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9-]+", "-", str(v or "").strip().lower())).strip("-")
+    if not s: return ""
+    if not ("a" <= s[0] <= "z"):
+        p = (p or "s-").strip().lower()
+        s = (p if p.endswith("-") else p + "-") + s
+    return s[:32].rstrip("-")
 if isinstance(accts, dict) and accts:
     out = []
     for a, c in accts.items():
         a = str(a).strip()
         if not isinstance(c, dict) or ".." in a or not id_re.match(a): continue
-        dp = f"{a}-slot"
         raw_sl = str(c.get("slot") or "").strip()
-        pf = str(c.get("slot_prefix") or (re.sub(r"-[0-9]{2}$", "", raw_sl) if re.search(r"-[0-9]{2}$", raw_sl) else dp)).strip()
-        sl = raw_sl or f"{pf}-01"
+        raw_pf = str(c.get("slot_prefix") or (re.sub(r"-[0-9]{2}$", "", raw_sl) if re.search(r"-[0-9]{2}$", raw_sl) else f"{a}-slot")).strip()
+        pf = norm_slot(raw_pf, "s-")[:28].rstrip("-") or "s-slot"
+        sl = (norm_slot(raw_sl, "s-") if raw_sl else "") or f"{pf}-01"
         if not raw_sl and sl in out:
             for idx in range(1, len(accts) + 5):
                 cand = f"{pf}-{idx:02d}"
@@ -130,8 +138,12 @@ if isinstance(accts, dict) and accts:
                     sl = cand; break
         if sl and ".." not in sl and id_re.match(sl) and sl not in out:
             out.append(sl)
+        leg_sl = raw_sl or f"{raw_pf}-01"
+        if leg_sl and leg_sl != sl and ".." not in leg_sl and id_re.match(leg_sl) and leg_sl not in out:
+            if os.path.exists(os.path.join(ka, "want", leg_sl)) or os.path.exists(os.path.join(ka, "bound", leg_sl)):
+                out.append(leg_sl)
     if out: print(" ".join(out))
-' "$KA/profiles.json" 2>/dev/null || true)
+' "$KA/profiles.json" "$KA" 2>/dev/null || true)
     if [ -n "$dyn" ]; then
       echo "$dyn"
       return 0
@@ -155,22 +167,31 @@ import json, re, sys
 raw = json.load(open(sys.argv[1], encoding="utf-8")) or {}
 s, st_a = sys.argv[2], sys.argv[3]
 id_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+def norm_slot(v, p="s-"):
+    x = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9-]+", "-", str(v or "").strip().lower())).strip("-")
+    if not x: return ""
+    if not ("a" <= x[0] <= "z"):
+        p = (p or "s-").strip().lower()
+        x = (p if p.endswith("-") else p + "-") + x
+    return x[:32].rstrip("-")
 raw_ac = raw.get("accounts")
 accts = {str(k).strip(): v for k, v in raw_ac.items() if isinstance(v, dict) and ".." not in str(k) and id_re.match(str(k).strip())} if isinstance(raw_ac, dict) else {}
 if accts:
     if st_a and st_a in accts:
         print(st_a); sys.exit(0)
-    for a, c in accts.items():
-        if str(c.get("slot") or "").strip() == s:
-            print(a); sys.exit(0)
+    ns = norm_slot(s)
     prefs = []
     for a, c in accts.items():
-        sl = str(c.get("slot") or "").strip()
-        dp = f"{a}-slot"
-        p = str(c.get("slot_prefix") or (re.sub(r"-[0-9]{2}$", "", sl) if re.search(r"-[0-9]{2}$", sl) else dp)).strip()
-        if p: prefs.append((len(p), p, a))
+        raw_sl = str(c.get("slot") or "").strip()
+        raw_pf = str(c.get("slot_prefix") or (re.sub(r"-[0-9]{2}$", "", raw_sl) if re.search(r"-[0-9]{2}$", raw_sl) else f"{a}-slot")).strip()
+        pf = norm_slot(raw_pf)[:28].rstrip("-") or "s-slot"
+        sl = (norm_slot(raw_sl) if raw_sl else "") or f"{pf}-01"
+        if s == sl or (raw_sl and s == raw_sl) or (ns and ns == sl):
+            print(a); sys.exit(0)
+        if pf: prefs.append((len(pf), pf, a))
+        if raw_pf and raw_pf != pf: prefs.append((len(raw_pf), raw_pf, a))
     for _, p, a in sorted(prefs, reverse=True):
-        if s.startswith(p + "-"):
+        if s.startswith(p + "-") or (ns and ns.startswith(p + "-")):
             print(a); sys.exit(0)
     print("__EXPLICIT_NONE__")
 ' "$KA/profiles.json" "$s" "$st_a" 2>/dev/null || true)
@@ -242,6 +263,8 @@ INT=${KESTREL_INTERVAL:-${KA_INT:-240}}; GAPX=${KA_GAP:-$(( INT + 240 ))}
 GONE_NEED=${KA_GONE_NEED:-3}; GONE_PAUSE=${KA_GONE_PAUSE:-20}
 AUTH_WINDOW=${KA_AUTH_WINDOW:-900}; AUTH_BACKOFF=${KA_AUTH_BACKOFF:-30}
 UNKNOWN_WINDOW=${KA_UNKNOWN_WINDOW:-1800}
+EXEC_ALERT_NEED=${KESTREL_EXEC_ALERT_THRESHOLD:-${KA_EXEC_ALERT_NEED:-3}}
+EXEC_ALERT_WINDOW=${KESTREL_EXEC_ALERT_WINDOW:-${KA_UNKNOWN_WINDOW:-900}}
 LOG_MAX_BYTES=${KA_LOG_MAX:-5242880}
 CU_MIN=${KESTREL_CU_MIN:-${KA_CU_MIN:-5}}
 if [ -z "${TG_NOTIFY:-}" ]; then
@@ -292,7 +315,12 @@ discover_machines(){
   MACHINES="${list[*]}"
   for _m in $MACHINES; do
     if [ -z "${FAILS[$_m]+x}" ]; then
-      FAILS[$_m]=0
+      local _ef=0
+      if [ -f "$KA/state/$_m/exec-fails" ]; then
+        _ef=$(tr -dc '0-9' < "$KA/state/$_m/exec-fails" 2>/dev/null || echo 0)
+        [ -z "$_ef" ] && _ef=0
+      fi
+      FAILS[$_m]="$_ef"
       GONE_STREAK[$_m]=0
       UNKNOWN_SINCE[$_m]=""
       LAST_OK[$_m]=""
@@ -348,6 +376,8 @@ setup_machine(){
   M_STOP_PENDING="$M_STATE/stop-pending"
   M_UNKNOWN_ALERT="$M_STATE/unknown-alert"
   M_IDENTITY_ALERT="$M_STATE/identity-alert"
+  M_EXEC_ALERT="$M_STATE/exec-alert"
+  M_EXEC_FAILS="$M_STATE/exec-fails"
   mkdir -p "$M_STATE"
   local _tf
   _tf=$(token_file_of "$M_ACCT") || _tf=""
@@ -432,7 +462,7 @@ protective_stop_machine(){
     return 1
   fi
   if do_stop_machine; then
-    rm -f "$M_WANT" "$M_BOUND" "$M_STOP_PENDING" "$M_IDENTITY_ALERT" "$M_STATE/mcp_session" "$M_STATE/connection.json"
+    rm -f "$M_WANT" "$M_BOUND" "$M_STOP_PENDING" "$M_IDENTITY_ALERT" "$M_EXEC_ALERT" "$M_EXEC_FAILS" "$M_STATE/mcp_session" "$M_STATE/connection.json"
     if [ -f "$KA/state/tasks/$M.json" ]; then
       python3 - "$KA" "$M" <<'PY' >/dev/null 2>&1 || true
 import fcntl, json, os, sys, tempfile, time
@@ -483,9 +513,8 @@ runtime_listed(){
   mcp_list_runtimes > "$OUT.s" 2>&1 & cpid=$!
   wait_bounded "$cpid" 60 10; local src=$?; cpid=""
   local sl; sl=$(cat "$OUT.s" 2>/dev/null)
-  if is_auth_err "$sl"; then echo "$sl"; return 3; fi
-  if [ $src -ne 0 ]; then echo "$sl"; return 2; fi
-  if echo "$sl" | grep -qE '5[0-9][0-9]|timeout|temporar|connection reset|unavailable'; then
+  if [ "$src" -ne 0 ]; then
+    if is_auth_err "$sl"; then echo "$sl"; return 3; fi
     echo "$sl"; return 2
   fi
   local bound; bound=$(read_bound_runtime)
@@ -493,17 +522,37 @@ runtime_listed(){
   return 1
 }
 
+sanitize_exec_err(){
+  printf '%s' "$1" | tr '\r\n' '  ' | sed -E "s/[[:space:]]+/ /g; s/(token|secret|key|cookie|bearer|password|authorization)([=:\"' ]+)[^ ,\"'\}]+/\1\2***/Ig; s/ya29\.[A-Za-z0-9._-]+/ya29.***/g" | cut -c1-180
+}
+
 probe_exec(){
   # Minimal heartbeat: one trivial execute_code. This is what keeps the
   # kernel "active" for Colab's idle detection. Keep it light — no model,
   # no disk scan, no network from the VM side.
-  cat > $KA_TMP <<'PY'
+  cat > "$KA_TMP" <<'PY'
 import time
 print("ka", time.time())
 PY
   : > "$OUT"
-  local session
-  session=$(mcp_ensure_session 2>/dev/null) || { echo "no session"; return 1; }
+  local session s_rc s_err
+  session=$(mcp_ensure_session 2>"$OUT"); s_rc=$?
+  if [ "$s_rc" -ne 0 ] || [ -z "$session" ]; then
+    s_err=$(grep -av '^\s*$' "$OUT" 2>/dev/null | tail -1)
+    s_err=$(sanitize_exec_err "$s_err")
+    [ -z "$s_err" ] && s_err="ensure_session failed (rc=$s_rc)"
+    printf 'no session: %s\n' "$s_err" > "$OUT"
+    if is_auth_err "$s_err"; then
+      printf 'no session: %s\n' "$s_err"
+      return 3
+    fi
+    if [ "$s_rc" -eq 124 ] || printf '%s' "$s_err" | grep -qiE '5[0-9][0-9]|timeout|temporar|connection reset|unavailable|network|deadline_exceeded'; then
+      printf 'no session: %s\n' "$s_err"
+      return 2
+    fi
+    printf 'no session: %s\n' "$s_err"
+    return 1
+  fi
   # mcp_exec is a shell function, which `timeout` cannot run: background
   # it and bound the wait instead (wait_bounded, lib).
   mcp_exec "$session" < "$KA_TMP" > "$OUT" 2>&1 & cpid=$!
@@ -516,6 +565,61 @@ PY
     echo "$err"; return 2
   fi
   echo "$err"; return 1
+}
+
+note_exec_failure(){
+  local err_msg="$1" cur_fails="${FAILS[$M]:-0}"
+  printf '%s\n' "$cur_fails" > "$M_EXEC_FAILS"
+  chmod 600 "$M_EXEC_FAILS" 2>/dev/null || true
+  [ "$cur_fails" -ge "$EXEC_ALERT_NEED" ] || return 0
+  local should_notify
+  should_notify=$(python3 - "$M_EXEC_ALERT" "$M" "$M_ACCT" "$cur_fails" "$EXEC_ALERT_WINDOW" "$err_msg" <<'PY'
+import json, os, sys, tempfile, time
+alert_p, slot, acct, fails_s, win_s, err_msg = sys.argv[1:7]
+fails, win, now = int(fails_s), int(win_s), int(time.time())
+prev = {}
+if os.path.isfile(alert_p):
+    try:
+        prev = json.load(open(alert_p, "r", encoding="utf-8")) or {}
+    except Exception:
+        prev = {}
+first_ts = int(prev.get("first_ts") or now)
+prev_notify = int(prev.get("last_notify_ts") or 0)
+notify = (not prev) or (prev_notify <= 0) or ((now - prev_notify) >= win)
+last_notify = now if notify else prev_notify
+payload = {
+    "slot": slot,
+    "account": acct,
+    "fails": fails,
+    "first_ts": first_ts,
+    "updated_ts": now,
+    "last_notify_ts": last_notify,
+    "last_error": err_msg,
+}
+parent = os.path.dirname(alert_p)
+os.makedirs(parent, exist_ok=True)
+fd, tmp = tempfile.mkstemp(prefix=".exec-alert.", dir=parent)
+os.fchmod(fd, 0o600)
+with os.fdopen(fd, "w", encoding="utf-8") as wf:
+    json.dump(payload, wf, ensure_ascii=False, indent=2)
+os.replace(tmp, alert_p)
+print("1" if notify else "0")
+PY
+  )
+  if [ "$should_notify" = "1" ]; then
+    log "[$M] ALERT consecutive heartbeat failure (${cur_fails}x): $err_msg"
+    notify_tg "⚠️ Colab 保活心跳连续失败 [$M]（账户: $M_ACCT，连续 ${cur_fails} 次）：${err_msg}，内核活跃度未推进，存在空闲回收风险！"
+  fi
+}
+
+clear_exec_alert(){
+  local send_recovery="${1:-0}" had_alert=0
+  [ -f "$M_EXEC_ALERT" ] && had_alert=1
+  rm -f "$M_EXEC_ALERT" "$M_EXEC_FAILS"
+  if [ "$send_recovery" = "1" ] && [ "$had_alert" -eq 1 ]; then
+    log "[$M] heartbeat recovered; exec-alert cleared"
+    notify_tg "✅ Colab 保活心跳已恢复 [$M]（账户: $M_ACCT）"
+  fi
 }
 
 handle_auth(){
@@ -585,7 +689,7 @@ mark_dead(){
   # NO auto-restart: the VM-side dead-watch hook wakes an agent to restart
   # the machine, update the space URL, and re-arm (clear dead + new bound).
   touch "$M_DEAD"
-  rm -f "$M_STATE/mcp_session" "$M_STATE/connection.json"
+  rm -f "$M_EXEC_ALERT" "$M_EXEC_FAILS" "$M_STATE/mcp_session" "$M_STATE/connection.json"
   log "[$M] ALERT runtime gone (authoritative ${GONE_NEED}x; last ok exec ${LAST_OK[$M]:-none}); dead flag set; NOT restarting — waiting for human/agent re-arm"
   notify_tg "🚨 Colab 运行时失联 [$M]（账户: $M_ACCT）：已确认失联 ${GONE_NEED}x，写入 dead/$M（最后正常心跳: ${LAST_OK[$M]:-none}）"
 }
@@ -669,7 +773,7 @@ while true; do
     fi
     out=$(probe_exec); prc=$?
     if [ $prc -eq 0 ]; then
-      FAILS[$M]=0; clear_auth_state; GONE_STREAK[$M]=0; UNKNOWN_SINCE[$M]=""
+      FAILS[$M]=0; clear_auth_state; clear_exec_alert 1; GONE_STREAK[$M]=0; UNKNOWN_SINCE[$M]=""
       rm -f "$M_UNKNOWN_ALERT"
       LAST_OK[$M]=$(date '+%F %T'); log "[$M] ok"
       # Health path identity gate: never act on CU against a mismatched/missing binding.
@@ -680,23 +784,30 @@ while true; do
       fi
       [ $irc -eq 0 ] && rm -f "$M_IDENTITY_ALERT"
     elif [ $prc -eq 3 ]; then
-      handle_auth "$out"
+      handle_auth "$(sanitize_exec_err "$out")"
     elif [ $prc -eq 2 ]; then
       FAILS[$M]=$((FAILS[$M]+1))
-      log "[$M] exec transient (${FAILS[$M]}) (network/5xx/timeout): $(printf '%s' "$out" | sed -E 's/(token|key|secret)[^ ]*/\1=***/Ig' | cut -c1-160)"
+      _clean_err=$(sanitize_exec_err "$out")
+      log "[$M] exec transient (${FAILS[$M]}) (network/5xx/timeout): $_clean_err"
+      note_exec_failure "$_clean_err"
     else
       FAILS[$M]=$((FAILS[$M]+1))
-      log "[$M] exec failed (${FAILS[$M]}): $(printf '%s' "$out" | sed -E 's/(token|key|secret)[^ ]*/\1=***/Ig' | cut -c1-160)"
+      _clean_err=$(sanitize_exec_err "$out")
+      log "[$M] exec failed (${FAILS[$M]}): $_clean_err"
       runtime_listed; sst=$?
       if [ $sst -eq 3 ]; then handle_auth "list_runtimes after exec fail"; continue; fi
       if [ $sst -eq 2 ]; then
         note_unknown "list_runtimes query failed/timeout"
+        note_exec_failure "$_clean_err"
       elif [ $sst -eq 0 ]; then
         log "[$M] runtime still listed; will retry"
+        note_exec_failure "$_clean_err"
       else
         log "[$M] runtime not listed; starting gone confirmation (list+probe, $GONE_NEED x)"
         if confirm_gone; then
           mark_dead
+        else
+          note_exec_failure "$_clean_err"
         fi
       fi
     fi

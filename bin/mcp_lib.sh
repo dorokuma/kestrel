@@ -187,9 +187,28 @@ mcp_runtime_present() {
   printf '%s\n' "$names" | grep -Fxq -- "$want"
 }
 
+# mcp_sanitize_session_id <raw> -- normalize arbitrary slot/session string into
+# a Colab AIP-122 sessionId matching ^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$.
+mcp_sanitize_session_id() {
+  local raw="${1-}"
+  "${MCP_PY:-python3}" -c '
+import hashlib, re, sys
+orig = sys.argv[1].strip()
+s = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9-]+", "-", orig.lower())).strip("-")
+if not s:
+    s = "k-session"
+elif not ("a" <= s[0] <= "z"):
+    s = "k-" + s
+if len(s) > 63:
+    h = hashlib.sha1(orig.encode("utf-8")).hexdigest()[:8]
+    s = (s[:54].rstrip("-") or "k") + "-" + h
+sys.stdout.write(s)
+' "$raw"
+}
+
 # mcp_ensure_session -- print the kernel session name for this runtime,
-# creating it (sessionId $MCP_SESSION_ID) if the local record is missing.
-# Needs the bound runtime in $MCP_BOUND_FILE (or MCP_RUNTIME set).
+# creating it (normalized sessionId from $MCP_SESSION_ID) if the local record
+# is missing. Needs the bound runtime in $MCP_BOUND_FILE (or MCP_RUNTIME set).
 mcp_ensure_session() {
   local runtime session
   runtime="${MCP_RUNTIME:-$(tr -d '[:space:]' < "$MCP_BOUND_FILE" 2>/dev/null)}"
@@ -204,7 +223,10 @@ mcp_ensure_session() {
       return 0
     fi
   fi
-  local sid="${MCP_SESSION_ID:-default-slot-01}"
+  local raw_sid="${MCP_SESSION_ID:-default-slot-01}"
+  local sid
+  sid=$(mcp_sanitize_session_id "$raw_sid")
+  [ -z "$sid" ] && sid="k-session"
   local listed
   listed=$(mcp_call list_sessions "{\"parent\": \"$runtime\"}" 2>/dev/null) || listed=""
   session=$(MCP_SID="$sid" "$MCP_PY" -c '
@@ -217,9 +239,13 @@ for s in r.get("sessions") or []:
         sys.exit(0)
 ' "$listed" 2>/dev/null)
   if [ -z "$session" ]; then
-    local out
-    out=$(mcp_call create_session "{\"parent\": \"$runtime\", \"sessionId\": \"$sid\"}") || return 1
-    session=$("$MCP_PY" -c 'import json,sys; print(json.loads(sys.argv[1])["name"])' "$out")
+    local out rc
+    out=$(mcp_call create_session "{\"parent\": \"$runtime\", \"sessionId\": \"$sid\"}"); rc=$?
+    if [ "$rc" -ne 0 ]; then
+      [ -n "$out" ] && printf '%s\n' "$out" >&2
+      return "$rc"
+    fi
+    session=$("$MCP_PY" -c 'import json,sys; print(json.loads(sys.argv[1])["name"])' "$out") || return 1
   fi
   printf '%s\n' "$session" > "$MCP_SESSION_FILE"
   chmod 600 "$MCP_SESSION_FILE" 2>/dev/null || true

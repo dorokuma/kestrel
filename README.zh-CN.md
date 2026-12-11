@@ -85,6 +85,8 @@ KESTREL_CU_MIN=5
 }
 ```
 
+建议 `slot_prefix` 与 `slot` 以小写字母开头，仅使用小写字母、数字和连字符（若以数字开头或含下划线，Kestrel 会自动规整为合法的 Colab 会话 ID）。
+
 ### 3. 登录各账号的独立 Colab OAuth 会话
 
 对每个账号执行一次 `bin/kestrel-login`。兼容 `google-colab-cli` `0.7.x` 与 `0.8.x+`，各账号令牌会独立保存至 `accounts/<account_id>/.config/colab-cli/token.json`（权限 `0600`）：
