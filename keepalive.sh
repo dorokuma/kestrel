@@ -253,7 +253,6 @@ if [ -z "${TG_NOTIFY:-}" ]; then
     TG_NOTIFY="$DEFAULT_KA/bin/tg_notify.sh"
   fi
 fi
-KA_TMP=/tmp/kestrel_ka_$$.py; OUT=$(mktemp /tmp/kestrel_ka_out.XXXX)
 
 declare -A FAILS GONE_STREAK UNKNOWN_SINCE LAST_OK
 is_in_base_machines(){
@@ -305,8 +304,9 @@ discover_machines
 exec 9>"$LOCK"
 if ! flock -n 9; then
   echo "$(date '+%F %T') another keepalive holds $LOCK; exit" >> "$LOG"
-  rm -f "$OUT"; exit 0
+  exit 0
 fi
+KA_TMP=/tmp/kestrel_ka_$$.py; OUT=$(mktemp /tmp/kestrel_ka_out.XXXX)
 cleanup(){ rm -f "$OUT" "$OUT.s" "$KA_TMP"; [ "$(cat "$PID" 2>/dev/null)" = "$$" ] && rm -f "$PID"; }
 cpid=""; trap cleanup EXIT; trap 'log "keepalive stopped by signal"; [ -n "$cpid" ] && kill -TERM "$cpid" 2>/dev/null; exit 0' TERM INT HUP
 log(){
@@ -591,21 +591,27 @@ mark_dead(){
 }
 
 cu_balance(){
-  local acct="$1" mode="${2:-balance}" tf cfg_dir xdg_dir home kbin raw_u
+  local acct="$1" mode="${2:-balance}" tf py_bin kr_py raw_u
   is_valid_acct_name "$acct" || return 0
   tf=$(token_file_of "$acct") || return 0
   [ -n "$tf" ] && [ -f "$tf" ] || return 0
-  cfg_dir=$(dirname "$tf")
-  if [ "$(basename "$cfg_dir")" = "colab-cli" ] && [ "$(basename "$(dirname "$cfg_dir")")" = ".config" ]; then
-    xdg_dir=$(dirname "$cfg_dir")
-    home=$(dirname "$xdg_dir")
-  else
-    home="$KA/accounts/$acct"
-    xdg_dir="$home/.config"
-  fi
   [ -x "$CC" ] || return 0
-  kbin="${KA_BIN_DIR:-$KA/bin}"
-  raw_u=$(PYTHONPATH="${kbin}${PYTHONPATH:+:$PYTHONPATH}" PYTHON_KEYRING_BACKEND=colab_keyring.AccountFileKeyring COLAB_CLI_TOKEN="$tf" COLAB_TOKEN_FILE="$tf" COLAB_CLI_CONFIG_DIR="$cfg_dir" HOME="$home" XDG_CONFIG_HOME="$xdg_dir" timeout -k 10 60 "$CC" usage 2>/dev/null || true)
+  if [ -x "$KA/.venv/bin/python" ]; then
+    py_bin="$KA/.venv/bin/python"
+  elif [ -x "$KA/venv/bin/python" ]; then
+    py_bin="$KA/venv/bin/python"
+  else
+    py_bin="$(command -v python3 || echo python3)"
+  fi
+  kr_py="${KA_BIN_DIR:-$KA/bin}/colab_keyring.py"
+  if [ ! -f "$kr_py" ] && [ -n "${DEFAULT_KA:-}" ] && [ -f "$DEFAULT_KA/bin/colab_keyring.py" ]; then
+    kr_py="$DEFAULT_KA/bin/colab_keyring.py"
+  fi
+  if [ -f "$kr_py" ]; then
+    raw_u=$(timeout -k 10 60 "$py_bin" "$kr_py" exec --token-file "$tf" "$KA" "$acct" "$CC" usage 2>/dev/null || true)
+  else
+    raw_u=$(COLAB_CLI_TOKEN="$tf" timeout -k 10 60 "$CC" usage 2>/dev/null || true)
+  fi
   if [ "$mode" = "raw" ]; then
     printf '%s\n' "$raw_u"
   else
@@ -732,9 +738,14 @@ while true; do
       continue
     fi
     _U_RAW=$(cu_balance "$_acct" raw)
+    _STIER=$(printf '%s\n' "$_U_RAW" | sed -n 's/^Subscription tier: *\([^\r\n]*\).*/\1/p' | head -1)
+    if [ -n "$_STIER" ] && printf '%s' "$_STIER" | grep -qiE 'free|none'; then
+      continue
+    fi
     B=$(printf '%s\n' "$_U_RAW" | sed -n 's/^Current balance: *\([0-9][0-9.]*\).*/\1/p' | head -1)
     R=$(printf '%s\n' "$_U_RAW" | sed -n 's/^Usage rate: *\([0-9][0-9.]*\).*/\1/p' | head -1)
-    if [ -n "$R" ] && awk "BEGIN{exit !($R == 0)}"; then
+    A=$(printf '%s\n' "$_U_RAW" | sed -n 's/^Active assignments: *\([0-9][0-9]*\).*/\1/p' | head -1)
+    if [ -n "$R" ] && [ -n "$A" ] && awk "BEGIN{exit !($R == 0 && $A >= 1)}"; then
       continue
     fi
     if [ -n "$B" ] && awk "BEGIN{exit !($B<$CU_MIN)}"; then

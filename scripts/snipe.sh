@@ -987,24 +987,22 @@ PY
     else
       _low_tier=$(printf '%s' "$TIER" | tr '[:upper:]' '[:lower:]')
       if [ "$_low_tier" != "free" ] && [ "$_low_tier" != "subscription_tier_free" ] && [ -x "$CC" ] && [ -n "$ACCT_TOKEN_FILE" ] && [ -f "$ACCT_TOKEN_FILE" ]; then
-        _cfg_d=$(dirname "$ACCT_TOKEN_FILE")
-        if [ "$(basename "$_cfg_d")" = "colab-cli" ] && [ "$(basename "$(dirname "$_cfg_d")")" = ".config" ]; then
-          _xdg_d=$(dirname "$_cfg_d")
-          _home_d=$(dirname "$_xdg_d")
-        else
-          _home_d="$KA/accounts/$ACCT"
-          _xdg_d="$_home_d/.config"
-        fi
-        _u_raw=$(PYTHONPATH="${KA_BIN_DIR}${PYTHONPATH:+:$PYTHONPATH}" PYTHON_KEYRING_BACKEND=colab_keyring.AccountFileKeyring COLAB_CLI_TOKEN="$ACCT_TOKEN_FILE" COLAB_TOKEN_FILE="$ACCT_TOKEN_FILE" COLAB_CLI_CONFIG_DIR="$_cfg_d" HOME="$_home_d" XDG_CONFIG_HOME="$_xdg_d" timeout -k 5 25 "$CC" usage 2>/dev/null || true)
+        _u_raw=$(timeout -k 5 25 "$VENV_PY" "$KA_BIN_DIR/colab_keyring.py" exec --token-file "$ACCT_TOKEN_FILE" "$KA" "$ACCT" "$CC" usage 2>/dev/null || true)
         if [ -n "$_u_raw" ]; then
-          _bal=$(printf '%s\n' "$_u_raw" | sed -n 's/^Current balance: *\([0-9][0-9.]*\).*/\1/p' | head -1)
-          _rate=$(printf '%s\n' "$_u_raw" | sed -n 's/^Usage rate: *\([0-9][0-9.]*\).*/\1/p' | head -1)
-          if { [ -z "$_rate" ] || ! awk "BEGIN{exit !($_rate == 0)}"; } && [ -n "$_bal" ] && awk "BEGIN{exit !($_bal < $CU_MIN)}"; then
-            rm -f "$INFLIGHT_FILE"
-            update_task_json "$SLOT" "stopped" "" "low_cu_guard:${_bal}<${CU_MIN}"
-            log "LOW_CU_GUARD (${ACCT}/${TIER}): balance ${_bal} < ${CU_MIN} (rate=${_rate:-unknown}); aborting snipe"
-            notify_tg "🛑 [${SLOT}] ${TIER} (${ACCT}) 当前 CU 余额 ${_bal} 低于保护阈值 ${CU_MIN}，已停止抢卡 ${SPEC_LABEL}"
-            exit 75
+          _sub_tier=$(printf '%s\n' "$_u_raw" | sed -n 's/^Subscription tier: *\([^\r\n]*\).*/\1/p' | head -1)
+          if [ -z "$_sub_tier" ] || ! printf '%s' "$_sub_tier" | grep -qiE 'free|none'; then
+            _bal=$(printf '%s\n' "$_u_raw" | sed -n 's/^Current balance: *\([0-9][0-9.]*\).*/\1/p' | head -1)
+            if [ -n "$_bal" ] && awk "BEGIN{exit !($_bal < $CU_MIN)}"; then
+              if awk "BEGIN{exit !($_bal <= 0)}" && { [ "$SPEC_ID" = "cpu" ] || [ "$SPEC_ID" = "t4" ]; }; then
+                log "pre-create CU balance=${_bal} (<=0) on ${ACCT}/${TIER}; allowing free-fallback spec ${SPEC_ID}"
+              else
+                rm -f "$INFLIGHT_FILE"
+                update_task_json "$SLOT" "stopped" "" "low_cu_guard:${_bal}<${CU_MIN}"
+                log "LOW_CU_GUARD (${ACCT}/${TIER}): balance ${_bal} < ${CU_MIN} for spec=${SPEC_ID}; aborting snipe"
+                notify_tg "🛑 [${SLOT}] ${TIER} (${ACCT}) 当前 CU 余额 ${_bal} 低于保护阈值 ${CU_MIN}，已拦截抢卡 ${SPEC_LABEL}"
+                exit 75
+              fi
+            fi
           fi
         fi
       fi

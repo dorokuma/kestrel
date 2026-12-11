@@ -1674,27 +1674,27 @@ def build_timeline_text(profile: dict, token: str = "", chat_id: str = "") -> st
     return sanitize("\n".join(sections), token, chat_id, limit=MAX_MSG_LEN)
 
 
+def _load_colab_keyring():
+    repo_bin = os.path.join(_REPO_ROOT, "bin")
+    for bdir in (f"{KA_DIR}/bin", repo_bin):
+        if os.path.isfile(os.path.join(bdir, "colab_keyring.py")) and bdir not in sys.path:
+            sys.path.insert(0, bdir)
+    import colab_keyring  # type: ignore
+    return colab_keyring
+
+
 def get_cu_usage(acct: str, token: str = "", chat_id: str = "") -> dict[str, str | bool]:
-    env = os.environ.copy()
     acfg_cu = _safe_load_accounts().get(acct) or {}
     tf_cu = str(acfg_cu.get("token_file") or f"{KA_DIR}/accounts/{acct}/.config/colab-cli/token.json").strip()
-    cfg_d = os.path.dirname(tf_cu)
-    if os.path.basename(cfg_d) == "colab-cli" and os.path.basename(os.path.dirname(cfg_d)) == ".config":
-        xdg_d = os.path.dirname(cfg_d)
-        home_d = os.path.dirname(xdg_d)
-    else:
-        home_d = f"{KA_DIR}/accounts/{acct}"
-        xdg_d = f"{home_d}/.config"
-    env["HOME"] = home_d
-    env["XDG_CONFIG_HOME"] = xdg_d
-    env["COLAB_CLI_TOKEN"] = tf_cu
-    env["COLAB_TOKEN_FILE"] = tf_cu
-    env["COLAB_CLI_CONFIG_DIR"] = cfg_d
-    env["PYTHON_KEYRING_BACKEND"] = "colab_keyring.AccountFileKeyring"
-    kbin = f"{KA_DIR}/bin" if os.path.isfile(f"{KA_DIR}/bin/colab_keyring.py") else os.path.join(_REPO_ROOT, "bin")
-    cur_pp = env.get("PYTHONPATH", "").strip()
-    env["PYTHONPATH"] = f"{kbin}:{cur_pp}" if cur_pp else kbin
-    rc, out = run_cmd([COLAB_BIN, "usage"], env=env, timeout=25)
+    kr = _load_colab_keyring()
+    try:
+        env, sync_ctx = kr.prepare_colab_cli_env(KA_DIR, acct, token_file=tf_cu)
+    except ValueError as exc:
+        return {"ok": False, "error": sanitize(str(exc), token, chat_id, 200)}
+    try:
+        rc, out = run_cmd([COLAB_BIN, "usage"], env=env, timeout=25)
+    finally:
+        kr.finalize_colab_cli_sync(sync_ctx)
     if rc != 0:
         return {"ok": False, "error": sanitize(out or f"rc={rc}", token, chat_id, 200)}
     bal_m = re.search(r"^Current balance:\s*([0-9][0-9.]*)", out, re.M)

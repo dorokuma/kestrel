@@ -2171,8 +2171,14 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             self.assertEqual(captured["argv"], ["--auth", "oauth2", "sessions", "--no-browser"])
             self.assertEqual(captured["backend"], "colab_keyring.AccountFileKeyring")
             self.assertIn(os.path.join(_REPO_ROOT, "bin"), captured["pythonpath"])
+            self.assertEqual(captured["tok"], tok_target)
+            self.assertIn(".cli-home-", os.path.basename(captured["home"]))
+            self.assertNotEqual(os.path.realpath(captured["home"]), os.path.realpath(os.path.join(tmpdir, "accounts", "primary_pro")))
+            bridged_scratch = os.path.join(captured["home"], ".colab-cli-oauth-config.json")
+            self.assertTrue(os.path.isfile(bridged_scratch))
+            self.assertEqual(stat.S_IMODE(os.stat(bridged_scratch).st_mode), 0o600)
 
-            # Verify tg_bot.get_cu_usage injects AccountFileKeyring + PYTHONPATH
+            # Verify tg_bot.get_cu_usage injects AccountFileKeyring + scratch HOME + canonical COLAB_CLI_TOKEN
             seen_env: dict[str, str] = {}
 
             def _capture_cu_cmd(cmd, env=None, timeout=25):
@@ -2189,7 +2195,149 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                 cu_res = tg_bot.get_cu_usage("primary_pro")
             self.assertTrue(cu_res["ok"])
             self.assertEqual(seen_env.get("PYTHON_KEYRING_BACKEND"), "colab_keyring.AccountFileKeyring")
+            self.assertEqual(seen_env.get("COLAB_CLI_TOKEN"), os.path.realpath(tok_target))
+            self.assertIn(".cli-home-", os.path.basename(seen_env.get("HOME", "")))
             self.assertIn(os.path.join(_REPO_ROOT, "bin"), seen_env.get("PYTHONPATH", ""))
+
+    def test_colab_cli_08x_legacy_self_delete_07x_sync_and_uid_isolation(self) -> None:
+        import importlib.util
+        import stat
+        import subprocess as sp
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base_env = dict(os.environ, KESTREL_HOME=tmpdir, KA_DIR=tmpdir)
+            if importlib.util.find_spec("keyring") is None:
+                shim_site = os.path.join(tmpdir, "shim_site")
+                kr_pkg = os.path.join(shim_site, "keyring")
+                os.makedirs(kr_pkg, exist_ok=True)
+                pathlib.Path(kr_pkg, "backend.py").write_text(
+                    "class KeyringBackend:\n    priority = 1\n",
+                    encoding="utf-8",
+                )
+                pathlib.Path(kr_pkg, "__init__.py").write_text(
+                    "import importlib, os\n"
+                    "def _be():\n"
+                    "    m, c = os.environ['PYTHON_KEYRING_BACKEND'].rsplit('.', 1)\n"
+                    "    return getattr(importlib.import_module(m), c)()\n"
+                    "def set_password(s, u, v):\n"
+                    "    _be().set_password(s, u, v)\n"
+                    "def get_password(s, u):\n"
+                    "    return _be().get_password(s, u)\n"
+                    "def delete_password(s, u):\n"
+                    "    _be().delete_password(s, u)\n",
+                    encoding="utf-8",
+                )
+                cur_pp = base_env.get("PYTHONPATH", "").strip()
+                base_env["PYTHONPATH"] = f"{shim_site}:{cur_pp}" if cur_pp else shim_site
+
+            caller_home = os.path.join(tmpdir, "caller_home")
+            os.makedirs(caller_home, exist_ok=True)
+            pathlib.Path(caller_home, ".colab-cli-oauth-config.json").write_text(
+                '{"installed":{"client_id":"oauth-08x"}}',
+                encoding="utf-8",
+            )
+            base_env["HOME"] = caller_home
+
+            # Simulate google-colab-cli 0.8.x: writes/reads keyring and immediately unlinks ~/.config/colab-cli/token.json
+            fake_08x = os.path.join(tmpdir, "fake_colab_08x.py")
+            pathlib.Path(fake_08x).write_text(
+                f"#!{sys.executable}\n"
+                "import json, os, pathlib, sys\n"
+                "import keyring\n"
+                "legacy = os.path.expanduser('~/.config/colab-cli/token.json')\n"
+                "cfg_dir = os.path.dirname(legacy)\n"
+                "os.makedirs(cfg_dir, exist_ok=True)\n"
+                "pathlib.Path(cfg_dir, 'settings.json').write_text('{\"uid_home\":' + json.dumps(os.path.expanduser('~')) + '}', encoding='utf-8')\n"
+                "if 'sessions' in sys.argv:\n"
+                "    assert os.path.isfile(os.path.expanduser('~/.colab-cli-oauth-config.json')), 'missing oauth cfg in scratch HOME'\n"
+                "    keyring.set_password('colab-cli', 'oauth_token', json.dumps({'refresh_token': 'rt-08x-live'}))\n"
+                "    if os.path.exists(legacy):\n"
+                "        os.remove(legacy)\n"
+                "    sys.exit(0)\n"
+                "if 'usage' in sys.argv:\n"
+                "    raw = keyring.get_password('colab-cli', 'oauth_token')\n"
+                "    if os.path.exists(legacy):\n"
+                "        os.remove(legacy)\n"
+                "    if not raw or 'rt-08x-live' not in raw:\n"
+                "        sys.stderr.write('missing keyring token\\n')\n"
+                "        sys.exit(1)\n"
+                "    print('Subscription tier: Colab Pro\\nCurrent balance: 88.40 compute units\\nUsage rate: 0.00/hr\\nActive assignments: 0')\n"
+                "    sys.exit(0)\n"
+                "sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_08x, 0o755)
+            base_env["KESTREL_COLAB_BIN"] = fake_08x
+
+            # 1) kestrel-login with 0.8.x self-delete MUST preserve canonical token.json (0600)
+            login_res = sp.run(
+                ["bash", os.path.join(_REPO_ROOT, "bin", "kestrel-login"), "primary_pro", "--no-browser"],
+                env=base_env,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(login_res.returncode, 0, login_res.stderr or login_res.stdout)
+            canon_tok = os.path.join(tmpdir, "accounts", "primary_pro", ".config", "colab-cli", "token.json")
+            self.assertTrue(os.path.isfile(canon_tok))
+            self.assertEqual(stat.S_IMODE(os.stat(canon_tok).st_mode), 0o600)
+            self.assertIn("rt-08x-live", pathlib.Path(canon_tok).read_text(encoding="utf-8"))
+            self.assertFalse(os.path.exists(os.path.join(tmpdir, "accounts", "primary_pro", ".config", "colab-cli", "settings.json")))
+
+            # 2) Multi-UID isolation (.cli-home-0 vs .cli-home-1000) + repeated 0.8.x _remove_legacy_token() on read
+            kr_cli = os.path.join(_REPO_ROOT, "bin", "colab_keyring.py")
+            for sim_uid in ("0", "1000"):
+                u_res = sp.run(
+                    [sys.executable, kr_cli, "exec", "--uid", sim_uid, tmpdir, "primary_pro", fake_08x, "usage"],
+                    env=base_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                )
+                self.assertEqual(u_res.returncode, 0, u_res.stderr or u_res.stdout)
+                self.assertIn("88.40", u_res.stdout)
+                uid_settings = os.path.join(tmpdir, "accounts", "primary_pro", f".cli-home-{sim_uid}", ".config", "colab-cli", "settings.json")
+                self.assertTrue(os.path.isfile(uid_settings))
+                self.assertTrue(os.path.isfile(canon_tok))
+                self.assertEqual(stat.S_IMODE(os.stat(canon_tok).st_mode), 0o600)
+
+            # 3) tg_bot.get_cu_usage end-to-end against 0.8.x subprocess
+            p_path = _write_two_account_fixture(os.path.join(tmpdir, "profiles.json"))
+            with (
+                mock.patch.dict(os.environ, base_env, clear=False),
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "COLAB_BIN", fake_08x),
+            ):
+                cu_live = tg_bot.get_cu_usage("primary_pro")
+            self.assertTrue(cu_live["ok"], str(cu_live))
+            self.assertEqual(cu_live["balance"], "88.40")
+            self.assertTrue(os.path.isfile(canon_tok))
+
+            # 4) Backward compatibility with 0.7.x (writes only to ~/.config/colab-cli/token.json without keyring)
+            fake_07x = os.path.join(tmpdir, "fake_colab_07x.py")
+            pathlib.Path(fake_07x).write_text(
+                f"#!{sys.executable}\n"
+                "import os, pathlib\n"
+                "legacy = pathlib.Path(os.path.expanduser('~/.config/colab-cli/token.json'))\n"
+                "legacy.parent.mkdir(parents=True, exist_ok=True)\n"
+                "legacy.write_text('{\"refresh_token\":\"rt-07x-file\"}', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_07x, 0o755)
+            env_07x = dict(base_env, KESTREL_COLAB_BIN=fake_07x)
+            res_07x = sp.run(
+                ["bash", os.path.join(_REPO_ROOT, "bin", "kestrel-login"), "legacy_pro"],
+                env=env_07x,
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res_07x.returncode, 0, res_07x.stderr or res_07x.stdout)
+            canon_07x = os.path.join(tmpdir, "accounts", "legacy_pro", ".config", "colab-cli", "token.json")
+            self.assertTrue(os.path.isfile(canon_07x))
+            self.assertEqual(stat.S_IMODE(os.stat(canon_07x).st_mode), 0o600)
+            self.assertIn("rt-07x-file", pathlib.Path(canon_07x).read_text(encoding="utf-8"))
 
     def test_minimal_readme_profiles_json_without_profiles_dict_and_11_spec_snipe_fallback(self) -> None:
         import subprocess as sp
@@ -2256,6 +2404,7 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                 "accounts": {
                     "free_acct": {"tier": "Free", "slot": "free-slot-01", "quota_project": "p-free"},
                     "pro_zero": {"tier": "Pro", "slot": "proz-slot-01", "quota_project": "p-proz"},
+                    "pro_idle_zero": {"tier": "Pro", "slot": "proi-slot-01", "quota_project": "p-proi"},
                     "pro_paid": {"tier": "Pro", "slot": "prop-slot-01", "quota_project": "p-prop"},
                 },
             }
@@ -2264,6 +2413,7 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             for acct, sl, rt in (
                 ("free_acct", "free-slot-01", "runtimes/rt-free-t4"),
                 ("pro_zero", "proz-slot-01", "runtimes/rt-pro-free-quota"),
+                ("pro_idle_zero", "proi-slot-01", "runtimes/rt-pro-stale"),
                 ("pro_paid", "prop-slot-01", "runtimes/rt-pro-paid-l4"),
             ):
                 tok_p = os.path.join(tmpdir, "accounts", acct, ".config", "colab-cli", "token.json")
@@ -2279,11 +2429,13 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             pathlib.Path(fake_colab).write_text(
                 "#!/bin/bash\n"
                 'if [[ "$COLAB_CLI_TOKEN" == *"/free_acct/"* ]]; then\n'
-                '  printf "Current balance: 0.00\\nUsage rate: 0.00/hr\\n"\n'
+                '  printf "Subscription tier: Free\\nCurrent balance: 0.00 compute units\\nUsage rate: 0.00/hr\\nActive assignments: 0\\n"\n'
                 'elif [[ "$COLAB_CLI_TOKEN" == *"/pro_zero/"* ]]; then\n'
-                '  printf "Current balance: 2.00\\nUsage rate: 0.00/hr\\n"\n'
+                '  printf "Subscription tier: Colab Pro\\nCurrent balance: 0.00 compute units\\nUsage rate: 0.00/hr\\nActive assignments: 1\\n"\n'
+                'elif [[ "$COLAB_CLI_TOKEN" == *"/pro_idle_zero/"* ]]; then\n'
+                '  printf "Subscription tier: Colab Pro\\nCurrent balance: 3.20 compute units\\nUsage rate: 0.00/hr\\nActive assignments: 0\\n"\n'
                 'else\n'
-                '  printf "Current balance: 10.00\\nUsage rate: 12.50/hr\\n"\n'
+                '  printf "Subscription tier: Colab Pro\\nCurrent balance: 10.00 compute units\\nUsage rate: 12.50/hr\\nActive assignments: 1\\n"\n'
                 "fi\n",
                 encoding="utf-8",
             )
@@ -2297,6 +2449,7 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                 "    print(json.dumps({'runtimes': [\n"
                 "        {'name': 'runtimes/rt-free-t4'},\n"
                 "        {'name': 'runtimes/rt-pro-free-quota'},\n"
+                "        {'name': 'runtimes/rt-pro-stale'},\n"
                 "        {'name': 'runtimes/rt-pro-paid-l4'},\n"
                 "    ]}))\n"
                 "elif tool == 'execute_code':\n"
@@ -2322,19 +2475,25 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                 timeout=20,
             )
             self.assertEqual(ka_proc.returncode, 0, ka_proc.stderr or ka_proc.stdout)
-            # free_acct (tier=Free, 0.00) and pro_zero (rate=0.00/hr, 2.00) MUST remain alive!
+            # free_acct (tier=Free) and pro_zero (rate=0.00/hr AND Active assignments: 1) MUST remain alive!
             self.assertTrue(os.path.isfile(os.path.join(tmpdir, "want", "free-slot-01")))
             self.assertTrue(os.path.isfile(os.path.join(tmpdir, "want", "proz-slot-01")))
-            # pro_paid (balance=10.00 < .env KESTREL_CU_MIN=15, rate=12.50/hr) MUST be protectively stopped!
+            # pro_idle_zero (3.20 < 15, rate=0.00/hr BUT Active assignments: 0) and pro_paid (10.00 < 15, rate=12.50/hr) MUST stop!
+            self.assertFalse(os.path.exists(os.path.join(tmpdir, "want", "proi-slot-01")))
             self.assertFalse(os.path.exists(os.path.join(tmpdir, "want", "prop-slot-01")))
-            self.assertEqual(pathlib.Path(stopped_log).read_text(encoding="utf-8").strip(), "prop-slot-01")
+            stopped_slots = set(pathlib.Path(stopped_log).read_text(encoding="utf-8").split())
+            self.assertEqual(stopped_slots, {"proi-slot-01", "prop-slot-01"})
 
-            # Also verify snipe.sh pre-snipe CU guard respects Free / 0.00/hr vs active paid low-balance
+            # Verify snipe.sh pre-create LOW_CU_GUARD with realistic idle colab usage (Usage rate: 0.00/hr, Active assignments: 0)
+            create_calls = os.path.join(tmpdir, "create_calls.log")
             mock_mcp = os.path.join(tmpdir, "mock_snipe_mcp.sh")
             pathlib.Path(mock_mcp).write_text(
                 "#!/bin/bash\n"
                 'if [ "$2" = "list_runtimes" ]; then echo \'{"runtimes":[]}\'; exit 0; fi\n'
-                'if [ "$2" = "create_runtime" ]; then echo "{\\"name\\":\\"runtimes/rt-new-$1\\"}"; exit 0; fi\n'
+                'if [ "$2" = "create_runtime" ]; then\n'
+                f'  echo "$1" >> {create_calls!r}\n'
+                '  echo "{\\"name\\":\\"runtimes/rt-new-$1-$$\\"}"; exit 0\n'
+                "fi\n"
                 "exit 0\n",
                 encoding="utf-8",
             )
@@ -2347,15 +2506,29 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                 DISABLE_SYSTEMD_RUN="1",
             )
             snipe_sh = os.path.join(_REPO_ROOT, "scripts", "snipe.sh")
-            # Paid low-balance (10.0 < 15, rate=12.50/hr) -> blocked with rc=75
-            p_paid = sp.run(["bash", snipe_sh, "--slot", "prop-slot-02"], env=dict(snipe_env, COLAB_ACCOUNT="pro_paid"), capture_output=True, text=True, timeout=15)
-            self.assertEqual(p_paid.returncode, 75)
-            # Zero-rate (2.0 < 15, rate=0.00/hr) -> exempted and succeeds (rc=0)
-            p_zero = sp.run(["bash", snipe_sh, "--slot", "proz-slot-02"], env=dict(snipe_env, COLAB_ACCOUNT="pro_zero", COLAB_SPEC="t4"), capture_output=True, text=True, timeout=15)
-            self.assertEqual(p_zero.returncode, 0, p_zero.stderr or p_zero.stdout)
-            # Free tier (0.0 < 15) -> exempted and succeeds (rc=0)
+
+            # 1) Idle Pro with 3.20 CU (< 15, rate=0.00/hr, Active assignments: 0) sniping l4 AND t4 -> BOTH blocked (rc=75, 0 creates)!
+            p_idle_l4 = sp.run(["bash", snipe_sh, "--slot", "proi-slot-02"], env=dict(snipe_env, COLAB_ACCOUNT="pro_idle_zero", COLAB_SPEC="l4"), capture_output=True, text=True, timeout=15)
+            self.assertEqual(p_idle_l4.returncode, 75)
+            p_idle_t4 = sp.run(["bash", snipe_sh, "--slot", "proi-slot-03"], env=dict(snipe_env, COLAB_ACCOUNT="pro_idle_zero", COLAB_SPEC="t4"), capture_output=True, text=True, timeout=15)
+            self.assertEqual(p_idle_t4.returncode, 75)
+            self.assertFalse(os.path.exists(create_calls))
+
+            # 2) Depleted Pro with 0.00 CU (rate=0.00/hr) sniping paid l4 -> blocked (rc=75, 0 creates); free-fallback t4 & cpu -> allowed (rc=0)!
+            p_dep_l4 = sp.run(["bash", snipe_sh, "--slot", "proz-slot-02"], env=dict(snipe_env, COLAB_ACCOUNT="pro_zero", COLAB_SPEC="l4"), capture_output=True, text=True, timeout=15)
+            self.assertEqual(p_dep_l4.returncode, 75)
+            self.assertFalse(os.path.exists(create_calls))
+
+            p_dep_t4 = sp.run(["bash", snipe_sh, "--slot", "proz-slot-03"], env=dict(snipe_env, COLAB_ACCOUNT="pro_zero", COLAB_SPEC="t4"), capture_output=True, text=True, timeout=15)
+            self.assertEqual(p_dep_t4.returncode, 0, p_dep_t4.stderr or p_dep_t4.stdout)
+            p_dep_cpu = sp.run(["bash", snipe_sh, "--slot", "proz-slot-04"], env=dict(snipe_env, COLAB_ACCOUNT="pro_zero", COLAB_SPEC="cpu"), capture_output=True, text=True, timeout=15)
+            self.assertEqual(p_dep_cpu.returncode, 0, p_dep_cpu.stderr or p_dep_cpu.stdout)
+
+            # 3) Free tier (0.00 CU) sniping t4 -> exempted and succeeds (rc=0)
             p_free = sp.run(["bash", snipe_sh, "--slot", "free-slot-02"], env=dict(snipe_env, COLAB_ACCOUNT="free_acct", COLAB_SPEC="t4"), capture_output=True, text=True, timeout=15)
             self.assertEqual(p_free.returncode, 0, p_free.stderr or p_free.stdout)
+            created_accts = pathlib.Path(create_calls).read_text(encoding="utf-8").splitlines()
+            self.assertEqual(created_accts, ["pro_zero", "pro_zero", "free_acct"])
 
     def test_snipe_create_rc_124_preserves_pending_request_id_and_release_bundle(self) -> None:
         import subprocess as sp
