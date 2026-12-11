@@ -168,7 +168,7 @@ Kestrel 按账号调用 `list_runtime_specs` 缓存 30 分钟内的实时 `eligi
 ```
 
 - **三阶段切换与失败自动回滚**：`scripts/hot_swap.py` 使用独立的 `swap-<slot>` MCP 内核会话执行后台预拉取（`prepull`），期间原模型继续正常对外服务；预拉完成后执行切流（`cutover`）并校验本地 `/health` 返回 HTTP `200`，若切流或探活失败则自动回滚至原模型，绝不删除 `bound/<slot>` 释放显卡。
-- **手动 `/switch` 与 API 按名切模双向协同**：`examples/llama_swap_hook.py` 在 Colab 容器内的 `127.0.0.1:18080` 启动 `mostlygeek/llama-swap`（自动拦截 `/dev/shm` 等 `tmpfs` 内存盘路径），将同卡型兼容的多模型写入 `config.yaml`，并为带 `weights` 或 `prepull_cmd` 的模型挂载按需拉取包装器（已缓存权重凭 `.sha256` 校验戳 `<2ms` 直跑 `execvp`，未缓存冷启动期间在 `${PORT}/health` 返回 `HTTP 503` `{"progress": ...}` 为 `llama-swap` 排队续期）。客户端既可请求 `"model": "default"` 跟随面板 `/switch`，也可直接传入具体模型名冷热自动切模；Telegram 面板实时探测本地 `/running` 同步展示 `[默认:... · 在跑:...]` 并修正同配置切回逻辑。
+- **手动 `/switch` 与 API 按名切模双向协同**：`examples/llama_swap_hook.py` 在 Colab 容器内的 `127.0.0.1:18080` 启动 `mostlygeek/llama-swap`（自动拦截 `/dev/shm` 等 `tmpfs` 内存盘路径），将同卡型兼容的多模型写入 `config.yaml`，并为带 `weights` 或 `prepull_cmd` 的模型挂载按需拉取包装器（已缓存权重凭 `.sha256` 校验戳 `<50ms` 直跑 `execvp`，未缓存冷启动期间在 `${PORT}/health` 返回 `HTTP 503` `{"progress": ...}` 为 `llama-swap` 排队续期）。客户端既可请求 `"model": "default"` 跟随面板 `/switch`，也可直接传入具体模型名冷热自动切模；Telegram 面板实时探测本地 `/running` 同步展示 `[默认:... · 在跑:...]` 并修正同配置切回逻辑。
 
 ## 目录结构与本地验证
 

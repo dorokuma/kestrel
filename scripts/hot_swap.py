@@ -961,7 +961,7 @@ def _is_target_model_confirmed_running(plan: SwapPlan) -> bool:
     except urllib.error.HTTPError as exc:
         code = int(exc.code)
         exc.close()
-        return code == 404
+        return code in (404, 405, 501)
     except (urllib.error.URLError, OSError, ValueError):
         return False
     is_swap_router, running_models = _parse_running_models_payload(body)

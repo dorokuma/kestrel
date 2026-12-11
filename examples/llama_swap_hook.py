@@ -14,7 +14,7 @@ auto-switching (warm or cold-start):
                worker under per-model `flock`, writing `<path>.sha256` (`size`, `mtime_ns`,
                `sha256`) and `prepull_cmd` `.done` stamps;
 - `cutover`  — materializes `bin/kestrel_model_runner.py` + `model_specs.json` for models
-               with `weights` or `prepull_cmd` (enabling `<2ms` warm `execvp` handoff or
+               with `weights` or `prepull_cmd` (enabling `<50ms` warm `execvp` handoff or
                on-demand cold download with `127.0.0.1:${PORT}/health` `HTTP 503` progress
                keepalives when an API client requests an uncached model directly), avoids
                rewriting `config.yaml` when unchanged, switches `PUT /api/profiles/active`
@@ -71,60 +71,101 @@ _KESTREL_MODEL_RUNNER_SCRIPT = r'''#!/usr/bin/env python3
 
 from __future__ import annotations
 
-import argparse
-import fcntl
-import hashlib
-import http.server
 import json
 import os
-import pathlib
-import re
 import shlex
-import shutil
-import signal
-import socketserver
-import subprocess
 import sys
-import tempfile
-import threading
-import time
-import urllib.error
-import urllib.request
 
-_OCT_RE = re.compile(r"\\([0-7]{3})")
-_MASK_PATS = (
-    (re.compile(r"\bhf_[A-Za-z0-9]{8,}\b"), "hf_***REDACTED***"),
-    (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+"), r"\1***REDACTED***"),
-    (re.compile(r"(https?://)([^/@\s]+:[^/@\s]+)@"), r"\1***:***@"),
-    (re.compile(r"(?i)([?&](?:token|access_token|api_key|key|sig|signature|auth)=)[^&\s'\"]+"), r"\1***REDACTED***"),
-)
-_SHELL_META = set("|&;<>()$`\n*?[{~")
-_COMPOUND_META = set("|&;\n()`")
-_SHELL_KW = {"if", "for", "while", "until", "case", "{", "!", "exec"}
+_SAFE_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-")
+_SHELL_META = frozenset("|&;<>()$`\n*?[{~")
+_COMPOUND_META = frozenset("|&;\n()`")
+_SHELL_KW = frozenset({"if", "for", "while", "until", "case", "{", "!", "exec"})
 
 
-def _redact(msg: object) -> str:
-    s = str(msg or "")
-    for pat, rep in _MASK_PATS:
-        s = pat.sub(rep, s)
-    return s
+class _RunnerInterrupted(BaseException):
+    def __init__(self, signum: int) -> None:
+        super().__init__(f"interrupted by signal {signum}")
+        self.signum = int(signum)
 
 
 def _safe_slug(raw: str) -> str:
-    return re.sub(r"[^A-Za-z0-9._-]+", "_", str(raw or "").strip()).strip("_")[:48] or "model"
+    out: list[str] = []
+    prev_u = False
+    for ch in str(raw or "").strip():
+        if ch in _SAFE_CHARS:
+            out.append(ch)
+            prev_u = False
+        elif not prev_u:
+            out.append("_")
+            prev_u = True
+    return "".join(out).strip("_")[:48] or "model"
 
 
-def _awrite_text(dst: str, content: str, mode: int = 0o600) -> None:
-    parent = os.path.dirname(os.path.abspath(dst))
-    os.makedirs(parent, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".krunner.", dir=parent)
-    os.fchmod(fd, mode)
-    with os.fdopen(fd, "w", encoding="utf-8") as wf:
-        wf.write(content)
-    os.replace(tmp, dst)
+def _parse_cli_kv(args: list[str]) -> dict[str, str]:
+    kv: dict[str, str] = {}
+    idx = 0
+    while idx < len(args):
+        tok = args[idx]
+        if tok in ("-h", "--help"):
+            kv["--help"] = "1"
+            idx += 1
+        elif tok.startswith("--") and "=" in tok:
+            k, v = tok.split("=", 1)
+            kv[k] = v
+            idx += 1
+        elif tok in ("--spec-file", "--model-id", "--port", "--spec-rev") and idx + 1 < len(args):
+            kv[tok] = args[idx + 1]
+            idx += 2
+        else:
+            raise ValueError(f"unrecognized or incomplete argument: {tok}")
+    return kv
+
+
+def _parse_runner_args(argv: list[str] | None) -> tuple[int, str, str, int, str]:
+    raw_args = list(sys.argv[1:] if argv is None else argv)
+    try:
+        kv = _parse_cli_kv(raw_args)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2, "", "", 0, ""
+    if "--help" in kv:
+        print("usage: kestrel_model_runner.py --spec-file FILE --model-id ID --port PORT [--spec-rev REV]")
+        return 0, "", "", 0, ""
+    for req in ("--spec-file", "--model-id", "--port"):
+        if not kv.get(req):
+            print(f"ERROR: missing required argument {req}", file=sys.stderr)
+            return 2, "", "", 0, ""
+    try:
+        port_val = int(kv["--port"])
+    except ValueError:
+        print(f"ERROR: invalid --port: {kv['--port']!r}", file=sys.stderr)
+        return 2, "", "", 0, ""
+    return -1, kv["--spec-file"], kv["--model-id"], port_val, kv.get("--spec-rev", "").strip()
+
+
+def _read_json_dict(path: str) -> dict | None:
+    try:
+        with open(path, "r", encoding="utf-8") as rf:
+            data = json.load(rf)
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _resolve_model_spec(manifest: dict | None, model_id: str, spec_rev: str) -> dict | None:
+    if not isinstance(manifest, dict):
+        return None
+    if spec_rev:
+        ver_entry = manifest.get(f"{model_id}@{spec_rev}")
+        if isinstance(ver_entry, dict):
+            return ver_entry
+    base_entry = manifest.get(model_id)
+    return base_entry if isinstance(base_entry, dict) else None
 
 
 def _prepull_stamp_path(work_dir: str, model_id: str, prepull_cmd: str) -> str:
+    import hashlib
+
     digest = hashlib.sha256(f"{model_id}\0{prepull_cmd}".encode("utf-8")).hexdigest()[:16]
     return os.path.join(work_dir, "stamps", f"prepull_{_safe_slug(model_id)}_{digest}.done")
 
@@ -132,11 +173,8 @@ def _prepull_stamp_path(work_dir: str, model_id: str, prepull_cmd: str) -> str:
 def _stamp_matches_stat(stamp_p: str, st_size: int, st_mtime_ns: int, want_h: str) -> bool:
     if not os.path.isfile(stamp_p):
         return False
-    try:
-        meta = json.loads(pathlib.Path(stamp_p).read_text(encoding="utf-8"))
-    except Exception:
-        return False
-    if not isinstance(meta, dict):
+    meta = _read_json_dict(stamp_p)
+    if meta is None:
         return False
     if int(meta.get("size", -1)) != st_size or int(meta.get("mtime_ns", -1)) != st_mtime_ns:
         return False
@@ -152,9 +190,10 @@ def _is_weight_ready(w: dict) -> bool:
         st = os.stat(p)
     except OSError:
         return False
-    if _stamp_matches_stat(f"{p}.sha256", st.st_size, st.st_mtime_ns, want_h):
+    stamp_p = f"{p}.sha256"
+    if _stamp_matches_stat(stamp_p, st.st_size, st.st_mtime_ns, want_h):
         return True
-    return (not want_h) and st.st_size > 0
+    return (not want_h) and (not os.path.exists(stamp_p)) and st.st_size > 0
 
 
 def _are_artifacts_ready(work_dir: str, model_id: str, weights: list[dict], prepull_cmd: str) -> bool:
@@ -165,181 +204,10 @@ def _are_artifacts_ready(work_dir: str, model_id: str, weights: list[dict], prep
     return True
 
 
-def _mount_candidates(raw_mp_token: str) -> list[str]:
-    raw_mp = os.path.normpath(_OCT_RE.sub(lambda m: chr(int(m.group(1), 8)), raw_mp_token))
-    cands = [raw_mp]
-    if os.path.exists(raw_mp) or os.path.islink(raw_mp):
-        rmp = os.path.normpath(os.path.realpath(raw_mp))
-        if rmp not in cands:
-            cands.append(rmp)
-    return cands
-
-
-def _find_real_fstype(real_dst: str, mounts_txt: str) -> tuple[str, str]:
-    best_mp, best_fs = "", ""
-    for ln in (mounts_txt or "").splitlines():
-        ps = ln.split()
-        if len(ps) < 3:
-            continue
-        for mp in _mount_candidates(ps[1]):
-            if (mp == "/" or real_dst == mp or real_dst.startswith(mp.rstrip("/") + "/")) and len(mp) >= len(best_mp):
-                best_mp, best_fs = mp, ps[2].strip().lower()
-    return best_mp, best_fs
-
-
-def _check_storage_target(target_path: str, mounts_txt: str, min_free_bytes: int) -> None:
-    if not target_path.startswith("/") or any(c in target_path for c in "\n\r\0"):
-        raise RuntimeError(f"invalid weight path: {target_path!r}")
-    real_dst = os.path.normpath(os.path.realpath(os.path.abspath(target_path)))
-    best_mp, best_fs = _find_real_fstype(real_dst, mounts_txt)
-    if best_fs in ("tmpfs", "ramfs", "devtmpfs"):
-        raise RuntimeError(f"refusing {best_fs} destination {target_path} (-> {real_dst} on {best_mp})")
-    probe_dir = real_dst if os.path.isdir(real_dst) else (os.path.dirname(real_dst) or "/")
-    os.makedirs(probe_dir, exist_ok=True)
-    if min_free_bytes > 0 and shutil.disk_usage(probe_dir).free < min_free_bytes:
-        raise RuntimeError(f"insufficient free disk space under {probe_dir}")
-
-
-def _write_sha256_stamp(path: str, digest_hex: str) -> None:
-    st = os.stat(path)
-    _awrite_text(
-        f"{path}.sha256",
-        json.dumps({"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": digest_hex.lower()}),
-    )
-
-
-def _hash_existing_file(path: str) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as rf:
-        while True:
-            chunk = rf.read(4 * 1024 * 1024)
-            if not chunk:
-                break
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _try_reuse_cached_weight(p: str, w: dict, want_h: str) -> bool:
-    if _is_weight_ready(w):
-        if os.path.isfile(p) and not os.path.isfile(f"{p}.sha256"):
-            _write_sha256_stamp(p, want_h)
-        return True
-    if os.path.isfile(p) and want_h and _hash_existing_file(p) == want_h:
-        _write_sha256_stamp(p, want_h)
-        return True
-    return False
-
-
-def _update_dl_progress(
-    prog: dict, prog_lock: threading.Lock, label: str, downloaded: int, total_len: int, span_start: float, base_span: float
-) -> None:
-    with prog_lock:
-        if total_len > 0:
-            cand = round(span_start + base_span * min(1.0, downloaded / float(total_len)), 4)
-            prog["progress"] = max(float(prog["progress"]), min(0.95, cand))
-        prog["message"] = f"downloading {label} ({downloaded // (1024 * 1024)} MiB)"
-
-
-def _download_url_to_part(
-    url: str, part_p: str, label: str, span_start: float, base_span: float, prog: dict, prog_lock: threading.Lock
-) -> str:
-    h = hashlib.sha256()
-    downloaded = 0
-    try:
-        with urllib.request.urlopen(urllib.request.Request(url), timeout=60) as resp:
-            total_len = int(resp.headers.get("Content-Length") or 0)
-            fd = os.open(part_p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "wb") as wf:
-                while True:
-                    chunk = resp.read(256 * 1024)
-                    if not chunk:
-                        break
-                    wf.write(chunk)
-                    h.update(chunk)
-                    downloaded += len(chunk)
-                    _update_dl_progress(prog, prog_lock, label, downloaded, total_len, span_start, base_span)
-    except urllib.error.HTTPError as exc:
-        code = exc.code
-        exc.close()
-        raise RuntimeError(f"download HTTP {code} for {label}") from None
-    return h.hexdigest()
-
-
-def _stream_download_weight(
-    w: dict, idx: int, total_w: int, mounts_txt: str, min_free_bytes: int, prog: dict, prog_lock: threading.Lock
-) -> None:
-    p = os.path.abspath(str(w["path"]))
-    u = str(w.get("url") or "").strip()
-    want_h = str(w.get("sha256") or "").strip().lower()
-    _check_storage_target(p, mounts_txt, min_free_bytes)
-    if _try_reuse_cached_weight(p, w, want_h):
-        return
-    if not u:
-        raise RuntimeError(f"missing weight file and no download url configured: {p}")
-
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    _check_storage_target(p, mounts_txt, min_free_bytes)
-    part_p = f"{p}.{os.getpid()}.part"
-    base_span = 0.90 / max(1, total_w)
-    try:
-        got_h = _download_url_to_part(u, part_p, os.path.basename(p), 0.03 + idx * base_span, base_span, prog, prog_lock)
-        if want_h and got_h != want_h:
-            raise RuntimeError(f"sha256 mismatch for {p}")
-        os.replace(part_p, p)
-        _write_sha256_stamp(p, got_h)
-    except Exception:
-        if os.path.exists(part_p):
-            try:
-                os.unlink(part_p)
-            except OSError:
-                pass
-        raise
-
-
-class _ReuseHTTPServer(socketserver.TCPServer):
-    allow_reuse_address = True
-
-
-def _start_progress_server(port: int, prog: dict, prog_lock: threading.Lock):
-    class _Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self) -> None:
-            self.close_connection = True
-            with prog_lock:
-                body = json.dumps(
-                    {
-                        "status": "loading",
-                        "progress": float(prog["progress"]),
-                        "message": str(prog["message"]),
-                    }
-                ).encode("utf-8")
-            self.send_response(503)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(body)
-
-        def log_message(self, *_a: object) -> None:
-            return
-
-    httpd = _ReuseHTTPServer(("127.0.0.1", port), _Handler)
-    stop_evt = threading.Event()
-
-    def _tick() -> None:
-        while not stop_evt.wait(0.25):
-            with prog_lock:
-                cur = float(prog["progress"])
-                if cur < 0.99:
-                    prog["progress"] = round(min(0.99, cur + 0.002), 4)
-
-    srv_t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
-    tick_t = threading.Thread(target=_tick, daemon=True)
-    srv_t.start()
-    tick_t.start()
-    return httpd, stop_evt, srv_t
-
-
 def _run_supervised_shell(cmd_s: str) -> None:
+    import signal
+    import subprocess
+
     child = subprocess.Popen(["/bin/sh", "-c", cmd_s], start_new_session=True)
 
     def _forward(signum: int, _frame: object) -> None:
@@ -375,11 +243,351 @@ def _exec_rendered_cmd(rendered_cmd: str) -> None:
     _run_supervised_shell(cmd_s)
 
 
+def _redact(msg: object) -> str:
+    import re
+
+    s = str(msg or "")
+    pats = (
+        (re.compile(r"\bhf_[A-Za-z0-9]{8,}\b"), "hf_***REDACTED***"),
+        (re.compile(r"(?i)(bearer\s+)[A-Za-z0-9._~+/=-]+"), r"\1***REDACTED***"),
+        (re.compile(r"(https?://)([^/@\s]+:[^/@\s]+)@"), r"\1***:***@"),
+        (re.compile(r"(?i)([?&](?:token|access_token|api_key|key|sig|signature|auth)=)[^&\s'\"]+"), r"\1***REDACTED***"),
+    )
+    for pat, rep in pats:
+        s = pat.sub(rep, s)
+    return s
+
+
+def _awrite_text(dst: str, content: str, mode: int = 0o600) -> None:
+    import tempfile
+
+    parent = os.path.dirname(os.path.abspath(dst))
+    os.makedirs(parent, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".krunner.", dir=parent)
+    os.fchmod(fd, mode)
+    with os.fdopen(fd, "w", encoding="utf-8") as wf:
+        wf.write(content)
+    os.replace(tmp, dst)
+
+
+def _mount_candidates(raw_mp_token: str) -> list[str]:
+    import re
+
+    unesc = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), raw_mp_token)
+    raw_mp = os.path.normpath(unesc)
+    cands = [raw_mp]
+    if os.path.exists(raw_mp) or os.path.islink(raw_mp):
+        rmp = os.path.normpath(os.path.realpath(raw_mp))
+        if rmp not in cands:
+            cands.append(rmp)
+    return cands
+
+
+def _find_real_fstype(real_dst: str, mounts_txt: str) -> tuple[str, str]:
+    best_mp, best_fs = "", ""
+    for ln in (mounts_txt or "").splitlines():
+        ps = ln.split()
+        if len(ps) < 3:
+            continue
+        for mp in _mount_candidates(ps[1]):
+            if (mp == "/" or real_dst == mp or real_dst.startswith(mp.rstrip("/") + "/")) and len(mp) >= len(best_mp):
+                best_mp, best_fs = mp, ps[2].strip().lower()
+    return best_mp, best_fs
+
+
+def _check_storage_target(target_path: str, mounts_txt: str, min_free_bytes: int) -> None:
+    import shutil
+
+    if not target_path.startswith("/") or any(c in target_path for c in "\n\r\0"):
+        raise RuntimeError(f"invalid weight path: {target_path!r}")
+    real_dst = os.path.normpath(os.path.realpath(os.path.abspath(target_path)))
+    best_mp, best_fs = _find_real_fstype(real_dst, mounts_txt)
+    if best_fs in ("tmpfs", "ramfs", "devtmpfs"):
+        raise RuntimeError(f"refusing {best_fs} destination {target_path} (-> {real_dst} on {best_mp})")
+    probe_dir = real_dst if os.path.isdir(real_dst) else (os.path.dirname(real_dst) or "/")
+    os.makedirs(probe_dir, exist_ok=True)
+    if min_free_bytes > 0 and shutil.disk_usage(probe_dir).free < min_free_bytes:
+        raise RuntimeError(f"insufficient free disk space under {probe_dir}")
+
+
+def _write_sha256_stamp(path: str, digest_hex: str) -> None:
+    st = os.stat(path)
+    _awrite_text(
+        f"{path}.sha256",
+        json.dumps({"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": digest_hex.lower()}),
+    )
+
+
+def _hash_existing_file(path: str) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path, "rb") as rf:
+        while True:
+            chunk = rf.read(4 * 1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _try_reuse_cached_weight(p: str, w: dict, want_h: str) -> bool:
+    if _is_weight_ready(w):
+        if os.path.isfile(p) and not os.path.isfile(f"{p}.sha256"):
+            _write_sha256_stamp(p, want_h)
+        return True
+    if os.path.isfile(p) and want_h and _hash_existing_file(p) == want_h:
+        _write_sha256_stamp(p, want_h)
+        return True
+    return False
+
+
+def _expected_content_length(headers: object) -> int:
+    if headers is None:
+        return 0
+    get_fn = getattr(headers, "get", None)
+    if not callable(get_fn):
+        return 0
+    if "chunked" in str(get_fn("Transfer-Encoding") or "").lower():
+        return 0
+    raw_cl = str(get_fn("Content-Length") or "").strip()
+    if not raw_cl.isdigit():
+        return 0
+    val = int(raw_cl)
+    return val if val > 0 else 0
+
+
+def _update_dl_progress(
+    prog: dict, prog_lock: object, label: str, downloaded: int, total_len: int, span_start: float, base_span: float
+) -> None:
+    with prog_lock:  # type: ignore[attr-defined]
+        if total_len > 0:
+            cand = min(0.90, round(span_start + base_span * min(1.0, downloaded / float(total_len)), 6))
+            if cand > float(prog["progress"]):
+                prog["progress"] = cand
+        prog["message"] = f"downloading {label} ({downloaded // (1024 * 1024)} MiB)"
+
+
+def _download_url_to_part(
+    url: str, part_p: str, label: str, span_start: float, base_span: float, prog: dict, prog_lock: object
+) -> str:
+    import hashlib
+    import urllib.error
+    import urllib.request
+
+    h = hashlib.sha256()
+    downloaded = 0
+    total_len = 0
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url), timeout=60) as resp:
+            total_len = _expected_content_length(resp.headers)
+            fd = os.open(part_p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as wf:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    wf.write(chunk)
+                    h.update(chunk)
+                    downloaded += len(chunk)
+                    _update_dl_progress(prog, prog_lock, label, downloaded, total_len, span_start, base_span)
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        exc.close()
+        raise RuntimeError(f"download HTTP {code} for {label}") from None
+    if total_len > 0 and downloaded != total_len:
+        raise RuntimeError(f"truncated download for {label}: got {downloaded} of {total_len} bytes")
+    return h.hexdigest()
+
+
+def _sweep_stale_parts(dst_path: str) -> None:
+    parent = os.path.dirname(dst_path)
+    prefix = os.path.basename(dst_path) + "."
+    if not os.path.isdir(parent):
+        return
+    for fn in os.listdir(parent):
+        if fn.startswith(prefix) and fn.endswith(".part"):
+            try:
+                os.unlink(os.path.join(parent, fn))
+            except OSError:
+                pass
+
+
+def _with_exclusive_lock(lock_p: str, fn: object) -> object:
+    import fcntl
+
+    os.makedirs(os.path.dirname(os.path.abspath(lock_p)), exist_ok=True)
+    with open(lock_p, "a+", encoding="utf-8") as lf:
+        try:
+            os.chmod(lock_p, 0o600)
+        except OSError:
+            pass
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            return fn()  # type: ignore[operator]
+        finally:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _weight_lock_path(work_dir: str, dst_path: str) -> str:
+    import hashlib
+
+    real_p = os.path.normpath(os.path.realpath(os.path.abspath(dst_path)))
+    digest = hashlib.sha256(real_p.encode("utf-8")).hexdigest()[:16]
+    return os.path.join(work_dir, "locks", f"w_{digest}.lock")
+
+
+def _download_weight_locked(
+    p: str,
+    u: str,
+    want_h: str,
+    w: dict,
+    idx: int,
+    total_w: int,
+    mounts_txt: str,
+    min_free_bytes: int,
+    prog: dict,
+    prog_lock: object,
+) -> None:
+    if _try_reuse_cached_weight(p, w, want_h):
+        return
+    if not u:
+        raise RuntimeError(f"missing weight file and no download url configured: {p}")
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    _check_storage_target(p, mounts_txt, min_free_bytes)
+    _sweep_stale_parts(p)
+    part_p = f"{p}.{os.getpid()}.part"
+    base_span = 0.88 / max(1, total_w)
+    try:
+        got_h = _download_url_to_part(u, part_p, os.path.basename(p), 0.02 + idx * base_span, base_span, prog, prog_lock)
+        if want_h and got_h != want_h:
+            raise RuntimeError(f"sha256 mismatch for {p}")
+        os.replace(part_p, p)
+        _write_sha256_stamp(p, got_h)
+    except BaseException:
+        if os.path.exists(part_p):
+            try:
+                os.unlink(part_p)
+            except OSError:
+                pass
+        raise
+
+
+def _stream_download_weight(
+    work_dir: str,
+    w: dict,
+    idx: int,
+    total_w: int,
+    mounts_txt: str,
+    min_free_bytes: int,
+    prog: dict,
+    prog_lock: object,
+) -> None:
+    p = os.path.abspath(str(w["path"]))
+    u = str(w.get("url") or "").strip()
+    want_h = str(w.get("sha256") or "").strip().lower()
+    _check_storage_target(p, mounts_txt, min_free_bytes)
+    if _try_reuse_cached_weight(p, w, want_h):
+        return
+    wlock_p = _weight_lock_path(work_dir, p)
+    _with_exclusive_lock(
+        wlock_p,
+        lambda: _download_weight_locked(p, u, want_h, w, idx, total_w, mounts_txt, min_free_bytes, prog, prog_lock),
+    )
+
+
+def _terminate_proc_group(proc: object) -> None:
+    import signal
+    import subprocess
+
+    p = proc  # type: ignore[assignment]
+    for sig, wait_s in ((signal.SIGTERM, 0.5), (signal.SIGKILL, 1.0)):
+        if p.poll() is not None:
+            return
+        try:
+            os.killpg(p.pid, sig)
+        except OSError:
+            try:
+                p.send_signal(sig)
+            except OSError:
+                pass
+        try:
+            p.wait(timeout=wait_s)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def _run_prepull_cmd_supervised(prepull_cmd: str) -> None:
+    import subprocess
+
+    proc = subprocess.Popen(prepull_cmd, shell=True, start_new_session=True, stdin=subprocess.DEVNULL)
+    try:
+        rc = int(proc.wait())
+    finally:
+        if proc.poll() is None:
+            _terminate_proc_group(proc)
+    if rc != 0:
+        raise RuntimeError(f"prepull_cmd failed with exit code {rc}")
+
+
+def _start_progress_server(port: int, prog: dict, prog_lock: object):
+    import http.server
+    import socketserver
+    import threading
+
+    class _ReuseHTTPServer(socketserver.TCPServer):
+        allow_reuse_address = True
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        timeout = 2.0
+
+        def do_GET(self) -> None:
+            self.close_connection = True
+            with prog_lock:  # type: ignore[attr-defined]
+                body = json.dumps(
+                    {
+                        "status": "loading",
+                        "progress": float(prog["progress"]),
+                        "message": str(prog["message"]),
+                    }
+                ).encode("utf-8")
+            self.send_response(503)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_a: object) -> None:
+            return
+
+    httpd = _ReuseHTTPServer(("127.0.0.1", port), _Handler)
+    stop_evt = threading.Event()
+
+    def _tick() -> None:
+        while not stop_evt.wait(1.0):
+            with prog_lock:  # type: ignore[attr-defined]
+                cur = float(prog["progress"])
+                if cur < 0.99:
+                    step = max(1e-6, (0.99 - cur) * 0.0005)
+                    prog["progress"] = min(0.99, round(cur + step, 6))
+
+    srv_t = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    tick_t = threading.Thread(target=_tick, daemon=True)
+    srv_t.start()
+    tick_t.start()
+    return httpd, stop_evt, srv_t
+
+
 def _read_mounts_text() -> str:
     override = os.environ.get("KESTREL_MOUNTS_OVERRIDE")
     if override is not None:
         return override
-    return pathlib.Path("/proc/mounts").read_text(encoding="utf-8") if os.path.isfile("/proc/mounts") else ""
+    if not os.path.isfile("/proc/mounts"):
+        return ""
+    with open("/proc/mounts", "r", encoding="utf-8") as rf:
+        return rf.read()
 
 
 def _pull_missing_under_lock(
@@ -389,77 +597,70 @@ def _pull_missing_under_lock(
     prepull_cmd: str,
     min_free_bytes: int,
     prog: dict,
-    prog_lock: threading.Lock,
+    prog_lock: object,
 ) -> None:
     if _are_artifacts_ready(work_dir, model_id, weights, prepull_cmd):
         return
     mounts_txt = _read_mounts_text()
     for idx, w in enumerate(weights):
-        _stream_download_weight(w, idx, len(weights), mounts_txt, min_free_bytes, prog, prog_lock)
+        _stream_download_weight(work_dir, w, idx, len(weights), mounts_txt, min_free_bytes, prog, prog_lock)
     if not prepull_cmd:
         return
     stamp_p = _prepull_stamp_path(work_dir, model_id, prepull_cmd)
     if os.path.isfile(stamp_p):
         return
-    with prog_lock:
-        prog["progress"] = max(float(prog["progress"]), 0.96)
+    with prog_lock:  # type: ignore[attr-defined]
+        prog["progress"] = max(float(prog["progress"]), 0.90)
         prog["message"] = f"running prepull_cmd for {model_id}"
-    subprocess.run(prepull_cmd, shell=True, check=True, stdin=subprocess.DEVNULL)
+    _run_prepull_cmd_supervised(prepull_cmd)
     _awrite_text(stamp_p, "ok\n")
 
 
-def _acquire_and_pull_artifacts(
+def _install_cold_signals() -> tuple[int, ...]:
+    import signal
+
+    sigs = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+    def _on_sig(signum: int, _frame: object) -> None:
+        for s in sigs:
+            signal.signal(s, signal.SIG_IGN)
+        raise _RunnerInterrupted(signum)
+
+    for s in sigs:
+        signal.signal(s, _on_sig)
+    return sigs
+
+
+def _restore_default_signals(sigs: tuple[int, ...]) -> None:
+    import signal
+
+    for s in sigs:
+        signal.signal(s, signal.SIG_DFL)
+
+
+def _cold_pull_artifacts(
     work_dir: str,
     model_id: str,
+    port: int,
     weights: list[dict],
     prepull_cmd: str,
     min_free_bytes: int,
-    prog: dict,
-    prog_lock: threading.Lock,
-) -> None:
-    locks_dir = os.path.join(work_dir, "locks")
-    os.makedirs(locks_dir, exist_ok=True)
-    lock_p = os.path.join(locks_dir, f"{_safe_slug(model_id)}.lock")
-    with open(lock_p, "a+", encoding="utf-8") as lf:
-        try:
-            os.chmod(lock_p, 0o600)
-        except OSError:
-            pass
-        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-        try:
-            _pull_missing_under_lock(work_dir, model_id, weights, prepull_cmd, min_free_bytes, prog, prog_lock)
-        finally:
-            fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+) -> int:
+    import threading
 
-
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="kestrel_model_runner.py")
-    ap.add_argument("--spec-file", required=True)
-    ap.add_argument("--model-id", required=True)
-    ap.add_argument("--port", type=int, required=True)
-    ap.add_argument("--spec-rev", default="")
-    ns = ap.parse_args(argv)
-
-    work_dir = os.path.dirname(os.path.abspath(ns.spec_file))
-    manifest = json.loads(pathlib.Path(ns.spec_file).read_text(encoding="utf-8"))
-    spec = manifest.get(ns.model_id) if isinstance(manifest, dict) else None
-    if not isinstance(spec, dict):
-        print(f"ERROR: model {ns.model_id!r} missing in {ns.spec_file}", file=sys.stderr)
-        return 2
-
-    rendered_cmd = str(spec.get("raw_cmd") or "").strip().replace("${PORT}", str(ns.port))
-    weights = [w for w in (spec.get("weights") or []) if isinstance(w, dict) and w.get("path")]
-    prepull_cmd = str(spec.get("prepull_cmd") or "").strip()
-    min_free_bytes = int(spec.get("min_free_bytes") or 0)
-
-    if _are_artifacts_ready(work_dir, ns.model_id, weights, prepull_cmd):
-        _exec_rendered_cmd(rendered_cmd)
-
+    sigs = _install_cold_signals()
     prog_lock = threading.Lock()
-    prog: dict[str, object] = {"progress": 0.01, "message": f"preparing {ns.model_id}"}
-    httpd, stop_evt, srv_t = _start_progress_server(int(ns.port), prog, prog_lock)
+    prog: dict[str, object] = {"progress": 0.01, "message": f"preparing {model_id}"}
+    model_lock_p = os.path.join(work_dir, "locks", f"{_safe_slug(model_id)}.lock")
+    httpd, stop_evt, srv_t = _start_progress_server(port, prog, prog_lock)
     try:
-        _acquire_and_pull_artifacts(work_dir, ns.model_id, weights, prepull_cmd, min_free_bytes, prog, prog_lock)
+        _with_exclusive_lock(
+            model_lock_p,
+            lambda: _pull_missing_under_lock(work_dir, model_id, weights, prepull_cmd, min_free_bytes, prog, prog_lock),
+        )
+        return 0
+    except _RunnerInterrupted as sig_exc:
+        return 128 + sig_exc.signum
     except Exception as exc:
         print(f"ERROR: {_redact(exc)}", file=sys.stderr, flush=True)
         return 1
@@ -468,7 +669,31 @@ def main(argv: list[str] | None = None) -> int:
         httpd.shutdown()
         srv_t.join(timeout=2.0)
         httpd.server_close()
+        _restore_default_signals(sigs)
 
+
+def main(argv: list[str] | None = None) -> int:
+    early_rc, spec_file, model_id, port, spec_rev = _parse_runner_args(argv)
+    if early_rc >= 0:
+        return early_rc
+
+    work_dir = os.path.dirname(os.path.abspath(spec_file))
+    spec = _resolve_model_spec(_read_json_dict(spec_file), model_id, spec_rev)
+    if spec is None:
+        print(f"ERROR: model {model_id!r} missing in {spec_file}", file=sys.stderr)
+        return 2
+
+    rendered_cmd = str(spec.get("raw_cmd") or "").strip().replace("${PORT}", str(port))
+    weights = [w for w in (spec.get("weights") or []) if isinstance(w, dict) and w.get("path")]
+    prepull_cmd = str(spec.get("prepull_cmd") or "").strip()
+    min_free_bytes = int(spec.get("min_free_bytes") or 0)
+
+    if _are_artifacts_ready(work_dir, model_id, weights, prepull_cmd):
+        _exec_rendered_cmd(rendered_cmd)
+
+    pull_rc = _cold_pull_artifacts(work_dir, model_id, port, weights, prepull_cmd, min_free_bytes)
+    if pull_rc != 0:
+        return pull_rc
     _exec_rendered_cmd(rendered_cmd)
     return 0
 
@@ -484,6 +709,7 @@ import json
 import os
 import pathlib
 import re
+import signal
 import subprocess
 import tempfile
 import urllib.error
@@ -496,6 +722,12 @@ _MASK_PATS = (
     (re.compile(r"(https?://)([^/@\s]+:[^/@\s]+)@"), r"\1***:***@"),
     (re.compile(r"(?i)([?&](?:token|access_token|api_key|key|sig|signature|auth)=)[^&\s'\"]+"), r"\1***REDACTED***"),
 )
+
+
+class _PrepullInterrupted(BaseException):
+    def __init__(self, signum):
+        super().__init__(f"interrupted by signal {signum}")
+        self.signum = int(signum)
 
 
 def _redact(msg):
@@ -523,6 +755,16 @@ def _awrite_json(dst, payload):
     _awrite_text(dst, json.dumps(payload, ensure_ascii=False))
 
 
+def _mount_cands(raw_tok):
+    raw_mp = os.path.normpath(_OCT_RE.sub(lambda m: chr(int(m.group(1), 8)), raw_tok))
+    cands = [raw_mp]
+    if os.path.exists(raw_mp) or os.path.islink(raw_mp):
+        rmp = os.path.normpath(os.path.realpath(raw_mp))
+        if rmp not in cands:
+            cands.append(rmp)
+    return cands
+
+
 def _check_not_ramfs(target_path, mounts_txt):
     real_dst = os.path.normpath(os.path.realpath(os.path.abspath(target_path)))
     best_mp, best_fs = "", ""
@@ -530,13 +772,7 @@ def _check_not_ramfs(target_path, mounts_txt):
         ps = ln.split()
         if len(ps) < 3:
             continue
-        raw_mp = os.path.normpath(_OCT_RE.sub(lambda m: chr(int(m.group(1), 8)), ps[1]))
-        cands = [raw_mp]
-        if os.path.exists(raw_mp) or os.path.islink(raw_mp):
-            rmp = os.path.normpath(os.path.realpath(raw_mp))
-            if rmp not in cands:
-                cands.append(rmp)
-        for mp in cands:
+        for mp in _mount_cands(ps[1]):
             if (mp == "/" or real_dst == mp or real_dst.startswith(mp.rstrip("/") + "/")) and len(mp) >= len(best_mp):
                 best_mp, best_fs = mp, ps[2].strip().lower()
     if best_fs in ("tmpfs", "ramfs", "devtmpfs"):
@@ -554,24 +790,27 @@ def _hash_file(path):
     return h.hexdigest()
 
 
+def _stamp_meta_matches(stamp_p, st_size, st_mtime_ns, want_h):
+    try:
+        meta = json.loads(pathlib.Path(stamp_p).read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    if not isinstance(meta, dict):
+        return False
+    if int(meta.get("size", -1)) != st_size or int(meta.get("mtime_ns", -1)) != st_mtime_ns:
+        return False
+    return (not want_h) or (str(meta.get("sha256") or "").lower() == want_h)
+
+
 def _is_stamp_valid(path, want_h):
     if not os.path.isfile(path):
         return False
     st = os.stat(path)
     stamp_p = path + ".sha256"
     if os.path.isfile(stamp_p):
-        try:
-            meta = json.loads(pathlib.Path(stamp_p).read_text(encoding="utf-8"))
-            if (
-                isinstance(meta, dict)
-                and int(meta.get("size", -1)) == st.st_size
-                and int(meta.get("mtime_ns", -1)) == st.st_mtime_ns
-                and (not want_h or str(meta.get("sha256") or "").lower() == want_h)
-            ):
-                return True
-        except Exception:
-            pass
-    if not want_h and st.st_size > 0:
+        if _stamp_meta_matches(stamp_p, st.st_size, st.st_mtime_ns, want_h):
+            return True
+    elif not want_h and st.st_size > 0:
         _awrite_json(stamp_p, {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": ""})
         return True
     if want_h and _hash_file(path) == want_h:
@@ -580,14 +819,28 @@ def _is_stamp_valid(path, want_h):
     return False
 
 
-cfg = json.loads(os.environ["KESTREL_PREPULL_CFG"])
-swap_root = str(cfg.get("swap_root") or "/content/kestrel-swap")
-mid = str(cfg.get("model_id") or cfg.get("slot") or "model")
-locks_d = os.path.join(swap_root, "locks")
-os.makedirs(locks_d, exist_ok=True)
-lock_p = os.path.join(locks_d, f"{_safe_slug(mid)}.lock")
-cur_part = ""
-try:
+def _expected_cl(headers):
+    if headers is None or "chunked" in str(headers.get("Transfer-Encoding") or "").lower():
+        return 0
+    raw = str(headers.get("Content-Length") or "").strip()
+    return int(raw) if raw.isdigit() and int(raw) > 0 else 0
+
+
+def _sweep_stale_parts(dst_path):
+    parent = os.path.dirname(dst_path)
+    prefix = os.path.basename(dst_path) + "."
+    if not os.path.isdir(parent):
+        return
+    for fn in os.listdir(parent):
+        if fn.startswith(prefix) and fn.endswith(".part"):
+            try:
+                os.unlink(os.path.join(parent, fn))
+            except OSError:
+                pass
+
+
+def _with_flock(lock_p, fn):
+    os.makedirs(os.path.dirname(os.path.abspath(lock_p)), exist_ok=True)
     with open(lock_p, "a+", encoding="utf-8") as lf:
         try:
             os.chmod(lock_p, 0o600)
@@ -595,58 +848,166 @@ try:
             pass
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         try:
-            mounts_now = (
-                cfg.get("mounts_override")
-                if cfg.get("mounts_override") is not None
-                else (pathlib.Path("/proc/mounts").read_text(encoding="utf-8") if os.path.isfile("/proc/mounts") else "")
-            )
-            for w in cfg["weights"]:
-                p = os.path.abspath(str(w["path"]))
-                u = str(w.get("url") or "")
-                h = str(w.get("sha256") or "").strip().lower()
-                _check_not_ramfs(p, mounts_now)
-                if _is_stamp_valid(p, h):
-                    continue
-                os.makedirs(os.path.dirname(p), exist_ok=True)
-                _check_not_ramfs(p, mounts_now)
-                cur_part = f"{p}.{cfg['run_id']}.part"
-                hasher = hashlib.sha256()
-                try:
-                    with urllib.request.urlopen(urllib.request.Request(u), timeout=60) as resp:
-                        fd = os.open(cur_part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                        with os.fdopen(fd, "wb") as wf:
-                            while True:
-                                chunk = resp.read(256 * 1024)
-                                if not chunk:
-                                    break
-                                wf.write(chunk)
-                                hasher.update(chunk)
-                except urllib.error.HTTPError as he:
-                    hc = he.code
-                    he.close()
-                    raise RuntimeError(f"download HTTP {hc} for {os.path.basename(p)}") from None
-                got_h = hasher.hexdigest()
-                if h and got_h != h:
-                    raise RuntimeError("sha256 mismatch: " + p)
-                os.replace(cur_part, p)
-                cur_part = ""
-                st = os.stat(p)
-                _awrite_json(p + ".sha256", {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": got_h})
-            if cfg["prepull_cmd"]:
-                subprocess.run(cfg["prepull_cmd"], shell=True, check=True, stdin=subprocess.DEVNULL)
-                if cfg.get("model_id"):
-                    dg = hashlib.sha256(f"{cfg['model_id']}\0{cfg['prepull_cmd']}".encode("utf-8")).hexdigest()[:16]
-                    _awrite_text(os.path.join(swap_root, "stamps", f"prepull_{_safe_slug(cfg['model_id'])}_{dg}.done"), "ok\n")
-            _awrite_json(cfg["status_file"], {"state": "done", "run_id": cfg["run_id"]})
+            return fn()
         finally:
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-except Exception as exc:
-    if cur_part:
+
+
+def _stream_url_to_part(u, part_p, label):
+    hasher = hashlib.sha256()
+    got_bytes = 0
+    exp_len = 0
+    try:
+        with urllib.request.urlopen(urllib.request.Request(u), timeout=60) as resp:
+            exp_len = _expected_cl(resp.headers)
+            fd = os.open(part_p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            with os.fdopen(fd, "wb") as wf:
+                while True:
+                    chunk = resp.read(256 * 1024)
+                    if not chunk:
+                        break
+                    wf.write(chunk)
+                    hasher.update(chunk)
+                    got_bytes += len(chunk)
+    except urllib.error.HTTPError as he:
+        hc = he.code
+        he.close()
+        raise RuntimeError(f"download HTTP {hc} for {label}") from None
+    if exp_len > 0 and got_bytes != exp_len:
+        raise RuntimeError(f"truncated download for {label}: got {got_bytes} of {exp_len} bytes")
+    return hasher.hexdigest()
+
+
+def _download_weight_locked(p, u, want_h, run_id, mounts_txt):
+    if _is_stamp_valid(p, want_h):
+        return
+    if not u:
+        raise RuntimeError(f"missing weight file and no download url configured: {p}")
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    _check_not_ramfs(p, mounts_txt)
+    _sweep_stale_parts(p)
+    part_p = f"{p}.{run_id}.{os.getpid()}.part"
+    try:
+        got_h = _stream_url_to_part(u, part_p, os.path.basename(p))
+        if want_h and got_h != want_h:
+            raise RuntimeError("sha256 mismatch: " + p)
+        os.replace(part_p, p)
+        st = os.stat(p)
+        _awrite_json(p + ".sha256", {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": got_h})
+    except BaseException:
+        if os.path.exists(part_p):
+            try:
+                os.unlink(part_p)
+            except OSError:
+                pass
+        raise
+
+
+def _download_one_weight(locks_d, w, run_id, mounts_txt):
+    p = os.path.abspath(str(w["path"]))
+    u = str(w.get("url") or "")
+    h = str(w.get("sha256") or "").strip().lower()
+    _check_not_ramfs(p, mounts_txt)
+    if _is_stamp_valid(p, h):
+        return
+    real_p = os.path.normpath(os.path.realpath(p))
+    w_lock = os.path.join(locks_d, f"w_{hashlib.sha256(real_p.encode('utf-8')).hexdigest()[:16]}.lock")
+    _with_flock(w_lock, lambda: _download_weight_locked(p, u, h, run_id, mounts_txt))
+
+
+def _terminate_pgrp(proc):
+    for sig, wait_s in ((signal.SIGTERM, 0.5), (signal.SIGKILL, 1.0)):
+        if proc.poll() is not None:
+            return
         try:
-            os.unlink(cur_part)
+            os.killpg(proc.pid, sig)
         except OSError:
-            pass
-    _awrite_json(cfg["status_file"], {"state": "error", "run_id": cfg["run_id"], "error": _redact(exc)})
+            try:
+                proc.send_signal(sig)
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=wait_s)
+            return
+        except subprocess.TimeoutExpired:
+            continue
+
+
+def _run_one_prepull_step(work_dir, step_mid, cmd_s):
+    if not cmd_s:
+        return
+    stamp_p = ""
+    if step_mid:
+        dg = hashlib.sha256(f"{step_mid}\0{cmd_s}".encode("utf-8")).hexdigest()[:16]
+        stamp_p = os.path.join(work_dir, "stamps", f"prepull_{_safe_slug(step_mid)}_{dg}.done")
+        if os.path.isfile(stamp_p):
+            return
+    proc = subprocess.Popen(cmd_s, shell=True, start_new_session=True, stdin=subprocess.DEVNULL)
+    try:
+        rc = int(proc.wait())
+    finally:
+        if proc.poll() is None:
+            _terminate_pgrp(proc)
+    if rc != 0:
+        raise RuntimeError(f"prepull_cmd failed with exit code {rc}")
+    if stamp_p:
+        _awrite_text(stamp_p, "ok\n")
+
+
+def _resolve_prepull_steps(cfg):
+    raw_steps = cfg.get("prepull_steps")
+    if isinstance(raw_steps, list) and raw_steps:
+        return [(str(x[0] or "").strip(), str(x[1] or "").strip()) for x in raw_steps if isinstance(x, (list, tuple)) and len(x) == 2]
+    cmd = str(cfg.get("prepull_cmd") or "").strip()
+    return [(str(cfg.get("model_id") or "").strip(), cmd)] if cmd else []
+
+
+def _install_worker_signals():
+    sigs = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+
+    def _on_sig(signum, _frame):
+        for s in sigs:
+            signal.signal(s, signal.SIG_IGN)
+        raise _PrepullInterrupted(signum)
+
+    for s in sigs:
+        signal.signal(s, _on_sig)
+
+
+_install_worker_signals()
+cfg = json.loads(os.environ["KESTREL_PREPULL_CFG"])
+state_file = str(cfg.get("status_file") or "")
+work_dir = str(
+    cfg.get("work_dir")
+    or cfg.get("swap_root")
+    or (os.path.dirname(os.path.abspath(state_file)) if state_file else "")
+    or "/content/kestrel-swap"
+)
+mid = str(cfg.get("model_id") or cfg.get("slot") or "model")
+locks_d = os.path.join(work_dir, "locks")
+lock_p = os.path.join(locks_d, f"{_safe_slug(mid)}.lock")
+
+
+def _worker_locked_body():
+    mounts_now = (
+        cfg.get("mounts_override")
+        if cfg.get("mounts_override") is not None
+        else (pathlib.Path("/proc/mounts").read_text(encoding="utf-8") if os.path.isfile("/proc/mounts") else "")
+    )
+    for w in cfg["weights"]:
+        _download_one_weight(locks_d, w, cfg["run_id"], mounts_now)
+    for step_mid, cmd_s in _resolve_prepull_steps(cfg):
+        _run_one_prepull_step(work_dir, step_mid, cmd_s)
+    _awrite_json(state_file, {"state": "done", "run_id": cfg["run_id"]})
+
+
+try:
+    _with_flock(lock_p, _worker_locked_body)
+except _PrepullInterrupted as sig_exc:
+    _awrite_json(state_file, {"state": "error", "run_id": cfg["run_id"], "error": f"interrupted by signal {sig_exc.signum}"})
+    raise SystemExit(128 + sig_exc.signum)
+except Exception as exc:
+    _awrite_json(state_file, {"state": "error", "run_id": cfg["run_id"], "error": _redact(exc)})
 """
 
 _REMOTE_PREPULL_INIT_BODY = r"""
@@ -961,10 +1322,46 @@ def terminate_pid_group(pid):
             time.sleep(0.05)
 
 
+def merge_versioned_specs(cur_txt, new_txt):
+    if not cur_txt:
+        return new_txt
+    try:
+        cur_obj = json.loads(cur_txt)
+        new_obj = json.loads(new_txt)
+    except Exception:
+        return new_txt
+    if not isinstance(cur_obj, dict) or not isinstance(new_obj, dict):
+        return new_txt
+    hist = [(k, v) for k, v in cur_obj.items() if "@" in str(k) and k not in new_obj and isinstance(v, dict)]
+    for k, v in hist[-64:]:
+        new_obj[k] = v
+    return json.dumps(new_obj, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+
+
+def sync_model_specs(specs_p, specs_bak_p, specs_txt, restore):
+    if restore:
+        if os.path.isfile(specs_bak_p):
+            sync_file_if_changed(specs_p, pathlib.Path(specs_bak_p).read_text(encoding="utf-8"), mode=0o600)
+        elif specs_txt:
+            sync_file_if_changed(specs_p, specs_txt, mode=0o600)
+        return
+    if not specs_txt:
+        if os.path.isfile(specs_p):
+            awrite(specs_bak_p, pathlib.Path(specs_p).read_text(encoding="utf-8"), mode=0o600)
+        return
+    cur_specs = pathlib.Path(specs_p).read_text(encoding="utf-8") if os.path.isfile(specs_p) else None
+    merged_txt = merge_versioned_specs(cur_specs, specs_txt)
+    if cur_specs is not None and cur_specs != merged_txt:
+        awrite(specs_bak_p, cur_specs, mode=0o600)
+    sync_file_if_changed(specs_p, merged_txt, mode=0o600)
+
+
+specs_p = os.path.join(root_d, "model_specs.json")
+specs_bak_p = specs_p + ".prev"
 specs_txt = str(P.get("specs_json") or "")
-if specs_txt:
+if specs_txt or (P["restore"] and os.path.isfile(specs_bak_p)):
     sync_file_if_changed(os.path.join(bin_d, "kestrel_model_runner.py"), RUNNER_CODE, mode=0o755)
-    sync_file_if_changed(os.path.join(root_d, "model_specs.json"), specs_txt, mode=0o600)
+sync_model_specs(specs_p, specs_bak_p, specs_txt, bool(P["restore"]))
 
 swap_bin = os.environ.get("LLAMA_SWAP_BIN") or shutil.which("llama-swap") or os.path.join(bin_d, "llama-swap")
 if not os.path.isfile(swap_bin):
@@ -1244,24 +1641,33 @@ def _to_runner_manifest_entry(m: dict) -> dict:
     }
 
 
+def _compute_spec_rev(entry: dict) -> str:
+    payload = json.dumps(entry, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()[:12]
+
+
 def build_model_specs_manifest(profiles_map: dict[str, dict]) -> dict[str, dict]:
-    """Return deterministic {model_id: spec_dict} for all compatible models requiring lazy pull/prepull."""
+    """Return deterministic {model_id & model_id@rev12: spec_dict} for models requiring lazy pull/prepull."""
     manifest: dict[str, dict] = {}
     for pid in sorted(profiles_map):
         prof = profiles_map.get(pid)
         if not isinstance(prof, dict):
             continue
         for item in extract_profile_swap_models(pid, prof):
-            if item["needs_runner"] and item["model_id"] not in manifest:
-                manifest[item["model_id"]] = _to_runner_manifest_entry(item)
+            if not item["needs_runner"]:
+                continue
+            entry = _to_runner_manifest_entry(item)
+            rev = _compute_spec_rev(entry)
+            mid = item["model_id"]
+            manifest.setdefault(mid, entry)
+            manifest.setdefault(f"{mid}@{rev}", entry)
     return manifest
 
 
 def _effective_model_cmd(m: dict, work_dir: str, python_bin: str) -> str:
     if not m.get("needs_runner"):
         return str(m["raw_cmd"])
-    entry = _to_runner_manifest_entry(m)
-    rev = hashlib.sha256(json.dumps(entry, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()[:12]
+    rev = _compute_spec_rev(_to_runner_manifest_entry(m))
     runner_p = os.path.join(work_dir, "bin", "kestrel_model_runner.py")
     specs_p = os.path.join(work_dir, "model_specs.json")
     return (
@@ -1360,15 +1766,54 @@ def _sync_file_if_changed(path: str, content: str, mode: int = 0o600) -> bool:
     return True
 
 
-def materialize_swap_runner_assets(work_dir: str, profiles_map: dict[str, dict]) -> tuple[str, str, dict[str, dict]]:
-    """Materialize bin/kestrel_model_runner.py (0755) and model_specs.json (0600) without redundant disk writes."""
+def _merge_versioned_manifest_text(cur_txt: str | None, new_txt: str) -> str:
+    if not cur_txt:
+        return new_txt
+    try:
+        cur_obj = json.loads(cur_txt)
+        new_obj = json.loads(new_txt)
+    except Exception:
+        return new_txt
+    if not isinstance(cur_obj, dict) or not isinstance(new_obj, dict):
+        return new_txt
+    hist = [(k, v) for k, v in cur_obj.items() if "@" in str(k) and k not in new_obj and isinstance(v, dict)]
+    for k, v in hist[-64:]:
+        new_obj[k] = v
+    return json.dumps(new_obj, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+
+
+def _sync_local_model_specs_file(specs_p: str, specs_txt: str, restore_prev_backup: bool) -> None:
+    specs_bak_p = f"{specs_p}.prev"
+    if restore_prev_backup:
+        if os.path.isfile(specs_bak_p):
+            _sync_file_if_changed(specs_p, pathlib.Path(specs_bak_p).read_text(encoding="utf-8"), mode=0o600)
+        elif specs_txt:
+            _sync_file_if_changed(specs_p, specs_txt, mode=0o600)
+        return
+    if not specs_txt:
+        if os.path.isfile(specs_p):
+            _atomic_write_text(specs_bak_p, pathlib.Path(specs_p).read_text(encoding="utf-8"), mode=0o600)
+        return
+    cur_specs = pathlib.Path(specs_p).read_text(encoding="utf-8") if os.path.isfile(specs_p) else None
+    merged_txt = _merge_versioned_manifest_text(cur_specs, specs_txt)
+    if cur_specs is not None and cur_specs != merged_txt:
+        _atomic_write_text(specs_bak_p, cur_specs, mode=0o600)
+    _sync_file_if_changed(specs_p, merged_txt, mode=0o600)
+
+
+def materialize_swap_runner_assets(
+    work_dir: str,
+    profiles_map: dict[str, dict],
+    restore_prev_backup: bool = False,
+) -> tuple[str, str, dict[str, dict]]:
+    """Materialize bin/kestrel_model_runner.py (0755) and model_specs.json (0600) with .prev rollback support."""
     runner_p = os.path.join(work_dir, "bin", "kestrel_model_runner.py")
     specs_p = os.path.join(work_dir, "model_specs.json")
     manifest = build_model_specs_manifest(profiles_map)
-    if manifest:
+    specs_txt = json.dumps(manifest, sort_keys=True, indent=2, ensure_ascii=False) + "\n" if manifest else ""
+    if manifest or (restore_prev_backup and os.path.isfile(f"{specs_p}.prev")):
         _sync_file_if_changed(runner_p, _KESTREL_MODEL_RUNNER_SCRIPT, mode=0o755)
-        specs_txt = json.dumps(manifest, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
-        _sync_file_if_changed(specs_p, specs_txt, mode=0o600)
+    _sync_local_model_specs_file(specs_p, specs_txt, restore_prev_backup)
     return runner_p, specs_p, manifest
 
 
@@ -1569,7 +2014,11 @@ def switch_local_llama_swap(
 ) -> None:
     """Sync runner assets + config.yaml with reload barrier, PUT /api/profiles/active {"name": ...}, and verify /health."""
     if profiles_map is not None:
-        materialize_swap_runner_assets(os.path.dirname(os.path.abspath(config_path)), profiles_map)
+        materialize_swap_runner_assets(
+            os.path.dirname(os.path.abspath(config_path)),
+            profiles_map,
+            restore_prev_backup=restore_prev_backup,
+        )
     root = base_url.rstrip("/")
     desired, cur_txt, cfg_changed = _plan_swap_config_sync(
         config_path, yaml_text, active_profile_id, active_model_id, restore_prev_backup
@@ -1711,22 +2160,28 @@ def _build_remote_prepull_start_code(
     prepull_cmd: str,
     min_free_gb: float,
     run_id: str = "",
-    work_dir: str = "/tmp",
+    work_dir: str = REMOTE_SWAP_ROOT,
     mounts_override: str | None = None,
     model_id: str = "",
-    swap_root: str = REMOTE_SWAP_ROOT,
+    swap_root: str = "",
+    prepull_steps: list[tuple[str, str]] | None = None,
 ) -> str:
     safe_slot = sanitize_colab_session_id(slot or "slot")
     rid = re.sub(r"[^a-z0-9]+", "", str(run_id or uuid.uuid4().hex[:12]).lower())[:16] or "run0"
+    remote_work_dir = str(swap_root or work_dir or REMOTE_SWAP_ROOT).strip() or REMOTE_SWAP_ROOT
+    eff_mid = str(model_id or "").strip()
+    steps = list(prepull_steps) if prepull_steps else ([(eff_mid, prepull_cmd)] if prepull_cmd else [])
     payload = {
         "slot": safe_slot,
-        "model_id": str(model_id or "").strip(),
-        "swap_root": swap_root,
+        "model_id": eff_mid,
+        "work_dir": remote_work_dir,
+        "swap_root": remote_work_dir,
         "run_id": rid,
-        "status_file": os.path.join(work_dir, f"kestrel_prepull_{safe_slot}_{rid}.json"),
-        "pid_file": os.path.join(work_dir, f"kestrel_prepull_{safe_slot}.pid"),
+        "status_file": os.path.join(remote_work_dir, f"kestrel_prepull_{safe_slot}_{rid}.json"),
+        "pid_file": os.path.join(remote_work_dir, f"kestrel_prepull_{safe_slot}.pid"),
         "weights": weights,
         "prepull_cmd": prepull_cmd,
+        "prepull_steps": [[m, c] for m, c in steps if c],
         "min_free_bytes": int(max(0.0, float(min_free_gb)) * (1024**3)),
         "mounts_override": mounts_override,
     }
@@ -1760,20 +2215,80 @@ def _poll_remote_prepull_done(mcp: object, session: str, st_file: str, timeout_s
     raise RuntimeError("remote prepull timed out")
 
 
-def _extract_prepull_spec(active_prof: dict, active_mid: str) -> tuple[list[dict], str, float, float, str]:
+def _collect_extracted_prepull_items(extracted: list[dict]) -> tuple[list[dict], list[str], list[tuple[str, str]], int]:
+    weights: list[dict] = []
+    seen_w: set[tuple[str, str, str]] = set()
+    cmds: list[str] = []
+    steps: list[tuple[str, str]] = []
+    max_free_b = 0
+    for item in extracted:
+        max_free_b = max(max_free_b, int(item.get("min_free_bytes") or 0))
+        for w in item.get("weights") or []:
+            sig = (str(w.get("path") or ""), str(w.get("url") or ""), str(w.get("sha256") or ""))
+            if sig not in seen_w:
+                seen_w.add(sig)
+                weights.append(w)
+        cmd = str(item.get("prepull_cmd") or "").strip()
+        if cmd:
+            steps.append((str(item["model_id"]), cmd))
+            if cmd not in cmds:
+                cmds.append(cmd)
+    return weights, cmds, steps, max_free_b
+
+
+def _fallback_single_prepull_plan(
+    active_prof: dict, sw: dict, active_mid: str, timeout_sec: float
+) -> tuple[list[dict], str, float, float, str, list[tuple[str, str]]]:
+    weights = _normalize_weights_list(sw.get("weights"))
+    prepull_cmd = str(sw.get("prepull_cmd", "")).strip()
+    min_free_gb = float(sw.get("min_free_gb") or 0.0)
+    raw_mid = sw.get("model_id") or active_prof.get("id", "")
+    eff_mid = active_mid if active_mid else str(raw_mid).strip()
+    steps = [(eff_mid, prepull_cmd)] if prepull_cmd else []
+    return weights, prepull_cmd, min_free_gb, timeout_sec, eff_mid, steps
+
+
+def _extract_prepull_plan(
+    active_prof: dict, active_mid: str
+) -> tuple[list[dict], str, float, float, str, list[tuple[str, str]]]:
     raw_sw = active_prof.get("llama_swap")
     sw = raw_sw if isinstance(raw_sw, dict) else {}
-    weights = _normalize_weights_list(sw.get("weights"))
-    prepull_cmd = str(sw.get("prepull_cmd") or "").strip()
-    min_free_gb = float(sw.get("min_free_gb") or 0.0)
     timeout_sec = float(sw.get("prepull_timeout_sec") or 1800.0)
-    eff_mid = active_mid or str(sw.get("model_id") or active_prof.get("id") or "").strip()
+    pid_hint = str(active_prof.get("id") or active_mid).strip() or "profile"
+    extracted = extract_profile_swap_models(pid_hint, active_prof)
+    if not extracted:
+        return _fallback_single_prepull_plan(active_prof, sw, active_mid, timeout_sec)
+
+    weights, cmds, steps, max_free_b = _collect_extracted_prepull_items(extracted)
+    known_mids = [str(m["model_id"]) for m in extracted]
+    eff_mid = active_mid if active_mid in known_mids else known_mids[0]
+    min_free_gb = max(float(sw.get("min_free_gb") or 0.0), max_free_b / float(1024**3))
+    return weights, " && ".join(cmds), min_free_gb, timeout_sec, eff_mid, steps
+
+
+def _extract_prepull_spec(active_prof: dict, active_mid: str) -> tuple[list[dict], str, float, float, str]:
+    weights, prepull_cmd, min_free_gb, timeout_sec, eff_mid, _ = _extract_prepull_plan(active_prof, active_mid)
     return weights, prepull_cmd, min_free_gb, timeout_sec, eff_mid
 
 
-def run_remote_prepull(mcp: object, session: str, slot: str, active_prof: dict, active_mid: str = "") -> None:
-    weights, prepull_cmd, min_free_gb, timeout_sec, eff_mid = _extract_prepull_spec(active_prof, active_mid)
-    start_code = _build_remote_prepull_start_code(slot, weights, prepull_cmd, min_free_gb, model_id=eff_mid)
+def run_remote_prepull(
+    mcp: object,
+    session: str,
+    slot: str,
+    active_prof: dict,
+    active_mid: str = "",
+    work_dir: str = REMOTE_SWAP_ROOT,
+) -> None:
+    weights, prepull_cmd, min_free_gb, timeout_sec, eff_mid, steps = _extract_prepull_plan(active_prof, active_mid)
+    start_code = _build_remote_prepull_start_code(
+        slot,
+        weights,
+        prepull_cmd,
+        min_free_gb,
+        work_dir=work_dir,
+        model_id=eff_mid,
+        prepull_steps=steps,
+    )
     out = _mcp_exec_checked(mcp, session, start_code)
     st_file = _extract_prepull_status_path(out)
     if not st_file:

@@ -2593,11 +2593,11 @@ def _resolve_slot_live_model_meta(
     if not running:
         badge = f"默认:{prof_short} · 待命" if prof_short else "待命"
         return {"is_llama_swap": True, "running_models": [], "running_profile_id": "", "running_short": "", "display_badge": badge}
-    live_mid = running[0]
     def_entry = profiles_map.get(prof_id)
     def_mids = _extract_profile_swap_model_ids(prof_id, def_entry) if isinstance(def_entry, dict) else []
-    if live_mid in def_mids:
+    if any(m in def_mids for m in running):
         return {"is_llama_swap": True, "running_models": running, "running_profile_id": prof_id, "running_short": prof_short, "display_badge": prof_short}
+    live_mid = running[0]
     run_pid, run_short = _match_running_model_to_profile(live_mid, profiles_map)
     badge = f"默认:{prof_short} · 在跑:{run_short}" if prof_short else f"在跑:{run_short}"
     return {"is_llama_swap": True, "running_models": running, "running_profile_id": run_pid, "running_short": run_short, "display_badge": badge}
