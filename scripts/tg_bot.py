@@ -18,6 +18,8 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.error
+import urllib.request
 import uuid
 import requests
 
@@ -2474,6 +2476,82 @@ def _safe_load_raw_profiles_map() -> dict[str, dict]:
         return {}
 
 
+def _extract_running_model_token(item: object) -> str:
+    if isinstance(item, str):
+        return item.strip()
+    if not isinstance(item, dict):
+        return ""
+    st = str(item.get("state") or "").strip().lower()
+    if st in ("stopped", "stopping", "shutdown"):
+        return ""
+    return str(item.get("model") or item.get("name") or item.get("id") or "").strip()
+
+
+def _parse_llama_swap_running_body(body: str) -> tuple[bool, list[str]]:
+    try:
+        parsed = json.loads(body)
+    except Exception:
+        return False, []
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("running"), list):
+        return False, []
+    out: list[str] = []
+    for item in parsed["running"]:
+        mid = _extract_running_model_token(item)
+        if mid and mid not in out:
+            out.append(mid)
+    return True, out
+
+
+def probe_running_swap_models(port: int, timeout: float = 0.6) -> tuple[bool, list[str]]:
+    """Probe GET http://127.0.0.1:<port>/running; return (is_llama_swap_router, running_model_ids)."""
+    if int(port or 0) <= 0:
+        return False, []
+    req = urllib.request.Request(f"http://127.0.0.1:{int(port)}/running", method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return False, []
+            body = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return False, []
+    except (urllib.error.URLError, OSError, ValueError):
+        return False, []
+    return _parse_llama_swap_running_body(body)
+
+
+def _nested_swap_model_ids(nested: dict) -> list[str]:
+    mids: list[str] = []
+    for mid, mcfg in sorted(nested.items()):
+        raw = mcfg.get("model_id") if isinstance(mcfg, dict) else ""
+        eff = str(raw or mid).strip()
+        if eff and eff not in mids:
+            mids.append(eff)
+    return mids
+
+
+def _extract_profile_swap_model_ids(prof_id: str, prof: dict) -> list[str]:
+    sw = prof.get("llama_swap")
+    if not isinstance(sw, dict):
+        return []
+    nested = sw.get("models")
+    if isinstance(nested, dict) and nested:
+        return _nested_swap_model_ids(nested)
+    if sw.get("model_id") or sw.get("cmd"):
+        eff_single = str(sw.get("model_id") or prof_id).strip()
+        return [eff_single] if eff_single else []
+    return []
+
+
+def _match_running_model_to_profile(model_id: str, profiles_map: dict[str, dict]) -> tuple[str, str]:
+    for pid, entry in profiles_map.items():
+        if not isinstance(entry, dict):
+            continue
+        if model_id in _extract_profile_swap_model_ids(pid, entry):
+            return pid, get_model_short_name(entry)
+    return "", model_id
+
+
 def _resolve_profile_short_badge(prof_id: str, profiles_map: dict[str, dict], dep_mode: str) -> str:
     if dep_mode != "deploy" or not prof_id:
         return ""
@@ -2481,6 +2559,48 @@ def _resolve_profile_short_badge(prof_id: str, profiles_map: dict[str, dict], de
     if isinstance(entry, dict):
         return get_model_short_name(entry)
     return prof_id
+
+
+def _static_live_model_meta(prof_id: str, prof_short: str, dep_mode: str) -> dict[str, object]:
+    return {
+        "is_llama_swap": False,
+        "running_models": [],
+        "running_profile_id": prof_id if dep_mode == "deploy" else "",
+        "running_short": prof_short,
+        "display_badge": prof_short,
+    }
+
+
+def _should_probe_slot_running(dep_mode: str, state: str, port: int, health_ok: bool, sw_state: dict | None) -> bool:
+    return state == "online" and dep_mode == "deploy" and port > 0 and health_ok and sw_state is None
+
+
+def _resolve_slot_live_model_meta(
+    prof_id: str,
+    prof_short: str,
+    profiles_map: dict[str, dict],
+    dep_mode: str,
+    state: str,
+    port: int,
+    health_ok: bool,
+    sw_state: dict | None,
+) -> dict[str, object]:
+    if not _should_probe_slot_running(dep_mode, state, port, health_ok, sw_state):
+        return _static_live_model_meta(prof_id, prof_short, dep_mode)
+    is_swap, running = probe_running_swap_models(port)
+    if not is_swap:
+        return _static_live_model_meta(prof_id, prof_short, dep_mode)
+    if not running:
+        badge = f"默认:{prof_short} · 待命" if prof_short else "待命"
+        return {"is_llama_swap": True, "running_models": [], "running_profile_id": "", "running_short": "", "display_badge": badge}
+    def_entry = profiles_map.get(prof_id)
+    def_mids = _extract_profile_swap_model_ids(prof_id, def_entry) if isinstance(def_entry, dict) else []
+    if any(m in def_mids for m in running):
+        return {"is_llama_swap": True, "running_models": running, "running_profile_id": prof_id, "running_short": prof_short, "display_badge": prof_short}
+    live_mid = running[0]
+    run_pid, run_short = _match_running_model_to_profile(live_mid, profiles_map)
+    badge = f"默认:{prof_short} · 在跑:{run_short}" if prof_short else f"在跑:{run_short}"
+    return {"is_llama_swap": True, "running_models": running, "running_profile_id": run_pid, "running_short": run_short, "display_badge": badge}
 
 
 def _append_dir_slot_names(cand_slots: list[str], dir_path: str, strip_json: bool = False) -> None:
@@ -2594,6 +2714,11 @@ def _build_discovered_slot_record(
         return None
     prog = parse_sniper_progress(read_tail_lines(slot_log_path(slot), 30)) if state in ("sniping", "deploying") else ""
     prof_id = str(td.get("profile_id", "")).strip()
+    prof_short = _resolve_profile_short_badge(prof_id, profiles_map, dep_mode)
+    sw_state = _read_slot_switch_state(slot)
+    live_meta = _resolve_slot_live_model_meta(
+        prof_id, prof_short, profiles_map, dep_mode, state, port, health_ok, sw_state
+    )
     return {
         "slot": slot,
         "account": aid,
@@ -2608,8 +2733,13 @@ def _build_discovered_slot_record(
         "race_id": str(td.get("race_id", "")),
         "progress": prog,
         "profile_id": prof_id,
-        "profile_short": _resolve_profile_short_badge(prof_id, profiles_map, dep_mode),
-        "switch_state": _read_slot_switch_state(slot),
+        "profile_short": prof_short,
+        "display_badge": live_meta["display_badge"],
+        "is_llama_swap": live_meta["is_llama_swap"],
+        "running_models": live_meta["running_models"],
+        "running_profile_id": live_meta["running_profile_id"],
+        "running_short": live_meta["running_short"],
+        "switch_state": sw_state,
         "exec_alert": _read_slot_exec_alert(slot) if state == "online" else None,
         "last_error": str(td.get("last_error", "")),
         "token_file": acfg["token_file"],
@@ -2743,8 +2873,8 @@ def _format_slot_model_suffix(s: dict) -> str:
         to_lbl = str(sw.get("to_name") or sw["to_profile"])
         ph_lbl = str(sw.get("phase_label") or sw.get("phase") or "换模中")
         return f" [🔄 热切 → {esc(to_lbl)} · {esc(ph_lbl)}]"
-    prof_short = str(s.get("profile_short") or "").strip()
-    return f" [{esc(prof_short)}]" if prof_short else ""
+    badge = str(s.get("display_badge") or s.get("profile_short") or "").strip()
+    return f" [{esc(badge)}]" if badge else ""
 
 
 def _render_single_online_slot_line(s: dict, token: str, chat_id: str) -> str:
@@ -3283,40 +3413,85 @@ def build_swap_slots_text(bound_slots: list[dict]) -> str:
         return "🔄 <b>原机换模（不退卡）</b>\n\n⚪ 当前无已绑卡在线槽位，请先通过 /up 或「新增抢卡」分配显卡。"
     lines = ["🔄 <b>原机换模 · 选择目标槽位</b>", "", "点击要原机切换模型的在线槽位（全程保留已抢显卡与保活心跳）："]
     for s in bound_slots:
-        cur = s.get("profile_short") or ("纯保活" if s.get("deploy_mode") == "keepalive_only" else "默认")
+        cur = s.get("display_badge") or s.get("profile_short") or ("纯保活" if s.get("deploy_mode") == "keepalive_only" else "默认")
         p_lbl = f":{s['local_port']}" if s.get("local_port", 0) > 0 else "纯保活"
-        lines.append(f"• <code>{esc(s['slot'])}</code> · {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> ({esc(p_lbl)}) [{esc(cur)}]")
+        lines.append(f"• <code>{esc(s['slot'])}</code> · {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> ({esc(p_lbl)}) [{esc(str(cur))}]")
     return "\n".join(lines)
 
 
 def build_swap_slots_markup(bound_slots: list[dict]) -> dict:
     rows: list[list[dict]] = []
     for s in bound_slots:
-        cur = s.get("profile_short") or ("纯保活" if s.get("deploy_mode") == "keepalive_only" else "在线")
+        cur = s.get("display_badge") or s.get("profile_short") or ("纯保活" if s.get("deploy_mode") == "keepalive_only" else "在线")
         lbl = f"🔄 {s['slot']} ({s['tier']}·{s['spec_short']} · {cur})"
         rows.append([{"text": lbl[:60], "callback_data": f"sw_slot:{s['slot']}"}])
     rows.append([{"text": "↩️ 返回控制台", "callback_data": "refresh"}])
     return {"inline_keyboard": rows}
 
 
+def _format_swap_profile_status_header(sinfo: dict) -> str:
+    cur_pid = str(sinfo.get("profile_id") or "")
+    cur_lbl = str(sinfo.get("profile_short") or cur_pid or "纯保活")
+    if not sinfo.get("is_llama_swap"):
+        return f"当前负载：<b>{esc(cur_lbl)}</b>\n"
+    run_pid = str(sinfo.get("running_profile_id") or "")
+    run_lbl = str(sinfo.get("running_short") or "")
+    if run_pid == cur_pid and run_lbl:
+        return f"当前负载：<b>{esc(cur_lbl)}</b>（默认路由与显存一致）\n"
+    live_txt = esc(run_lbl) if run_lbl else "待命（未加载）"
+    return f"📌 默认路由：<b>{esc(cur_lbl)}</b> ｜ 🟢 当前在跑：<b>{live_txt}</b>\n"
+
+
+def _swap_profile_row_mark(pid: str, cur_pid: str, run_pid: str, dep_mode: str, is_swap: bool) -> str:
+    is_def = pid == cur_pid and dep_mode == "deploy"
+    if not is_swap:
+        return "✅ 当前" if is_def else "▫️ 可选"
+    is_run = bool(run_pid) and pid == run_pid
+    if is_def and is_run:
+        return "✅ 当前"
+    if is_def:
+        return "📌 默认路由"
+    if is_run:
+        return "🟢 当前在跑"
+    return "▫️ 可选"
+
+
 def build_swap_profiles_text(sinfo: dict, compat_profiles: dict[str, dict]) -> str:
     slot = str(sinfo.get("slot") or "")
     spec_short = str(sinfo.get("spec_short") or "L4")
     cur_pid = str(sinfo.get("profile_id") or "")
-    cur_lbl = str(sinfo.get("profile_short") or cur_pid or "纯保活")
+    run_pid = str(sinfo.get("running_profile_id") or "")
+    dep_mode = str(sinfo.get("deploy_mode") or "deploy")
+    is_swap = bool(sinfo.get("is_llama_swap"))
     header = (
         f"🔄 <b>原机换模 · <code>{esc(slot)}</code></b>（{esc(str(sinfo.get('tier') or ''))}·<b>{esc(spec_short)}</b>）\n"
-        f"当前负载：<b>{esc(cur_lbl)}</b>\n"
+        + _format_swap_profile_status_header(sinfo)
     )
     if not compat_profiles:
         return header + "\n⚠️ <code>profiles.json</code> 中暂无兼容该卡型且配置了 <code>deploy_script</code> 的模型配置。"
     lines = [header, "先后台预拉取新模型权重（旧模型不断流），就绪后原机切流并探活，失败自动回滚保卡："]
     for pid, prof in compat_profiles.items():
-        mark = "✅ 当前" if (pid == cur_pid and sinfo.get("deploy_mode") == "deploy") else "▫️ 可选"
+        mark = _swap_profile_row_mark(pid, cur_pid, run_pid, dep_mode, is_swap)
         rec = get_short_recipe(prof)
         rec_s = f" · {esc(rec)}" if rec else ""
         lines.append(f"{mark} <b>{esc(get_model_short_name(prof))}</b> (<code>{esc(pid)}</code>){rec_s}")
     return "\n".join(lines)
+
+
+def _swap_profile_button_prefix(
+    pid: str, current_profile_id: str, running_profile_id: str, current_deploy_mode: str, is_llama_swap: bool
+) -> str:
+    is_def = pid == current_profile_id and current_deploy_mode == "deploy"
+    if not is_llama_swap:
+        return "✅ 当前 · " if is_def else "🔄 "
+    is_run = bool(running_profile_id) and pid == running_profile_id
+    if is_def and is_run:
+        return "✅ 当前 · "
+    if is_def:
+        return "📌 默认路由 · "
+    if is_run:
+        return "🟢 当前在跑 · "
+    return "🔄 "
 
 
 def build_swap_profiles_markup(
@@ -3325,11 +3500,14 @@ def build_swap_profiles_markup(
     current_profile_id: str = "",
     current_deploy_mode: str = "deploy",
     multi_slot: bool = False,
+    running_profile_id: str = "",
+    is_llama_swap: bool = False,
 ) -> dict:
     rows: list[list[dict]] = []
     for pid, prof in compat_profiles.items():
-        is_cur = pid == current_profile_id and current_deploy_mode == "deploy"
-        prefix = "✅ 当前 · " if is_cur else "🔄 "
+        prefix = _swap_profile_button_prefix(
+            pid, current_profile_id, running_profile_id, current_deploy_mode, is_llama_swap
+        )
         btn_txt = f"{prefix}{prof.get('name', pid)}"
         rows.append([{"text": btn_txt[:60], "callback_data": make_swap_callback_token(slot, pid)}])
     nav = [{"text": "↩️ 返回槽位列表", "callback_data": "sw_slots"}] if multi_slot else []
@@ -4908,6 +5086,7 @@ def dispatch_slot_hot_swap(
     profile: dict | None = None,
     token: str = "",
     chat_id: str = "",
+    force: bool = False,
 ) -> dict[str, object]:
     prof = profile if profile is not None else get_active_profile()[1]
     _, all_profiles = load_profiles_config()
@@ -4945,8 +5124,9 @@ def dispatch_slot_hot_swap(
         "--ka-dir",
         KA_DIR,
         "--notify-tg",
-        "--force",
     ]
+    if force:
+        cmd.append("--force")
     proc = subprocess.Popen(
         cmd,
         start_new_session=True,
@@ -4987,12 +5167,16 @@ def _build_swap_entry_card(profile: dict) -> tuple[str, dict, str]:
         current_profile_id=str(sinfo.get("profile_id") or ""),
         current_deploy_mode=str(sinfo.get("deploy_mode") or "deploy"),
         multi_slot=False,
+        running_profile_id=str(sinfo.get("running_profile_id") or ""),
+        is_llama_swap=bool(sinfo.get("is_llama_swap")),
     )
     return txt, mk, f"🔄 请为 {sinfo['slot']} 选择目标模型"
 
 
 def _handle_switch_command(arg: str, profile: dict, token: str, chat_id: str) -> None:
-    tokens = arg.split()
+    raw_tokens = arg.split()
+    force = "--force" in raw_tokens
+    tokens = [t for t in raw_tokens if t != "--force"]
     if not tokens:
         txt, mk, _ = _build_swap_entry_card(profile)
         send_message(token, chat_id, txt, reply_markup=mk)
@@ -5009,10 +5193,12 @@ def _handle_switch_command(arg: str, profile: dict, token: str, chat_id: str) ->
             )
             send_message(token, chat_id, txt, reply_markup=build_swap_slots_markup(bound_slots))
             return
-        res = dispatch_slot_hot_swap(str(bound_slots[0]["slot"]), tokens[0], profile=profile, token=token, chat_id=chat_id)
+        res = dispatch_slot_hot_swap(
+            str(bound_slots[0]["slot"]), tokens[0], profile=profile, token=token, chat_id=chat_id, force=force
+        )
         send_message(token, chat_id, str(res["msg"]), with_keyboard=True)
         return
-    res = dispatch_slot_hot_swap(tokens[0], tokens[1], profile=profile, token=token, chat_id=chat_id)
+    res = dispatch_slot_hot_swap(tokens[0], tokens[1], profile=profile, token=token, chat_id=chat_id, force=force)
     send_message(token, chat_id, str(res["msg"]), with_keyboard=True)
 
 
@@ -5033,8 +5219,19 @@ def _render_slot_swap_profile_picker(
             current_profile_id=str(sinfo.get("profile_id") or ""),
             current_deploy_mode=str(sinfo.get("deploy_mode") or "deploy"),
             multi_slot=multi_slot,
+            running_profile_id=str(sinfo.get("running_profile_id") or ""),
+            is_llama_swap=bool(sinfo.get("is_llama_swap")),
         ),
     )
+
+
+def _should_force_callback_swap(sinfo: dict, target_pid: str) -> bool:
+    cur_pid = str(sinfo.get("profile_id") or "")
+    if target_pid != cur_pid or str(sinfo.get("deploy_mode") or "") != "deploy":
+        return False
+    if not sinfo.get("is_llama_swap"):
+        return True
+    return str(sinfo.get("running_profile_id") or "") == cur_pid
 
 
 def _handle_swap_callback(action: str, msg_id: object, cb_id: str, token: str, chat_id: str) -> None:
@@ -5063,7 +5260,14 @@ def _handle_swap_callback(action: str, msg_id: object, cb_id: str, token: str, c
         answer_callback_query(None, token, chat_id, cb_id, text="⚠️ 槽位或模型状态已变更，请重新选择", show_alert=True)
         _refresh_panel_msg(msg_id, token, chat_id, profile)
         return
-    res = dispatch_slot_hot_swap(str(sinfo["slot"]), t_pid, profile=profile, token=token, chat_id=chat_id)
+    res = dispatch_slot_hot_swap(
+        str(sinfo["slot"]),
+        t_pid,
+        profile=profile,
+        token=token,
+        chat_id=chat_id,
+        force=_should_force_callback_swap(sinfo, t_pid),
+    )
     answer_callback_query(None, token, chat_id, cb_id, text=str(res["toast"]), show_alert=not bool(res.get("ok")))
     _refresh_panel_msg(msg_id, token, chat_id, profile, note=str(res["toast"]))
 

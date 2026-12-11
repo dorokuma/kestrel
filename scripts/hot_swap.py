@@ -917,12 +917,64 @@ def _reserve_cutover_slot_and_port(plan: SwapPlan) -> tuple[int, int]:
     return 0, port
 
 
+def _extract_running_entry_id(item: object) -> str:
+    if isinstance(item, str):
+        return item.strip()
+    if not isinstance(item, dict):
+        return ""
+    st = str(item.get("state") or "").strip().lower()
+    if st in ("stopped", "stopping", "shutdown"):
+        return ""
+    return str(item.get("model") or item.get("name") or item.get("id") or "").strip()
+
+
+def _parse_running_models_payload(raw_body: str) -> tuple[bool, list[str]]:
+    try:
+        parsed = json.loads(raw_body)
+    except Exception:
+        return False, []
+    if not isinstance(parsed, dict) or not isinstance(parsed.get("running"), list):
+        return False, []
+    models: list[str] = []
+    for item in parsed["running"]:
+        mid = _extract_running_entry_id(item)
+        if mid and mid not in models:
+            models.append(mid)
+    return True, models
+
+
+def _is_target_model_confirmed_running(plan: SwapPlan) -> bool:
+    """Confirm via GET /running that llama-swap hasn't drifted to another model via direct API call."""
+    sw = plan.target_profile.get("llama_swap")
+    if not isinstance(sw, dict) or plan.prev_local_port <= 0:
+        return True
+    expected_mid = _extract_primary_swap_model_id(plan.target_profile, sw)
+    if not expected_mid:
+        return True
+    url = f"http://127.0.0.1:{plan.prev_local_port}/running"
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=1.0) as resp:
+            if resp.status != 200:
+                return False
+            body = resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        code = int(exc.code)
+        exc.close()
+        return code in (404, 405, 501)
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+    is_swap_router, running_models = _parse_running_models_payload(body)
+    return (not is_swap_router) or (expected_mid in running_models)
+
+
 def _is_noop_same_profile(plan: SwapPlan) -> bool:
     return (
         not plan.force
         and plan.prev_deploy_mode == "deploy"
         and plan.prev_status == "online"
         and plan.prev_profile_id == plan.target_profile_id
+        and _is_target_model_confirmed_running(plan)
     )
 
 

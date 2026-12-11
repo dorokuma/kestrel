@@ -3842,6 +3842,524 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                 self.assertEqual(m_popen.call_count, 3)
                 _ = m_ans
 
+    def _assert_warm_runner_fast_path(
+        self, llama_swap_hook: object, runner_p: str, specs_p: str, up_port: int, sample_mounts: str
+    ) -> None:
+        import subprocess as sp
+        import time
+
+        hook = llama_swap_hook  # type: ignore[assignment]
+        warm_proc = sp.Popen(
+            [sys.executable, runner_p, "--spec-file", specs_p, "--model-id", "r1-reason", "--port", str(up_port)],
+            env=dict(os.environ, KESTREL_MOUNTS_OVERRIDE=sample_mounts),
+            stdin=sp.DEVNULL,
+            stdout=sp.DEVNULL,
+            stderr=sp.DEVNULL,
+        )
+        try:
+            warm_ok = False
+            for _ in range(40):
+                try:
+                    wst, wbody = hook._http_call(f"http://127.0.0.1:{up_port}/health", timeout=1.0)
+                    self.assertNotEqual(wst, 503)
+                    if wst == 200 and json.loads(wbody).get("pid") == warm_proc.pid:
+                        warm_ok = True
+                        break
+                except OSError:
+                    pass
+                time.sleep(0.03)
+            self.assertTrue(warm_ok)
+            warm_proc.terminate()
+            warm_proc.wait(timeout=3)
+        finally:
+            if warm_proc.poll() is None:
+                warm_proc.kill()
+                warm_proc.wait(timeout=3)
+
+    def _assert_runner_truncation_guard(
+        self, runner_p: str, dl_port: int, up_port: int, tmpdir: str, sample_mounts: str
+    ) -> None:
+        import subprocess as sp
+
+        trunc_dst = os.path.join(tmpdir, "models", "trunc-unhashed.gguf")
+        os.makedirs(os.path.dirname(trunc_dst), exist_ok=True)
+        pathlib.Path(f"{trunc_dst}.999999.part").write_bytes(b"stale")
+        trunc_specs = os.path.join(tmpdir, "trunc_specs.json")
+        pathlib.Path(trunc_specs).write_text(
+            json.dumps({
+                "m-trunc": {
+                    "raw_cmd": "/bin/true --port ${PORT}",
+                    "weights": [{"url": f"http://127.0.0.1:{dl_port}/trunc.gguf", "path": trunc_dst}],
+                }
+            }),
+            encoding="utf-8",
+        )
+        trunc_run = sp.run(
+            [sys.executable, runner_p, "--spec-file", trunc_specs, "--model-id", "m-trunc", "--port", str(up_port)],
+            env=dict(os.environ, KESTREL_MOUNTS_OVERRIDE=sample_mounts),
+            capture_output=True,
+            text=True,
+        )
+        self.assertNotEqual(trunc_run.returncode, 0)
+        self.assertIn("truncated download", trunc_run.stderr)
+        self.assertFalse(os.path.exists(trunc_dst))
+        self.assertFalse(os.path.exists(f"{trunc_dst}.sha256"))
+        self.assertEqual([f for f in os.listdir(os.path.dirname(trunc_dst)) if f.startswith("trunc-unhashed.gguf")], [])
+
+    def _assert_runner_sigterm_cleanup(
+        self, runner_p: str, dl_port: int, up_port: int, tmpdir: str, sample_mounts: str
+    ) -> None:
+        import signal
+        import subprocess as sp
+        import time
+
+        hang_dst = os.path.join(tmpdir, "models", "hang-dl.gguf")
+        hang_specs = os.path.join(tmpdir, "hang_specs.json")
+        child_pid_f = os.path.join(tmpdir, "prepull_child.pid")
+        pathlib.Path(hang_specs).write_text(
+            json.dumps({
+                "m-hang-dl": {
+                    "raw_cmd": "/bin/true --port ${PORT}",
+                    "weights": [{"url": f"http://127.0.0.1:{dl_port}/hang.gguf", "path": hang_dst}],
+                },
+                "m-hang-cmd": {
+                    "raw_cmd": "/bin/true --port ${PORT}",
+                    "weights": [],
+                    "prepull_cmd": f"{sys.executable} -c \"import os, pathlib, time; pathlib.Path({child_pid_f!r}).write_text(str(os.getpid())); time.sleep(30)\"",
+                },
+            }),
+            encoding="utf-8",
+        )
+        dl_proc = sp.Popen(
+            [sys.executable, runner_p, "--spec-file", hang_specs, "--model-id", "m-hang-dl", "--port", str(up_port)],
+            env=dict(os.environ, KESTREL_MOUNTS_OVERRIDE=sample_mounts),
+            stdin=sp.DEVNULL,
+            stdout=sp.DEVNULL,
+            stderr=sp.DEVNULL,
+        )
+        try:
+            for _ in range(60):
+                if any(f.startswith("hang-dl.gguf.") and f.endswith(".part") for f in os.listdir(os.path.dirname(hang_dst))):
+                    break
+                time.sleep(0.03)
+            dl_proc.send_signal(signal.SIGTERM)
+            self.assertEqual(dl_proc.wait(timeout=3), 128 + signal.SIGTERM)
+            self.assertFalse(os.path.exists(hang_dst))
+            self.assertEqual([f for f in os.listdir(os.path.dirname(hang_dst)) if f.startswith("hang-dl.gguf")], [])
+        finally:
+            if dl_proc.poll() is None:
+                dl_proc.kill()
+                dl_proc.wait(timeout=3)
+
+        cmd_proc = sp.Popen(
+            [sys.executable, runner_p, "--spec-file", hang_specs, "--model-id", "m-hang-cmd", "--port", str(up_port)],
+            env=dict(os.environ, KESTREL_MOUNTS_OVERRIDE=sample_mounts),
+            stdin=sp.DEVNULL,
+            stdout=sp.DEVNULL,
+            stderr=sp.DEVNULL,
+        )
+        try:
+            for _ in range(60):
+                if os.path.isfile(child_pid_f):
+                    break
+                time.sleep(0.03)
+            self.assertTrue(os.path.isfile(child_pid_f))
+            cpid = int(pathlib.Path(child_pid_f).read_text(encoding="utf-8").strip())
+            cmd_proc.send_signal(signal.SIGTERM)
+            self.assertEqual(cmd_proc.wait(timeout=3), 128 + signal.SIGTERM)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(cpid, 0)
+        finally:
+            if cmd_proc.poll() is None:
+                cmd_proc.kill()
+                cmd_proc.wait(timeout=3)
+
+    def _assert_nested_prepull_and_spec_rev_rollback(
+        self, llama_swap_hook: object, runner_p: str, tmpdir: str
+    ) -> None:
+        import subprocess as sp
+
+        hook = llama_swap_hook  # type: ignore[assignment]
+        # 1) Nested llama_swap.models extraction in _extract_prepull_spec
+        nested_prof = {
+            "id": "p-nested",
+            "llama_swap": {
+                "prepull_timeout_sec": 900,
+                "models": {
+                    "m-alpha": {
+                        "cmd": "llama-server -m /content/a.gguf",
+                        "weights": [{"path": "/content/a.gguf", "url": "https://example.invalid/a.gguf"}],
+                        "prepull_cmd": "echo alpha",
+                        "min_free_gb": 4.0,
+                    },
+                    "m-beta": {
+                        "cmd": "llama-server -m /content/b.gguf",
+                        "weights": [{"path": "/content/b.gguf", "url": "https://example.invalid/b.gguf"}],
+                        "min_free_gb": 12.5,
+                    },
+                },
+            },
+        }
+        w_list, p_cmd, min_gb, t_sec, eff_mid = hook._extract_prepull_spec(nested_prof, "")
+        self.assertEqual([w["path"] for w in w_list], ["/content/a.gguf", "/content/b.gguf"])
+        self.assertEqual((p_cmd, min_gb, t_sec, eff_mid), ("echo alpha", 12.5, 900.0, "m-alpha"))
+
+        # 2) model_specs.json.prev backup/restore + --spec-rev versioned lookup across failed cutover & rollback
+        rb_dir = os.path.join(tmpdir, "rb_swap")
+        os.makedirs(rb_dir, exist_ok=True)
+        good_out = os.path.join(rb_dir, "ran_cmd.txt")
+        good_w = os.path.join(rb_dir, "good.gguf")
+        pathlib.Path(good_w).write_bytes(b"ok")
+        good_profs = {
+            "p-coder": {
+                "llama_swap": {
+                    "model_id": "qwen-coder",
+                    "cmd": f"{sys.executable} -c \"import pathlib; pathlib.Path({good_out!r}).write_text('good:${{PORT}}')\"",
+                    "weights": [{"path": good_w}],
+                }
+            }
+        }
+        _, specs_p, good_manifest = hook.materialize_swap_runner_assets(rb_dir, good_profs)
+        good_rev = next(k.split("@", 1)[1] for k in good_manifest if k.startswith("qwen-coder@"))
+
+        bad_profs = {
+            "p-coder": {
+                "llama_swap": {
+                    "model_id": "qwen-coder",
+                    "cmd": f"{sys.executable} -c \"import sys; sys.exit(9)\"",
+                    "weights": [{"path": good_w}],
+                }
+            }
+        }
+        # Simulate failed cutover overwriting model_specs.json (while saving model_specs.json.prev)
+        hook.materialize_swap_runner_assets(rb_dir, bad_profs, restore_prev_backup=False)
+        self.assertTrue(os.path.isfile(f"{specs_p}.prev"))
+        # Rollback (even while bad_profs is still passed from disk) restores model_specs.json.prev!
+        hook.materialize_swap_runner_assets(rb_dir, bad_profs, restore_prev_backup=True)
+        restored = json.loads(pathlib.Path(specs_p).read_text(encoding="utf-8"))
+        self.assertIn("good:", restored["qwen-coder"]["raw_cmd"])
+        self.assertIn("good:", restored[f"qwen-coder@{good_rev}"]["raw_cmd"])
+        rb_run = sp.run(
+            [sys.executable, runner_p, "--spec-file", specs_p, "--model-id", "qwen-coder", "--spec-rev", good_rev, "--port", "18095"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(rb_run.returncode, 0)
+        self.assertEqual(pathlib.Path(good_out).read_text(encoding="utf-8"), "good:18095")
+
+    def test_kestrel_model_runner_cold_pull_progress_keepalive_warm_exec_and_tmpfs_guard(self) -> None:
+        import hashlib
+        import http.server
+        import signal
+        import socket
+        import socketserver
+        import subprocess as sp
+        import threading
+        import time
+        import llama_swap_hook
+
+        weight_payload = b"GGUF-LAZY-MODEL-" * (32 * 1024)  # 512 KiB
+        weight_sha = hashlib.sha256(weight_payload).hexdigest()
+        dl_hits = {"count": 0}
+
+        class _SlowWeightServer(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/trunc.gguf":
+                    self.close_connection = True
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(weight_payload)))
+                    self.end_headers()
+                    self.wfile.write(weight_payload[:131072])
+                    self.wfile.flush()
+                    return
+                if self.path == "/hang.gguf":
+                    self.close_connection = True
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(weight_payload) * 2))
+                    self.end_headers()
+                    self.wfile.write(weight_payload[:65536])
+                    self.wfile.flush()
+                    time.sleep(1.2)
+                    return
+                dl_hits["count"] += 1
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(weight_payload)))
+                self.end_headers()
+                step = 128 * 1024
+                for off in range(0, len(weight_payload), step):
+                    time.sleep(0.08)
+                    self.wfile.write(weight_payload[off : off + step])
+                    self.wfile.flush()
+
+            def log_message(self, *_a: object) -> None:
+                return
+
+        with socketserver.TCPServer(("127.0.0.1", 0), _SlowWeightServer) as dl_srv:
+            dl_port = int(dl_srv.server_address[1])
+            threading.Thread(target=dl_srv.serve_forever, daemon=True).start()
+            try:
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    fake_backend = os.path.join(tmpdir, "mock_llama_server.py")
+                    pathlib.Path(fake_backend).write_text(
+                        "#!/usr/bin/env python3\n"
+                        "import argparse, http.server, json, os, socketserver\n"
+                        "ap = argparse.ArgumentParser(); ap.add_argument('--port', type=int, required=True)\n"
+                        "ap.add_argument('--model', required=True); ns = ap.parse_args()\n"
+                        "assert os.path.isfile(ns.model)\n"
+                        "class S(socketserver.TCPServer): allow_reuse_address = True\n"
+                        "class H(http.server.BaseHTTPRequestHandler):\n"
+                        "    def do_GET(self):\n"
+                        "        b = json.dumps({'status': 'ok', 'pid': os.getpid(), 'size': os.path.getsize(ns.model)}).encode()\n"
+                        "        self.send_response(200); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)\n"
+                        "    def log_message(self, *a): pass\n"
+                        "S(('127.0.0.1', ns.port), H).serve_forever()\n",
+                        encoding="utf-8",
+                    )
+                    os.chmod(fake_backend, 0o755)
+
+                    dst_weight = os.path.join(tmpdir, "models", "r1-cold.gguf")
+                    pre_flag = os.path.join(tmpdir, "prepull_hook.txt")
+                    profs = {
+                        "p-plain": {"llama_swap": {"model_id": "plain-m", "cmd": "/bin/true --port ${PORT}"}},
+                        "p-reason": {
+                            "llama_swap": {
+                                "model_id": "r1-reason",
+                                "cmd": f"{sys.executable} {fake_backend} --model {dst_weight} --port ${{PORT}}",
+                                "prepull_cmd": f"printf 'pre_ok' > {pre_flag!r}",
+                                "weights": [{"url": f"http://127.0.0.1:{dl_port}/r1.gguf", "path": dst_weight, "sha256": weight_sha}],
+                            }
+                        },
+                    }
+                    yaml_txt, _ = llama_swap_hook.generate_llama_swap_config(
+                        "p-reason", profs, work_dir=tmpdir, python_bin=sys.executable
+                    )
+                    self.assertIn("kestrel_model_runner.py", yaml_txt)
+                    self.assertIn('"/bin/true --port ${PORT}"', yaml_txt)
+
+                    runner_p, specs_p, _ = llama_swap_hook.materialize_swap_runner_assets(tmpdir, profs)
+                    ino_1 = (os.stat(runner_p).st_ino, os.stat(specs_p).st_ino)
+                    llama_swap_hook.materialize_swap_runner_assets(tmpdir, profs)
+                    self.assertEqual((os.stat(runner_p).st_ino, os.stat(specs_p).st_ino), ino_1)
+
+                    with socket.socket() as probe_s:
+                        probe_s.bind(("127.0.0.1", 0))
+                        up_port = int(probe_s.getsockname()[1])
+
+                    sample_mounts = "overlay / overlay rw 0 0\ntmpfs /dev/shm tmpfs rw 0 0\n"
+                    runner_proc = sp.Popen(
+                        [sys.executable, runner_p, "--spec-file", specs_p, "--model-id", "r1-reason", "--port", str(up_port)],
+                        env=dict(os.environ, KESTREL_MOUNTS_OVERRIDE=sample_mounts),
+                        stdin=sp.DEVNULL,
+                        stdout=sp.PIPE,
+                        stderr=sp.PIPE,
+                        text=True,
+                    )
+                    seen_503: list[float] = []
+                    ready_body: dict = {}
+                    try:
+                        deadline = time.monotonic() + 8.0
+                        while time.monotonic() < deadline:
+                            try:
+                                st, body = llama_swap_hook._http_call(f"http://127.0.0.1:{up_port}/health", timeout=1.0)
+                            except OSError:
+                                time.sleep(0.03)
+                                continue
+                            if st == 503:
+                                seen_503.append(float(json.loads(body)["progress"]))
+                            elif st == 200:
+                                ready_body = json.loads(body)
+                                break
+                            time.sleep(0.05)
+                        self.assertGreaterEqual(len(seen_503), 1)
+                        self.assertEqual(seen_503, sorted(seen_503))
+                        self.assertEqual(ready_body.get("status"), "ok")
+                        self.assertEqual(ready_body.get("pid"), runner_proc.pid)
+                        self.assertEqual(ready_body.get("size"), len(weight_payload))
+                        self.assertTrue(os.path.isfile(f"{dst_weight}.sha256"))
+                        self.assertEqual(pathlib.Path(pre_flag).read_text(encoding="utf-8"), "pre_ok")
+                        os.kill(runner_proc.pid, signal.SIGTERM)
+                        runner_proc.wait(timeout=3)
+                    finally:
+                        if runner_proc.poll() is None:
+                            runner_proc.kill()
+                            runner_proc.wait(timeout=3)
+                        if runner_proc.stdout:
+                            runner_proc.stdout.close()
+                        if runner_proc.stderr:
+                            runner_proc.stderr.close()
+
+                    # Warm fast-path: .sha256 + .done stamps exec directly with 0 503s and 0 extra downloads
+                    self.assertEqual(dl_hits["count"], 1)
+                    self._assert_warm_runner_fast_path(llama_swap_hook, runner_p, specs_p, up_port, sample_mounts)
+                    self.assertEqual(dl_hits["count"], 1)
+
+                    # Symlinked tmpfs (/dev/shm) must also be rejected inside kestrel_model_runner.py
+                    shm_lnk = os.path.join(tmpdir, "shm_lnk")
+                    os.symlink("/dev/shm", shm_lnk)
+                    bad_specs_p = os.path.join(tmpdir, "bad_specs.json")
+                    pathlib.Path(bad_specs_p).write_text(
+                        json.dumps({
+                            "bad-m": {
+                                "raw_cmd": "/bin/true --port ${PORT}",
+                                "weights": [{"url": f"http://127.0.0.1:{dl_port}/r1.gguf", "path": os.path.join(shm_lnk, "x.gguf")}],
+                            }
+                        }),
+                        encoding="utf-8",
+                    )
+                    bad_run = sp.run(
+                        [sys.executable, runner_p, "--spec-file", bad_specs_p, "--model-id", "bad-m", "--port", str(up_port)],
+                        env=dict(os.environ, KESTREL_MOUNTS_OVERRIDE=sample_mounts),
+                        capture_output=True,
+                        text=True,
+                    )
+                    self.assertNotEqual(bad_run.returncode, 0)
+                    self.assertIn("tmpfs", bad_run.stderr)
+
+                    self._assert_runner_truncation_guard(runner_p, dl_port, up_port, tmpdir, sample_mounts)
+                    self._assert_runner_sigterm_cleanup(runner_p, dl_port, up_port, tmpdir, sample_mounts)
+                    self._assert_nested_prepull_and_spec_rev_rollback(llama_swap_hook, runner_p, tmpdir)
+            finally:
+                dl_srv.shutdown()
+
+    def test_dual_mode_running_sync_panel_badges_and_hot_swap_drift_recovery(self) -> None:
+        import http.server
+        import socketserver
+        import threading
+        import hot_swap
+
+        router_state: dict[str, object] = {"running_mids": ["qwen-coder"], "status_code": 200}
+
+        class _LiveRouterHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                if self.path == "/running":
+                    code = int(router_state["status_code"])  # type: ignore[arg-type]
+                    if code != 200:
+                        self.send_response(code)
+                        self.end_headers()
+                        return
+                    mids = list(router_state["running_mids"])  # type: ignore[arg-type]
+                    items = [{"model": m, "state": "ready"} for m in mids if m]
+                    body = json.dumps({"running": items}).encode("utf-8")
+                else:
+                    body = b'{"status":"ok"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_a: object) -> None:
+                return
+
+        with socketserver.TCPServer(("127.0.0.1", 0), _LiveRouterHandler) as httpd:
+            port = int(httpd.server_address[1])
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            try:
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01"):
+                        os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+                    hook_log = os.path.join(tmpdir, "hook_calls.jsonl")
+                    state_f = os.path.join(tmpdir, "router_mid.txt")
+                    pathlib.Path(state_f).write_text("qwen-coder", encoding="utf-8")
+                    hook_py = os.path.join(tmpdir, "sync_hook.py")
+                    pathlib.Path(hook_py).write_text(
+                        "#!/usr/bin/env python3\n"
+                        "# KESTREL_SUPPORTS_DEPLOY_PHASES = 1\n"
+                        "import json, os, pathlib, sys\n"
+                        "ph = os.environ.get('KESTREL_DEPLOY_PHASE', '')\n"
+                        "pid = os.environ.get('KESTREL_PROFILE_ID', '')\n"
+                        f"with open({hook_log!r}, 'a', encoding='utf-8') as f: f.write(json.dumps([ph, pid]) + '\\n')\n"
+                        "if ph == 'cutover' and pid == 'p-coder':\n"
+                        f"    pathlib.Path({state_f!r}).write_text('qwen-coder', encoding='utf-8')\n"
+                        "sys.exit(0)\n",
+                        encoding="utf-8",
+                    )
+                    os.chmod(hook_py, 0o755)
+                    p_path = os.path.join(tmpdir, "profiles.json")
+                    profs_cfg = {
+                        "p-coder": {
+                            "name": "Qwen Coder",
+                            "short_name": "Qwen-Coder",
+                            "local_port": port,
+                            "deploy_script": "sync_hook.py",
+                            "compatible_specs": ["l4"],
+                            "llama_swap": {"model_id": "qwen-coder", "cmd": "llama-server -m /a.gguf"},
+                        },
+                        "p-reason": {
+                            "name": "R1 Distill",
+                            "short_name": "R1-Distill",
+                            "local_port": port,
+                            "deploy_script": "sync_hook.py",
+                            "compatible_specs": ["l4"],
+                            "llama_swap": {"model_id": "r1-reason", "cmd": "llama-server -m /b.gguf"},
+                        },
+                    }
+                    pathlib.Path(p_path).write_text(
+                        json.dumps({
+                            "default": "p-coder",
+                            "default_account": "primary_pro",
+                            "port_pool": [port],
+                            "accounts": {"primary_pro": {"tier": "Pro", "slot_prefix": "pro-slot", "slot": "pro-slot-01", "quota_project": "proj-1", "max_slots": 4}},
+                            "profiles": profs_cfg,
+                        }),
+                        encoding="utf-8",
+                    )
+                    pathlib.Path(tmpdir, "want", "pro-slot-01").write_text("", encoding="utf-8")
+                    pathlib.Path(tmpdir, "bound", "pro-slot-01").write_text("runtimes/rt-dual-1\n", encoding="utf-8")
+                    pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").write_text(
+                        json.dumps({"slot": "pro-slot-01", "profile_id": "p-coder", "account": "primary_pro", "tier": "Pro", "spec_id": "l4", "spec_label": "L4", "deploy_mode": "deploy", "local_port": port, "status": "online", "runtime_name": "runtimes/rt-dual-1"}),
+                        encoding="utf-8",
+                    )
+
+                    with (
+                        mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                        mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                        mock.patch.object(tg_bot, "systemctl_is_active", return_value="active"),
+                        mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+                        mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "90.0", "rate": "2.0/hr"}),
+                    ):
+                        _, prof, _ = tg_bot.get_active_profile()
+                        # 1) Match + multi-model sidecar (any(m in def_mids)) + HTTP 405 non-llama-swap fallback are all no-op
+                        self.assertIn("[Qwen-Coder]", tg_bot.build_panel_text(prof))
+                        router_state["running_mids"] = ["embed-sidecar", "qwen-coder"]
+                        self.assertIn("[Qwen-Coder]", tg_bot.build_panel_text(prof))
+                        router_state["status_code"] = 405
+                        self.assertEqual(hot_swap.main(["--slot", "pro-slot-01", "--profile", "p-coder", "--ka-dir", tmpdir]), 0)
+                        router_state["status_code"] = 200
+                        router_state["running_mids"] = ["qwen-coder"]
+                        self.assertEqual(hot_swap.main(["--slot", "pro-slot-01", "--profile", "p-coder", "--ka-dir", tmpdir]), 0)
+                        self.assertFalse(os.path.exists(hook_log))
+
+                        # 2) Simulate API client auto-switching llama-swap VRAM to r1-reason without /switch
+                        router_state["running_mids"] = ["r1-reason"]
+                        panel_drifted = tg_bot.build_panel_text(prof)
+                        self.assertIn("[默认:Qwen-Coder · 在跑:R1-Distill]", panel_drifted)
+                        sw_txt, sw_mk, _ = tg_bot._build_swap_entry_card(prof)
+                        self.assertIn("📌 默认路由", sw_txt)
+                        self.assertIn("🟢 当前在跑", sw_txt)
+                        btn_labels = [b["text"] for r in sw_mk["inline_keyboard"] for b in r]
+                        self.assertTrue(any("📌 默认路由" in x for x in btn_labels))
+                        self.assertTrue(any("🟢 当前在跑" in x for x in btn_labels))
+
+                        # 3) Switching back to p-coder WITHOUT --force detects /running drift and executes real cutover!
+                        orig_inv = hot_swap._invoke_hook_phase
+
+                        def _synced_invoke(*a: object, **kw: object) -> int:
+                            rc = orig_inv(*a, **kw)
+                            router_state["running_mids"] = [pathlib.Path(state_f).read_text(encoding="utf-8").strip()]
+                            return rc
+
+                        with mock.patch.object(hot_swap, "_invoke_hook_phase", side_effect=_synced_invoke):
+                            rc_back = hot_swap.main(["--slot", "pro-slot-01", "--profile", "p-coder", "--ka-dir", tmpdir])
+                        self.assertEqual(rc_back, 0)
+                        calls = [json.loads(ln) for ln in pathlib.Path(hook_log).read_text(encoding="utf-8").splitlines()]
+                        self.assertIn(["cutover", "p-coder"], calls)
+                        self.assertIn("[Qwen-Coder]", tg_bot.build_panel_text(prof))
+            finally:
+                httpd.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()
