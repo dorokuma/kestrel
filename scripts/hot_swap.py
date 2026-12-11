@@ -864,9 +864,12 @@ def _load_colab_mcp(timeout: float, token_file: str, quota_project: str):
 
 
 def _resolve_mcp_creds(plan: SwapPlan) -> tuple[str, str, bool]:
-    tf = os.path.expanduser(
-        str(plan.acct_cfg.get("token_file") or os.path.join(plan.ka_dir, "accounts", plan.account, ".config", "colab-cli", "token.json")).strip()
-    )
+    raw_tf = str(plan.acct_cfg.get("token_file") or "").strip()
+    if raw_tf:
+        exp_tf = os.path.expanduser(raw_tf)
+        tf = os.path.abspath(exp_tf) if os.path.isabs(exp_tf) else os.path.abspath(os.path.join(plan.ka_dir, exp_tf))
+    else:
+        tf = os.path.abspath(os.path.join(plan.ka_dir, "accounts", plan.account, ".config", "colab-cli", "token.json"))
     qp = str(plan.acct_cfg.get("quota_project") or "").strip()
     tok_obj = _read_json_dict(tf)
     has_creds = bool(tok_obj.get("refresh_token") or tok_obj.get("token") or tok_obj.get("access_token"))

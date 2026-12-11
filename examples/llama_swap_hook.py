@@ -1107,6 +1107,19 @@ def _stop_prev_worker(pid_file):
         pass
 
 
+def _close_inherited_fds():
+    try:
+        max_fd = int(os.sysconf("SC_OPEN_MAX"))
+    except (AttributeError, ValueError, OSError):
+        max_fd = 4096
+    if max_fd <= 3 or max_fd > 65536:
+        try:
+            max_fd = max([int(x) for x in os.listdir("/proc/self/fd") if x.isdigit()] + [4096]) + 1
+        except OSError:
+            max_fd = 65536
+    os.closerange(3, max_fd)
+
+
 def _spawn_double_fork_worker(argv, child_env):
     rfd, wfd = os.pipe()
     pid1 = os.fork()
@@ -1124,6 +1137,7 @@ def _spawn_double_fork_worker(argv, child_env):
                 os.dup2(null_fd, tfd)
             if null_fd > 2:
                 os.close(null_fd)
+            _close_inherited_fds()
             os.execve(argv[0], argv, child_env)
         except BaseException:
             os._exit(127)
@@ -1277,6 +1291,19 @@ def parse_pid_record(pid_path):
         return 0, ""
 
 
+def close_inherited_fds():
+    try:
+        max_fd = int(os.sysconf("SC_OPEN_MAX"))
+    except (AttributeError, ValueError, OSError):
+        max_fd = 4096
+    if max_fd <= 3 or max_fd > 65536:
+        try:
+            max_fd = max([int(x) for x in os.listdir("/proc/self/fd") if x.isdigit()] + [4096]) + 1
+        except OSError:
+            max_fd = 65536
+    os.closerange(3, max_fd)
+
+
 def spawn_double_fork(argv, stdout_path="", stderr_path="", trunc_stderr=False):
     rfd, wfd = os.pipe()
     pid1 = os.fork()
@@ -1304,6 +1331,7 @@ def spawn_double_fork(argv, stdout_path="", stderr_path="", trunc_stderr=False):
             for fd_c in {null_fd, out_fd, err_fd}:
                 if fd_c > 2:
                     os.close(fd_c)
+            close_inherited_fds()
             os.execv(argv[0], argv)
         except BaseException:
             os._exit(127)

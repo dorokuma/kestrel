@@ -57,30 +57,92 @@ sys.exit(0 if re.search(r"(?<!GPU_)(?<!TPU_)\bUNAVAILABLE\b", txt) else 1)
 PY
 }
 
+_mcp_collect_descendants() {
+  local parent="$1" child
+  for child in $(pgrep -P "$parent" 2>/dev/null || true); do
+    _mcp_collect_descendants "$child"
+    printf '%s\n' "$child"
+  done
+}
+
+_mcp_any_pid_alive() {
+  local p
+  for p in "$@"; do
+    [ -n "$p" ] && kill -0 "$p" 2>/dev/null && return 0
+  done
+  return 1
+}
+
+_mcp_signal_pid_list() {
+  local sig="$1" dpid
+  shift
+  for dpid in "$@"; do
+    if [ -n "$dpid" ]; then
+      kill "-$sig" "$dpid" 2>/dev/null || true
+    fi
+  done
+}
+
+_mcp_kill_remaining_descendants() {
+  local dpid
+  local -a extra=()
+  for dpid in "$@"; do
+    if [ -n "$dpid" ] && kill -0 "$dpid" 2>/dev/null; then
+      mapfile -t extra < <(_mcp_collect_descendants "$dpid")
+      _mcp_signal_pid_list KILL "${extra[@]}"
+    fi
+  done
+}
+
+_mcp_terminate_tree() {
+  local pid="$1" kgrace="${2:-10}"
+  local -a tree=()
+  mapfile -t tree < <(_mcp_collect_descendants "$pid")
+  _mcp_signal_pid_list TERM "${tree[@]}" "$pid"
+  local kdead_ms=$(( $(date +%s%3N) + kgrace * 1000 ))
+  while _mcp_any_pid_alive "$pid" "${tree[@]}" && [ "$(date +%s%3N)" -lt "$kdead_ms" ]; do
+    sleep 0.1
+  done
+  _mcp_kill_remaining_descendants "${tree[@]}" "$pid"
+  _mcp_signal_pid_list KILL "${tree[@]}" "$pid"
+}
+
 # wait_bounded <pid> <timeout-sec> <kill-after-sec> -- wait for a background
-# job; on timeout terminate its children + pid with TERM, wait kill-after
-# seconds, then KILL. Returns child's exit code, or 124 on timeout.
+# job; on timeout terminate its full descendant tree + pid with TERM, wait
+# kill-after seconds, then KILL. Returns child's exit code, or 124 on timeout.
 wait_bounded() {
   local pid="$1" tmo="${2:-60}" kgrace="${3:-10}"
-  local deadline=$(( $(date +%s) + tmo ))
+  local deadline_ms=$(( $(date +%s%3N) + tmo * 1000 ))
   while kill -0 "$pid" 2>/dev/null; do
-    if [ "$(date +%s)" -ge "$deadline" ]; then
-      pkill -TERM -P "$pid" 2>/dev/null || true
-      kill -TERM "$pid" 2>/dev/null || true
-      local kdead=$(( $(date +%s) + kgrace ))
-      while kill -0 "$pid" 2>/dev/null && [ "$(date +%s)" -lt "$kdead" ]; do
-        sleep 1
-      done
-      pkill -KILL -P "$pid" 2>/dev/null || true
-      kill -KILL "$pid" 2>/dev/null || true
+    if [ "$(date +%s%3N)" -ge "$deadline_ms" ]; then
+      _mcp_terminate_tree "$pid" "$kgrace"
       wait "$pid" 2>/dev/null || true
       return 124
     fi
-    sleep 1
+    sleep 0.1
   done
   local wrc=0
   wait "$pid" 2>/dev/null || wrc=$?
   return "$wrc"
+}
+
+_mcp_run_child() {
+  "$@" &
+  _MCP_CHILD_PID=$!
+  local _crc=0
+  wait "$_MCP_CHILD_PID" 2>/dev/null || _crc=$?
+  _MCP_CHILD_PID=""
+  return "$_crc"
+}
+
+_mcp_abort_on_sig() {
+  local sig="$1" code="$2"
+  if [ -n "${_MCP_CHILD_PID:-}" ]; then
+    local -a cdesc=()
+    mapfile -t cdesc < <(_mcp_collect_descendants "$_MCP_CHILD_PID")
+    _mcp_signal_pid_list "$sig" "${cdesc[@]}" "$_MCP_CHILD_PID"
+  fi
+  exit "$code"
 }
 
 # mcp_call <tool> [json-args] -- stdout: tool result JSON; non-zero on error.
@@ -91,70 +153,81 @@ mcp_call() {
 }
 
 # mcp_call_reattach <tool> [json-args] [max-attempts]
-mcp_call_reattach() {
-  local tool="$1" args="${2-}" attempts="${3:-20}"
+mcp_call_reattach() (
+  tool="$1"
+  args="${2-}"
+  attempts="${3:-20}"
   [[ -z "$args" ]] && args="{}"
-  (
-    local t0 i rc outf errf
-    outf=$(mktemp /tmp/kestrel_mcp_out.XXXXXX)
-    errf=$(mktemp /tmp/kestrel_mcp_err.XXXXXX)
-    # shellcheck disable=SC2064
-    trap "rm -f '$outf' '$errf'" EXIT TERM INT RETURN
-    t0=$(date +%s)
-    for ((i=1; i<=attempts; i++)); do
-      rc=0
-      mcp_call "$tool" "$args" >"$outf" 2>"$errf" || rc=$?
-      if [[ $rc -eq 0 ]]; then
-        cat "$outf"
-        exit 0
-      fi
-      if { [[ $rc -eq 124 ]] || _mcp_is_transient_err_file "$errf"; } \
-         && [[ $(( $(date +%s) - t0 )) -lt 900 ]]; then
-        mcp_log "mcp $tool: reattaching ($i/$attempts)"
-        sleep 15
-        continue
-      fi
-      cat "$errf" >&2
-      exit "${rc:-1}"
-    done
-    mcp_log "mcp $tool: gave up after $attempts reattach attempts"
-    exit 1
-  )
-}
+  _MCP_CHILD_PID=""
+  outf=$(mktemp /tmp/kestrel_mcp_out.XXXXXX)
+  errf=$(mktemp /tmp/kestrel_mcp_err.XXXXXX)
+  # shellcheck disable=SC2064
+  trap "rm -f '$outf' '$errf'" EXIT
+  trap '_mcp_abort_on_sig TERM 143' TERM
+  trap '_mcp_abort_on_sig INT 130' INT
+  t0=$(date +%s)
+  for ((i=1; i<=attempts; i++)); do
+    rc=0
+    _mcp_run_child mcp_call "$tool" "$args" >"$outf" 2>"$errf" || rc=$?
+    if [[ $rc -eq 0 ]]; then
+      cat "$outf"
+      exit 0
+    fi
+    if [[ $rc -eq 130 || $rc -eq 143 ]]; then
+      exit "$rc"
+    fi
+    if { [[ $rc -eq 124 ]] || _mcp_is_transient_err_file "$errf"; } \
+       && [[ $(( $(date +%s) - t0 )) -lt 900 ]]; then
+      mcp_log "mcp $tool: reattaching ($i/$attempts)"
+      _mcp_run_child sleep 15 || true
+      continue
+    fi
+    cat "$errf" >&2
+    exit "${rc:-1}"
+  done
+  mcp_log "mcp $tool: gave up after $attempts reattach attempts"
+  exit 1
+)
 
 # mcp_exec <session> -- Python code on stdin, run in that kernel session.
-mcp_exec() {
-  local session="$1"
-  (
-    local code_file args_file out_file errf
-    code_file=$(mktemp /tmp/kestrel_mcp_exec_code.XXXXXX.py)
-    args_file=$(mktemp /tmp/kestrel_mcp_exec_args.XXXXXX.json)
-    out_file=$(mktemp /tmp/kestrel_mcp_exec_out.XXXXXX.json)
-    errf=$(mktemp /tmp/kestrel_mcp_exec_err.XXXXXX)
-    # shellcheck disable=SC2064
-    trap "rm -f '$code_file' '$args_file' '$out_file' '$errf'" EXIT TERM INT RETURN
-    cat > "$code_file"
-    "$MCP_PY" - "$session" "$code_file" "$args_file" <<'PYEOF'
+mcp_exec() (
+  session="$1"
+  _MCP_CHILD_PID=""
+  code_file=$(mktemp /tmp/kestrel_mcp_exec_code.XXXXXX.py)
+  args_file=$(mktemp /tmp/kestrel_mcp_exec_args.XXXXXX.json)
+  out_file=$(mktemp /tmp/kestrel_mcp_exec_out.XXXXXX.json)
+  errf=$(mktemp /tmp/kestrel_mcp_exec_err.XXXXXX)
+  # shellcheck disable=SC2064
+  trap "rm -f '$code_file' '$args_file' '$out_file' '$errf'" EXIT
+  trap '_mcp_abort_on_sig TERM 143' TERM
+  trap '_mcp_abort_on_sig INT 130' INT
+  cat > "$code_file"
+  "$MCP_PY" - "$session" "$code_file" "$args_file" <<'PYEOF'
 import json, pathlib, sys, uuid
 session, code_file, args_file = sys.argv[1], sys.argv[2], sys.argv[3]
 code = pathlib.Path(code_file).read_text(encoding="utf-8")
 with open(args_file, "w", encoding="utf-8") as af:
     json.dump({"session": session, "code": code, "executionId": str(uuid.uuid4())}, af)
 PYEOF
-    local args rc
-    args=$(cat "$args_file")
+  args=$(cat "$args_file")
+  rc=0
+  _mcp_run_child env COLAB_QUOTA_PROJECT="$MCP_QUOTA_PROJECT" timeout --foreground 320 "$MCP_PY" "$MCP_BIN" call execute_code "$args" >"$out_file" 2>"$errf" || rc=$?
+  if [[ $rc -eq 130 || $rc -eq 143 ]]; then
+    exit "$rc"
+  fi
+  if [[ $rc -ne 0 ]] && { [[ $rc -eq 124 ]] || _mcp_is_transient_err_file "$errf"; }; then
+    mcp_log "mcp execute_code timed out; reattaching once with the same executionId"
     rc=0
-    COLAB_QUOTA_PROJECT="$MCP_QUOTA_PROJECT" timeout --foreground 320 "$MCP_PY" "$MCP_BIN" call execute_code "$args" >"$out_file" 2>"$errf" || rc=$?
-    if [[ $rc -ne 0 ]] && { [[ $rc -eq 124 ]] || _mcp_is_transient_err_file "$errf"; }; then
-      mcp_log "mcp execute_code timed out; reattaching once with the same executionId"
-      rc=0
-      COLAB_QUOTA_PROJECT="$MCP_QUOTA_PROJECT" timeout --foreground 320 "$MCP_PY" "$MCP_BIN" call execute_code "$args" >"$out_file" 2>"$errf" || rc=$?
-    fi
-    if [[ $rc -ne 0 ]]; then
-      cat "$errf" >&2
+    _mcp_run_child env COLAB_QUOTA_PROJECT="$MCP_QUOTA_PROJECT" timeout --foreground 320 "$MCP_PY" "$MCP_BIN" call execute_code "$args" >"$out_file" 2>"$errf" || rc=$?
+    if [[ $rc -eq 130 || $rc -eq 143 ]]; then
       exit "$rc"
     fi
-    "$MCP_PY" - "$out_file" <<'PYEOF'
+  fi
+  if [[ $rc -ne 0 ]]; then
+    cat "$errf" >&2
+    exit "$rc"
+  fi
+  "$MCP_PY" - "$out_file" <<'PYEOF'
 import json, pathlib, sys
 raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
 r = json.loads(raw) if raw.strip() else {}
@@ -165,8 +238,7 @@ if err:
     print("execute_code executionError:", json.dumps(err, ensure_ascii=False)[:2000], file=sys.stderr)
     sys.exit(1)
 PYEOF
-  )
-}
+)
 
 # Stop ONLY this runtime, never anything else. Needs MCP_RUNTIME set.
 mcp_stop_this_vm() {
@@ -185,19 +257,24 @@ mcp_stop_this_vm() {
 }
 
 # mcp_list_runtimes -- print runtime resource names (runtimes/...), one per line.
-mcp_list_runtimes() {
-  (
-    local outf errf rc=0
-    outf=$(mktemp /tmp/kestrel_mcp_list_out.XXXXXX.json)
-    errf=$(mktemp /tmp/kestrel_mcp_list_err.XXXXXX)
-    # shellcheck disable=SC2064
-    trap "rm -f '$outf' '$errf'" EXIT TERM INT RETURN
-    mcp_call list_runtimes >"$outf" 2>"$errf" || rc=$?
-    if [ "$rc" -ne 0 ]; then
-      cat "$errf" >&2
-      exit 1
-    fi
-    "$MCP_PY" - "$outf" <<'PYEOF'
+mcp_list_runtimes() (
+  rc=0
+  _MCP_CHILD_PID=""
+  outf=$(mktemp /tmp/kestrel_mcp_list_out.XXXXXX.json)
+  errf=$(mktemp /tmp/kestrel_mcp_list_err.XXXXXX)
+  # shellcheck disable=SC2064
+  trap "rm -f '$outf' '$errf'" EXIT
+  trap '_mcp_abort_on_sig TERM 143' TERM
+  trap '_mcp_abort_on_sig INT 130' INT
+  _mcp_run_child mcp_call list_runtimes >"$outf" 2>"$errf" || rc=$?
+  if [ "$rc" -eq 130 ] || [ "$rc" -eq 143 ]; then
+    exit "$rc"
+  fi
+  if [ "$rc" -ne 0 ]; then
+    cat "$errf" >&2
+    exit 1
+  fi
+  "$MCP_PY" - "$outf" <<'PYEOF'
 import json, pathlib, sys
 raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
 r = json.loads(raw) if raw.strip() else {}
@@ -205,8 +282,7 @@ for rt in (r or {}).get("runtimes") or []:
     if isinstance(rt, dict) and rt.get("name"):
         print(rt["name"])
 PYEOF
-  )
-}
+)
 
 # mcp_runtime_present <runtime-name> -- 0 present, 1 listed but absent, 2 query failed.
 mcp_runtime_present() {

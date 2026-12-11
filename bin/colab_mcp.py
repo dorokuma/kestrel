@@ -108,9 +108,13 @@ def _try_parse_terminal_sse_event(data_lines: list[str], req_id: int) -> dict | 
 def _iter_raw_sse_lines(resp: requests.Response):
     iter_fn = getattr(resp, "iter_lines", None)
     if callable(iter_fn):
-        yield from iter_fn(decode_unicode=False)
+        try:
+            stream = iter_fn(decode_unicode=False, delimiter=b"\n")
+        except TypeError:
+            stream = iter_fn(decode_unicode=False)
+        yield from stream
         return
-    for ln in _decode_utf8_response_body(resp).splitlines():
+    for ln in _decode_utf8_response_body(resp).split("\n"):
         yield ln.encode("utf-8")
 
 

@@ -296,12 +296,17 @@ def load_telegram_env(path: str | None = None) -> tuple[str, str]:
     return token, chat_id
 
 
-_HTML_TOKEN_RE = re.compile(
-    r"(</?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?>|&(?:#[0-9]+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);)",
-    re.S,
+_TG_HTML_TAGS = (
+    "blockquote", "tg-spoiler", "tg-emoji", "strong", "strike",
+    "code", "span", "ins", "del", "pre", "em", "b", "i", "u", "s", "a",
 )
-_HTML_TAG_NAME_RE = re.compile(r"^<(/?)([A-Za-z][A-Za-z0-9-]*)\b")
-_HTML_VOID_TAGS = frozenset({"br", "hr", "img"})
+_TG_TAG_ALT = "|".join(_TG_HTML_TAGS)
+_HTML_TOKEN_RE = re.compile(
+    rf"(<(?:{_TG_TAG_ALT})(?:\s[^<>]*)?>|</(?:{_TG_TAG_ALT})\s*>|&(?:#[0-9]+|#x[0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);)",
+    re.I | re.S,
+)
+_HTML_ONLY_TAG_RE = re.compile(rf"<(?:{_TG_TAG_ALT})(?:\s[^<>]*)?>|</(?:{_TG_TAG_ALT})\s*>", re.I | re.S)
+_HTML_TAG_NAME_RE = re.compile(rf"^<(/?)({_TG_TAG_ALT})\b", re.I)
 _NUMERIC_ENTITY_RE = r"&#(?:[0-9]+|x[0-9a-fA-F]+);"
 
 
@@ -311,14 +316,12 @@ def _mask_chat_id_preserving_entities(s: str, chat_id: str) -> str:
 
 
 def _apply_html_tag_to_stack(token_s: str, stack: list[str]) -> None:
-    if not token_s.startswith("<") or token_s.endswith("/>"):
+    if not token_s.startswith("<"):
         return
     m = _HTML_TAG_NAME_RE.match(token_s)
     if not m:
         return
     is_close, name = bool(m.group(1)), m.group(2).lower()
-    if name in _HTML_VOID_TAGS:
-        return
     if not is_close:
         stack.append(name)
         return
@@ -326,6 +329,21 @@ def _apply_html_tag_to_stack(token_s: str, stack: list[str]) -> None:
         if stack[idx] == name:
             del stack[idx:]
             return
+
+
+def _escape_bare_html_lt(s: str) -> str:
+    if "<" not in s:
+        return s
+    out: list[str] = []
+    pos = 0
+    for m in _HTML_TOKEN_RE.finditer(s):
+        if m.start() > pos:
+            out.append(s[pos : m.start()].replace("<", "&lt;"))
+        out.append(m.group(0))
+        pos = m.end()
+    if pos < len(s):
+        out.append(s[pos:].replace("<", "&lt;"))
+    return "".join(out)
 
 
 def _iter_atomic_html_units(s: str):
@@ -339,29 +357,24 @@ def _iter_atomic_html_units(s: str):
         yield from s[pos:]
 
 
-def _strip_dangling_html_tail(raw_prefix: str) -> str:
+def _strip_dangling_html_tail(raw_prefix: str, was_sliced: bool = True) -> str:
+    if not was_sliced:
+        return raw_prefix
     lt = raw_prefix.rfind("<")
-    if lt >= 0 and ">" not in raw_prefix[lt:]:
-        raw_prefix = raw_prefix[:lt]
+    if lt >= 0 and ">" not in raw_prefix[lt:] and (len(raw_prefix) - lt) <= 256:
+        if re.match(r"^<(?:/?[A-Za-z][A-Za-z0-9-]*(?:\s[^<>]*)?)?$", raw_prefix[lt:], re.S):
+            raw_prefix = raw_prefix[:lt]
     amp = raw_prefix.rfind("&")
     if amp >= 0 and ";" not in raw_prefix[amp:] and (len(raw_prefix) - amp) <= 16:
-        raw_prefix = raw_prefix[:amp]
+        if re.match(r"^&(?:#[0-9]*|#x[0-9a-fA-F]*|[A-Za-z][A-Za-z0-9]*)?$", raw_prefix[amp:]):
+            raw_prefix = raw_prefix[:amp]
     return raw_prefix
 
 
-def truncate_telegram_html(s: str, limit: int = MAX_MSG_LEN) -> str:
-    if limit <= 0:
-        return ""
-    if len(s) <= limit:
-        return s
-    suffix = "\n...(已截断)"
-    if limit <= len(suffix):
-        return _strip_dangling_html_tail(s[:limit])
+def _accumulate_html_units(bounded: str, limit: int, suffix: str) -> str:
     out: list[str] = []
     stack: list[str] = []
     cur_len = 0
-    scan_cap = min(len(s), limit + 512)
-    bounded = _strip_dangling_html_tail(s[:scan_cap])
     for unit in _iter_atomic_html_units(bounded):
         trial_stack = list(stack)
         _apply_html_tag_to_stack(unit, trial_stack)
@@ -375,24 +388,65 @@ def truncate_telegram_html(s: str, limit: int = MAX_MSG_LEN) -> str:
     return "".join(out) + closing + suffix
 
 
-def sanitize(text: str, token: str = "", chat_id: str = "", limit: int = MAX_MSG_LEN) -> str:
+def truncate_telegram_html(s: str, limit: int = MAX_MSG_LEN) -> str:
+    if limit <= 0:
+        return ""
+    if len(s) <= limit:
+        esc_full = _escape_bare_html_lt(s)
+        stack_chk: list[str] = []
+        for m in _HTML_TOKEN_RE.finditer(esc_full):
+            _apply_html_tag_to_stack(m.group(0), stack_chk)
+        if not stack_chk and len(esc_full) <= limit:
+            return esc_full
+    suffix = "\n...(已截断)"
+    if limit <= len(suffix):
+        cap = min(len(s), limit + 128)
+        raw_short = _strip_dangling_html_tail(s[:cap], cap < len(s))
+        tagless = _escape_bare_html_lt(_HTML_ONLY_TAG_RE.sub("", raw_short))
+        return _accumulate_html_units(tagless, limit, "")
+    scan_cap = min(len(s), limit + 512)
+    bounded = _escape_bare_html_lt(_strip_dangling_html_tail(s[:scan_cap], scan_cap < len(s)))
+    eff_suffix = suffix if len(s) > limit or len(bounded) > limit else ""
+    return _accumulate_html_units(bounded, limit, eff_suffix)
+
+
+def _truncate_plain_text(s: str, limit: int = MAX_MSG_LEN) -> str:
+    if limit <= 0:
+        return ""
+    if len(s) <= limit:
+        return s
+    suffix = "\n...(已截断)"
+    if limit <= len(suffix):
+        return s[:limit]
+    return s[: limit - len(suffix)] + suffix
+
+
+def sanitize(
+    text: str,
+    token: str = "",
+    chat_id: str = "",
+    limit: int = MAX_MSG_LEN,
+    plain_text: bool = False,
+) -> str:
     s = str(text)
     if token:
         s = s.replace(token, "***")
     if chat_id:
-        s = _mask_chat_id_preserving_entities(s, chat_id)
+        s = s.replace(chat_id, "***") if plain_text else _mask_chat_id_preserving_entities(s, chat_id)
     s = BOT_URL_RE.sub("bot***", s)
     s = OAUTH_RE.sub("ya29.***", s)
     s = JWT_RE.sub("eyJ***", s)
     s = CRED_MASK_RE.sub(r"\1\2***", s)
-    if len(s) > limit:
+    if plain_text:
+        return _truncate_plain_text(s, limit=limit)
+    if len(s) > limit or "<" in s:
         s = truncate_telegram_html(s, limit=limit)
     return s
 
 
 def log(msg: str, token: str = "", chat_id: str = "") -> None:
     ts = time.strftime("%Y-%m-%d %H:%M:%S %Z")
-    print(f"[{ts}] {sanitize(msg, token, chat_id, limit=2000)}", flush=True)
+    print(f"[{ts}] {sanitize(msg, token, chat_id, limit=2000, plain_text=True)}", flush=True)
 
 
 def _read_text_file(path: str) -> str:
@@ -517,7 +571,27 @@ def _resolve_entry_slot_prefix(eff_raw_pref: str, pf_map: dict[str, str] | None)
     return normalize_slot_id(eff_raw_pref)[:28].rstrip("-")
 
 
-def _build_account_entry(acct_id: str, cfg: dict | None = None, pf_map: dict[str, str] | None = None) -> dict[str, str]:
+def _ka_base_from_profiles_arg(path: str | None, resolved_cfg_path: str = "") -> str:
+    if path is not None:
+        return os.path.dirname(os.path.abspath(resolved_cfg_path or path))
+    return KA_DIR
+
+
+def _normalize_account_token_file(acct_id: str, raw_tf: object = "", base_dir: str | None = None) -> str:
+    ka = base_dir if base_dir is not None else KA_DIR
+    s = str(raw_tf or "").strip()
+    if not s:
+        return os.path.abspath(os.path.join(ka, "accounts", acct_id, ".config", "colab-cli", "token.json"))
+    exp = os.path.expanduser(s)
+    return os.path.abspath(exp) if os.path.isabs(exp) else os.path.abspath(os.path.join(ka, exp))
+
+
+def _build_account_entry(
+    acct_id: str,
+    cfg: dict | None = None,
+    pf_map: dict[str, str] | None = None,
+    base_dir: str | None = None,
+) -> dict[str, str]:
     if not SAFE_ID_RE.match(acct_id):
         raise RuntimeError(f"invalid account id: {acct_id!r}")
     base = DEFAULT_ACCOUNTS.get(acct_id, {})
@@ -532,7 +606,7 @@ def _build_account_entry(acct_id: str, cfg: dict | None = None, pf_map: dict[str
     slot_pref = _resolve_entry_slot_prefix(eff_raw_pref, pf_map)
     slot = normalize_slot_id(raw_slot) if raw_slot else (f"{slot_pref}-01" if slot_pref else "")
     qp = str(src.get("quota_project") or base.get("quota_project") or "").strip()
-    tf = str(src.get("token_file") or f"{KA_DIR}/accounts/{acct_id}/.config/colab-cli/token.json").strip()
+    tf = _normalize_account_token_file(acct_id, src.get("token_file"), base_dir=base_dir)
     if not slot or not slot_pref or not SAFE_ID_RE.match(slot) or not SAFE_ID_RE.match(slot_pref):
         raise RuntimeError(f"invalid slot/slot_prefix for {acct_id}: {slot!r}/{slot_pref!r}")
     if not qp:
@@ -596,6 +670,7 @@ def load_accounts_config(path: str | None = None) -> tuple[str, dict[str, dict]]
     cfg_path = _resolve_ka_file(path, PROFILES_FILE, "profiles.json")
     if not os.path.isfile(cfg_path):
         raise RuntimeError(f"missing profiles config: {cfg_path}")
+    ka_base = _ka_base_from_profiles_arg(path, cfg_path)
     with open(cfg_path, "r", encoding="utf-8") as f:
         raw = json.load(f)
     if not isinstance(raw, dict):
@@ -608,7 +683,7 @@ def load_accounts_config(path: str | None = None) -> tuple[str, dict[str, dict]]
         for aid, cfg in raw_accts.items():
             k = str(aid).strip()
             if k and isinstance(cfg, dict):
-                built = _build_account_entry(k, cfg, pf_map=pf_map)
+                built = _build_account_entry(k, cfg, pf_map=pf_map, base_dir=ka_base)
                 has_explicit_slot = bool(str(cfg.get("slot") or "").strip())
                 if not has_explicit_slot and built["slot"] in used_prim:
                     for idx in range(1, max(int(built["max_slots"]), len(raw_accts) + 2)):
@@ -620,13 +695,13 @@ def load_accounts_config(path: str | None = None) -> tuple[str, dict[str, dict]]
                 accounts[k] = built
     if not accounts:
         for aid in DEFAULT_ACCOUNTS:
-            accounts[aid] = _build_account_entry(aid)
+            accounts[aid] = _build_account_entry(aid, base_dir=ka_base)
         for pcfg in (raw.get("profiles") or {}).values() if isinstance(raw.get("profiles"), dict) else ():
             if isinstance(pcfg, dict):
                 pa = str(pcfg.get("account") or pcfg.get("default_account") or "").strip()
                 qp = str(pcfg.get("quota_project") or "").strip()
                 if pa and qp and SAFE_ID_RE.match(pa) and pa not in accounts:
-                    accounts[pa] = _build_account_entry(pa, {"slot": pcfg.get("slot"), "quota_project": qp})
+                    accounts[pa] = _build_account_entry(pa, {"slot": pcfg.get("slot"), "quota_project": qp}, base_dir=ka_base)
     if not accounts:
         return "", {}
     def_acct = str(raw.get("default_account") or "").strip()
@@ -653,14 +728,18 @@ def _write_state_atomic(st_path: str, val: str, mode: int = 0o600) -> None:
     d = os.path.dirname(abs_p)
     os.makedirs(d, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(abs_p)}.", dir=d)
+    fd_owned = True
     try:
         os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f = os.fdopen(fd, "w", encoding="utf-8")
+        fd_owned = False
+        with f:
             f.write(val + "\n")
         os.replace(tmp, abs_p)
-    except Exception:
-        with contextlib.suppress(OSError):
-            os.close(fd)
+    except BaseException:
+        if fd_owned:
+            with contextlib.suppress(OSError):
+                os.close(fd)
         with contextlib.suppress(OSError):
             os.unlink(tmp)
         raise
@@ -907,7 +986,7 @@ def bind_profile_account(profile: dict, acct_cfg: dict, profiles_path: str | Non
         })
         return item
     aid = str(acct_cfg.get("id") or acct_cfg.get("account") or item.get("account") or "default").strip()
-    b = _build_account_entry(aid, acct_cfg or item)
+    b = _build_account_entry(aid, acct_cfg or item, base_dir=_ka_base_from_profiles_arg(profiles_path))
     cur_svc = str(item.get("sniper_service") or "").strip()
     if not cur_svc or cur_svc.startswith(SNIPER_UNIT_PREFIX):
         cur_svc = f"{SNIPER_UNIT_PREFIX}{b['slot']}.service"
@@ -995,21 +1074,21 @@ def tg_post(
     try:
         resp = eff_sess.post(url, json=payload or {}, timeout=timeout)
     except Exception as exc:
-        raise RuntimeError(sanitize(f"TG {method} network error: {exc}", token, chat_id, 400)) from None
+        raise RuntimeError(sanitize(f"TG {method} network error: {exc}", token, chat_id, 400, plain_text=True)) from None
     try:
         if resp.status_code != 200:
             raise RuntimeError(
-                sanitize(f"TG {method} HTTP {resp.status_code}: {resp.text[:300]}", token, chat_id, 400)
+                sanitize(f"TG {method} HTTP {resp.status_code}: {resp.text[:300]}", token, chat_id, 400, plain_text=True)
             )
         try:
             data = resp.json()
         except Exception as exc:
-            raise RuntimeError(sanitize(f"TG {method} bad JSON: {exc}", token, chat_id, 400)) from None
+            raise RuntimeError(sanitize(f"TG {method} bad JSON: {exc}", token, chat_id, 400, plain_text=True)) from None
     finally:
         _close_response_quietly(resp)
     if not data.get("ok"):
         raise RuntimeError(
-            sanitize(f"TG {method} API error: {data.get('description', 'unknown')}", token, chat_id, 400)
+            sanitize(f"TG {method} API error: {data.get('description', 'unknown')}", token, chat_id, 400, plain_text=True)
         )
     return data
 
@@ -1027,7 +1106,7 @@ def send_message(
     session: requests.Session | None = None,
     parse_mode: str | None = "HTML",
 ) -> dict | None:
-    clean = sanitize(text, token, chat_id, limit=MAX_MSG_LEN)
+    clean = sanitize(text, token, chat_id, limit=MAX_MSG_LEN, plain_text=(not bool(parse_mode)))
     if not clean.strip():
         return None
     payload: dict[str, object] = {"chat_id": chat_id, "text": clean}
@@ -1049,7 +1128,7 @@ def edit_message_text(
     reply_markup: dict | None = None,
     parse_mode: str | None = "HTML",
 ) -> bool:
-    clean = sanitize(text, token, chat_id, limit=MAX_MSG_LEN)
+    clean = sanitize(text, token, chat_id, limit=MAX_MSG_LEN, plain_text=(not bool(parse_mode)))
     if not clean.strip():
         return False
     payload: dict[str, object] = {
@@ -1080,7 +1159,7 @@ def answer_callback_query(
 ) -> None:
     if not callback_query_id:
         return
-    clean = sanitize(text, token, chat_id, limit=190)
+    clean = sanitize(text, token, chat_id, limit=190, plain_text=True)
     payload: dict[str, object] = {
         "callback_query_id": callback_query_id,
         "show_alert": bool(show_alert),
@@ -1445,7 +1524,7 @@ def collect_clean_log_lines(
         compact = LOG_PREFIX_RE.sub(r"\1 ", raw).strip()
         if not compact:
             continue
-        masked = sanitize(compact, token, chat_id, limit=240)
+        masked = sanitize(compact, token, chat_id, limit=240, plain_text=True)
         if masked.strip():
             cleaned.append(masked)
     picked = cleaned[-n:] if n > 0 else []
@@ -1491,7 +1570,7 @@ class _TasksFileLock:
             with contextlib.suppress(OSError):
                 os.chmod(lock_p, 0o600)
             fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
-        except Exception:
+        except BaseException:
             fp.close()
             raise
         cls._shared_fp = fp
@@ -1503,7 +1582,7 @@ class _TasksFileLock:
             if cls._depth == 0:
                 cls._open_and_flock()
             cls._depth += 1
-        except Exception:
+        except BaseException:
             cls._rlock.release()
             raise
         return self
@@ -1557,7 +1636,7 @@ def _safe_load_accounts(profile: dict | None = None) -> dict[str, dict]:
                     "slot_prefix": pref,
                     "slot": sl,
                     "quota_project": str(profile.get("quota_project") or "").strip(),
-                    "token_file": str(profile.get("token_file") or f"{KA_DIR}/accounts/{aid}/.config/colab-cli/token.json").strip(),
+                    "token_file": _normalize_account_token_file(aid, profile.get("token_file")),
                     "max_slots": DEFAULT_MAX_SLOTS_PER_ACCOUNT,
                 }
             }
@@ -1756,7 +1835,20 @@ def _get_listening_ports() -> set[int]:
 
 
 def _profile_uses_no_tunnel(profile: dict | None) -> bool:
-    return isinstance(profile, dict) and "local_port" in profile and int(profile.get("local_port") or 0) == 0
+    return (
+        isinstance(profile, dict)
+        and "local_port" in profile
+        and profile["local_port"] is not None
+        and int(profile["local_port"]) == 0
+    )
+
+
+def _resolve_explicit_port(mapping: dict | None, fallback: int = 18090) -> int:
+    if isinstance(mapping, dict) and "local_port" in mapping and mapping["local_port"] is not None:
+        return int(mapping["local_port"])
+    if _profile_uses_no_tunnel(mapping):
+        return 0
+    return int(fallback)
 
 
 def _collect_claimed_ports(exclude_slots: set[str] | None = None) -> set[int]:
@@ -1813,7 +1905,7 @@ def append_profile_log(
     slot: str = "",
 ) -> None:
     ts = time.strftime("%Y-%m-%d %H:%M:%S %Z")
-    clean = sanitize(event_msg, token, chat_id, limit=500).replace("\n", " ").strip()
+    clean = sanitize(event_msg, token, chat_id, limit=500, plain_text=True).replace("\n", " ").strip()
     s_tag = str(slot or "").strip()
     prefix = f"[{s_tag}] " if s_tag else ""
     line = f"[{ts}] {prefix}[bot] {clean}\n"
@@ -1844,7 +1936,7 @@ def _format_error_event(body: str, token: str = "", chat_id: str = "") -> str:
     cleaned = re.sub(r"^(?:\[[^\]]+\]\s*)*", "", body)
     cleaned = re.sub(r"^(?:FATAL(?:\s*\([^)]*\))?|ERROR):\s*", "", cleaned, flags=re.I)
     cleaned = re.sub(r"^(?:RuntimeError|ToolError|Exception):\s*", "", cleaned)
-    cleaned = re.sub(r"\s+", " ", sanitize(cleaned, token, chat_id, limit=80)).strip()
+    cleaned = re.sub(r"\s+", " ", sanitize(cleaned, token, chat_id, limit=80, plain_text=True)).strip()
     if not cleaned:
         return "❌ 部署异常"
     if len(cleaned) > 22:
@@ -2043,7 +2135,7 @@ def _extract_slot_sortable_events(
             sort_k = f"0000-00-00 {hhmm}:00"
         disp_slot = f"[{line_slot}] " if (use_slot_tag and line_slot) else ""
         compact = f"{hhmm} {disp_slot}{body}".strip()
-        masked = sanitize(compact, token, chat_id, limit=240)
+        masked = sanitize(compact, token, chat_id, limit=240, plain_text=True)
         if masked:
             clean_rows.append((sort_k, idx, masked))
         classified = _classify_log_event(body, token, chat_id)
@@ -2144,23 +2236,23 @@ def _load_colab_keyring():
 
 def get_cu_usage(acct: str, token: str = "", chat_id: str = "") -> dict[str, str | bool]:
     acfg_cu = _safe_load_accounts().get(acct) or {}
-    tf_cu = str(acfg_cu.get("token_file") or f"{KA_DIR}/accounts/{acct}/.config/colab-cli/token.json").strip()
+    tf_cu = _normalize_account_token_file(acct, acfg_cu.get("token_file"))
     kr = _load_colab_keyring()
     try:
         env, sync_ctx = kr.prepare_colab_cli_env(KA_DIR, acct, token_file=tf_cu)
     except ValueError as exc:
-        return {"ok": False, "error": sanitize(str(exc), token, chat_id, 200)}
+        return {"ok": False, "error": sanitize(str(exc), token, chat_id, 200, plain_text=True)}
     try:
         rc, out = run_cmd([COLAB_BIN, "usage"], env=env, timeout=25)
     finally:
         kr.finalize_colab_cli_sync(sync_ctx)
     if rc != 0:
-        return {"ok": False, "error": sanitize(out or f"rc={rc}", token, chat_id, 200)}
+        return {"ok": False, "error": sanitize(out or f"rc={rc}", token, chat_id, 200, plain_text=True)}
     bal_m = re.search(r"^Current balance:\s*([0-9][0-9.]*)", out, re.M)
     rate_m = re.search(r"^Usage rate:\s*([^\r\n]+)", out, re.M)
     act_m = re.search(r"^Active assignments:\s*(\d+)", out, re.M)
     if not bal_m:
-        return {"ok": False, "error": sanitize(out or "balance not found", token, chat_id, 200)}
+        return {"ok": False, "error": sanitize(out or "balance not found", token, chat_id, 200, plain_text=True)}
     return {
         "ok": True,
         "balance": bal_m.group(1),
@@ -2177,11 +2269,11 @@ def list_account_runtimes(
 ) -> tuple[bool, list[dict[str, str]], str]:
     rc, out = run_cmd([MCP_ACCT, acct, "list_runtimes"], timeout=30)
     if rc != 0:
-        return False, [], sanitize(out or f"rc={rc}", token, chat_id, 240)
+        return False, [], sanitize(out or f"rc={rc}", token, chat_id, 240, plain_text=True)
     try:
         data = json.loads(out) or {}
     except Exception as exc:
-        return False, [], sanitize(f"JSON parse error: {exc}", token, chat_id, 240)
+        return False, [], sanitize(f"JSON parse error: {exc}", token, chat_id, 240, plain_text=True)
     runtimes: list[dict[str, str]] = []
     for rt in data.get("runtimes") or []:
         name = str(rt.get("name") or "").strip()
@@ -2349,7 +2441,7 @@ def estimate_remaining_hours(balance_str: object, rate_str: object) -> tuple[flo
 
 def format_cu_line(label: str, info: dict[str, str | bool]) -> str:
     if not info.get("ok"):
-        err = esc(sanitize(info.get("error", "unknown"), limit=100))
+        err = esc(sanitize(info.get("error", "unknown"), limit=100, plain_text=True))
         return f"• {esc(label)}：查询失败（{err}）"
     bal = str(info.get("balance") or "0").strip()
     rate_raw = str(info.get("rate") or "").strip()
@@ -2548,7 +2640,7 @@ def _execute_hw_probe_with_mcp(mcp, runtime: str, slot: str, token: str, chat_id
             session_name = str(res.get("name") or "")
             created_session = session_name
         except (Exception, SystemExit) as exc:
-            return {"ok": False, "error": sanitize(f"create_session failed: {exc}", token, chat_id, 200)}
+            return {"ok": False, "error": sanitize(f"create_session failed: {exc}", token, chat_id, 200, plain_text=True)}
     if not session_name:
         return {"ok": False, "error": "session unavailable"}
 
@@ -2558,20 +2650,33 @@ def _execute_hw_probe_with_mcp(mcp, runtime: str, slot: str, token: str, chat_id
             {"session": session_name, "code": HW_STAT_SCRIPT, "executionId": str(uuid.uuid4())},
         )
     except (Exception, SystemExit) as exc:
-        return {"ok": False, "error": sanitize(f"execute_code failed: {exc}", token, chat_id, 200)}
+        return {"ok": False, "error": sanitize(f"execute_code failed: {exc}", token, chat_id, 200, plain_text=True)}
     finally:
         if created_session:
             with contextlib.suppress(Exception, SystemExit):
                 mcp.call("delete_session", {"name": created_session})
 
     if res.get("executionError"):
-        return {"ok": False, "error": sanitize(json.dumps(res["executionError"]), token, chat_id, 200)}
+        return {"ok": False, "error": sanitize(json.dumps(res["executionError"]), token, chat_id, 200, plain_text=True)}
     stats = _parse_hw_json(res.get("stdout") or "")
     if stats is None:
         return {"ok": False, "error": "stats parse failed"}
     stats["ok"] = True
     stats["sampled_at"] = time.strftime("%H:%M:%S")
     return stats
+
+
+def _resolve_hw_probe_port(slot: str, profile: dict) -> int:
+    td = read_slot_task(slot) if slot else {}
+    if str(td.get("deploy_mode") or "") == "keepalive_only":
+        return 0
+    if "local_port" in profile and profile["local_port"] is not None:
+        if "local_port" in td and td["local_port"] is not None and int(td["local_port"]) == 0:
+            return 0
+        return int(profile["local_port"])
+    if "local_port" in td and td["local_port"] is not None:
+        return int(td["local_port"])
+    return 0 if _profile_uses_no_tunnel(profile) else 18090
 
 
 def fetch_hw_stats(profile: dict, token: str = "", chat_id: str = "") -> dict:
@@ -2583,22 +2688,22 @@ def fetch_hw_stats(profile: dict, token: str = "", chat_id: str = "") -> dict:
     runtime = load_bound_runtime(slot)
     if not runtime:
         return {"ok": False, "offline": True, "error": "no active instance"}
-    port = int(profile.get("local_port") or 18090)
+    port = _resolve_hw_probe_port(slot, profile)
     if os.path.isfile(f"{KA_DIR}/dead/{slot}") or (
-        not os.path.isfile(f"{KA_DIR}/want/{slot}") and not check_health(port)[0]
+        not os.path.isfile(f"{KA_DIR}/want/{slot}") and not (port > 0 and check_health(port)[0])
     ):
         return {"ok": False, "offline": True, "error": "no active instance"}
 
     all_accts = _safe_load_accounts(profile)
     acct = str(profile.get("account") or next(iter(all_accts), "default")).strip()
     acct_cfg = all_accts.get(acct) or DEFAULT_ACCOUNTS.get(acct, {})
-    token_path = str(profile.get("token_file") or acct_cfg.get("token_file") or f"{KA_DIR}/accounts/{acct}/.config/colab-cli/token.json").strip()
+    token_path = _normalize_account_token_file(acct, profile.get("token_file") or acct_cfg.get("token_file"))
     quota_project = str(profile.get("quota_project") or acct_cfg.get("quota_project") or "").strip()
 
     try:
         mcp = _load_colab_mcp(timeout=25.0, token_file=token_path, quota_project=quota_project)
     except (Exception, SystemExit) as exc:
-        return {"ok": False, "error": sanitize(f"MCP init failed: {exc}", token, chat_id, 200)}
+        return {"ok": False, "error": sanitize(f"MCP init failed: {exc}", token, chat_id, 200, plain_text=True)}
     try:
         return _execute_hw_probe_with_mcp(mcp, runtime, slot, token, chat_id)
     finally:
@@ -2609,7 +2714,7 @@ HW_MULTI_SLOT_BUDGET = 3500
 
 
 def _esc_clean(val: object, token: str = "", chat_id: str = "", limit: int = 120) -> str:
-    return esc(sanitize(str(val), token, chat_id, limit=limit))
+    return esc(sanitize(str(val), token, chat_id, limit=limit, plain_text=True))
 
 
 def _render_single_hw_body(stats: dict, spec_hint: str = "", token: str = "", chat_id: str = "") -> list[str]:
@@ -2960,7 +3065,7 @@ def _resolve_discovered_slot_account(
         "slot": slot,
         "max_slots": 4,
         "quota_project": str(td.get("quota_project", "")),
-        "token_file": f"{KA_DIR}/accounts/{aid}/.config/colab-cli/token.json",
+        "token_file": _normalize_account_token_file(aid),
     }
 
 
@@ -2985,6 +3090,16 @@ def _classify_discovered_slot_state(
     return (t_status if t_status in ("quota_capped", "entitlement_error", "deploy_failed") else ""), False
 
 
+def _resolve_slot_deploy_port(slot: str, td: dict, dep_mode: str, profile: dict | None) -> int:
+    if dep_mode == "keepalive_only":
+        return 0
+    if "local_port" in td and td["local_port"] is not None:
+        return int(td["local_port"])
+    if _profile_uses_no_tunnel(td.get("profile_snapshot")) or _profile_uses_no_tunnel(profile):
+        return 0
+    return _resolve_explicit_port(profile, 18090) if slot.endswith("-01") else 0
+
+
 def _resolve_slot_spec_and_port(
     slot: str, td: dict, cat: dict[str, dict], profile: dict | None
 ) -> tuple[str, str, str, int]:
@@ -2994,8 +3109,7 @@ def _resolve_slot_spec_and_port(
     spec_short = str(td.get("spec_label") or scfg.get("short_label", "L4"))
     sup_dep = bool(td["supports_deploy"]) if "supports_deploy" in td else profile_supports_spec_deploy(profile, spec_id)
     dep_mode = str(td.get("deploy_mode") or ("deploy" if sup_dep else "keepalive_only"))
-    fb_port = 18090 if slot.endswith("-01") else 0
-    return spec_id, spec_short, dep_mode, (0 if dep_mode == "keepalive_only" else int(td.get("local_port") or fb_port))
+    return spec_id, spec_short, dep_mode, _resolve_slot_deploy_port(slot, td, dep_mode, profile)
 
 
 def _read_slot_liveness_flags(slot: str) -> tuple[str, bool, bool, bool, bool]:
@@ -3022,7 +3136,8 @@ def _build_discovered_slot_record(
 
     aid = str(acfg["id"])
     tier = str(acfg.get("tier") or ACCOUNT_TIER_MAP.get(aid, aid))
-    spec_id, spec_short, dep_mode, port = _resolve_slot_spec_and_port(slot, td, cat, profile)
+    slot_prof = profiles_map.get(str(td.get("profile_id") or "").strip()) or profile
+    spec_id, spec_short, dep_mode, port = _resolve_slot_spec_and_port(slot, td, cat, slot_prof)
     state, health_ok = _classify_discovered_slot_state(
         bound_rt, wanted, dead, inflight, unit_busy, dep_mode, port, str(td.get("status", ""))
     )
@@ -3089,9 +3204,10 @@ def fetch_all_hw_stats(profile: dict, token: str = "", chat_id: str = "") -> dic
         return {"ok": False, "offline": True, "slots": [], "sampled_at": time.strftime("%H:%M:%S")}
 
     def _query_one(sinfo: dict) -> dict:
+        s_port = int(sinfo["local_port"]) if ("local_port" in sinfo and sinfo["local_port"] is not None) else 0
         p_stub = {
             "slot": sinfo["slot"], "account": sinfo["account"], "tier": sinfo["tier"],
-            "local_port": sinfo["local_port"] or 18090, "token_file": sinfo["token_file"],
+            "local_port": s_port, "token_file": sinfo["token_file"],
             "quota_project": sinfo["quota_project"],
         }
         st = fetch_hw_stats(p_stub, token=token, chat_id=chat_id)
@@ -3106,22 +3222,34 @@ def fetch_all_hw_stats(profile: dict, token: str = "", chat_id: str = "") -> dic
     return {"ok": True, "slots": collected, "sampled_at": time.strftime("%H:%M:%S")}
 
 
+def _resolve_snapshot_primary_port(profile: dict) -> int:
+    slot = str(profile.get("slot") or "").strip()
+    td = read_slot_task(slot) if slot else {}
+    if str(td.get("deploy_mode") or "") == "keepalive_only":
+        return 0
+    if "local_port" in td and td["local_port"] is not None:
+        return int(td["local_port"])
+    if _profile_uses_no_tunnel(profile):
+        return 0
+    return _resolve_explicit_port(profile, 18090)
+
+
 def collect_snapshot(profile: dict, token: str = "", chat_id: str = "") -> dict:
     all_accts = _safe_load_accounts(profile)
     acct = str(profile.get("account") or next(iter(all_accts), "default"))
-    port = int(profile.get("local_port") or 18090)
+    port = _resolve_snapshot_primary_port(profile)
     sniper = str(profile.get("sniper_service") or "")
     _, catalog = load_hardware_catalog()
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        f_health = pool.submit(check_health, port)
+        f_health = pool.submit(check_health, port) if port > 0 else None
         f_sniper = pool.submit(systemctl_is_active, sniper)
         f_ka = pool.submit(systemctl_is_active, KEEPALIVE_SERVICE)
         f_slots = pool.submit(discover_slot_states, profile, all_accts, catalog)
         rt_futs = {a: pool.submit(list_account_runtimes, a, token, chat_id) for a in all_accts}
         cu_futs = {a: pool.submit(get_cu_usage, a, token, chat_id) for a in all_accts}
 
-        health_ok, health_info = f_health.result()
+        health_ok, health_info = f_health.result() if f_health is not None else (False, "no_tunnel")
         sniper_state = f_sniper.result()
         ka_state = f_ka.result()
         slot_states = f_slots.result()
@@ -3201,7 +3329,7 @@ def _render_single_online_slot_line(s: dict, token: str, chat_id: str) -> str:
     ea = s.get("exec_alert")
     if isinstance(ea, dict) and ea:
         ea_fails = int(ea.get("fails") or 0)
-        ea_err = sanitize(str(ea.get("last_error") or ""), token, chat_id, 72)
+        ea_err = sanitize(str(ea.get("last_error") or ""), token, chat_id, 72, plain_text=True)
         cnt_part = f"（连续 {ea_fails} 次）" if ea_fails > 0 else ""
         err_part = f"：<code>{esc(ea_err)}</code>" if ea_err else ""
         return (
@@ -3222,7 +3350,7 @@ def _render_busy_and_alert_slot_lines(
         prog = s.get("progress") or progress_text or ("部署中" if s["state"] == "deploying" else "抢卡中")
         out.append(
             f"• 🟡 <code>{esc(s['slot'])}</code> {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> "
-            f"({esc(p_lbl)}{r_tag}){m_part} — {esc(sanitize(prog, token, chat_id, 60))}"
+            f"({esc(p_lbl)}{r_tag}){m_part} — {esc(sanitize(prog, token, chat_id, 60, plain_text=True))}"
         )
     st_map = {"quota_capped": "并发上限停抢", "entitlement_error": "无卡型权限停抢", "deploy_failed": "部署失败", "dead": "实例失联"}
     for s in alert_slots:
@@ -3257,12 +3385,13 @@ def _render_unbound_runtime_lines(rts_by_acct: dict, accts_map: dict[str, dict],
 def _render_empty_panel_fallback(
     profile: dict, snap: dict, sniper_active: bool, progress_text: str, any_rts: bool, token: str, chat_id: str
 ) -> list[str]:
-    if snap.get("health_ok"):
-        return [f"• 🟢 本地主端口 :{int(profile.get('local_port') or 18090)} 在线"]
+    eff_port = _resolve_explicit_port(profile, 18090)
+    if snap.get("health_ok") and eff_port > 0:
+        return [f"• 🟢 本地主端口 :{eff_port} 在线"]
     if any_rts:
         return []
     if sniper_active:
-        return [f"• 🟡 进度：{esc(sanitize(progress_text or '正在抢卡 / 部署中', token, chat_id, 120))}"]
+        return [f"• 🟡 进度：{esc(sanitize(progress_text or '正在抢卡 / 部署中', token, chat_id, 120, plain_text=True))}"]
     return ["• ⚪ 当前无活跃槽位或抢卡任务"]
 
 
@@ -3335,7 +3464,7 @@ def render_panel_text(
         ),
     ]
     if note:
-        lines.append(f"• 📌 操作：{esc(sanitize(note, token, chat_id, limit=180))}")
+        lines.append(f"• 📌 操作：{esc(sanitize(note, token, chat_id, limit=180, plain_text=True))}")
     ts = now_str if now_str is not None else time.strftime("%H:%M:%S")
     lines.extend(["", f"🕒 更新于 {esc(ts)}"])
     return sanitize("\n".join(lines), token, chat_id, limit=MAX_MSG_LEN)
@@ -3957,7 +4086,7 @@ def _collect_owned_ports_for_accounts(
             if not td:
                 continue
             has_acct_task = True
-            pt = int(td.get("local_port") or 0)
+            pt = _resolve_explicit_port(td, 0)
             active_m = (
                 td.get("status") in ("sniping", "deploying", "online", "deploy_failed")
                 or os.path.isfile(f"{KA_DIR}/want/{s}")
@@ -3967,7 +4096,7 @@ def _collect_owned_ports_for_accounts(
                 owned.append(pt)
         if not has_acct_task:
             prim_s = str((all_accts.get(a) or {}).get("slot") or prof.get("slot") or "default-slot-01")
-            def_pt = int(prof.get("local_port") or 18090)
+            def_pt = _resolve_explicit_port(prof, 18090)
             if def_pt > 0 and def_pt not in foreign_ports and (os.path.isfile(f"{KA_DIR}/want/{prim_s}") or (not any_tasks and not live_foreign)) and def_pt not in owned:
                 owned.append(def_pt)
     return owned
@@ -4119,7 +4248,7 @@ def _stop_systemd_unit(unit: str, token: str = "", chat_id: str = "") -> str:
     if st not in SNIPER_STOPPED_STATES:
         if (stopped_local or _is_systemd_unavailable_error(rc, out)) and st == "unknown":
             return ""
-        detail = sanitize(out, token, chat_id, 180) or f"state={st}"
+        detail = sanitize(out, token, chat_id, 180, plain_text=True) or f"state={st}"
         return f"停止服务 {unit} 未停稳 (rc={rc}): {detail}"
     return ""
 
@@ -4249,7 +4378,7 @@ def launch_slot_task(
             out = f"{out}; local fallback failed: {err_fb}".strip("; ")
     if rc != 0:
         mark_slot_task_stopped(slot)
-        err = sanitize(out, token, chat_id, 220)
+        err = sanitize(out, token, chat_id, 220, plain_text=True)
         return {"ok": False, "msg": f"❌ 启动 <code>{esc(unit)}</code> 失败 (rc={rc})：<code>{esc(err)}</code>", "toast": f"❌ 启动失败 (rc={rc})"}
 
     sp_short = str(scfg.get("short_label") or sid.upper())
@@ -4269,11 +4398,11 @@ def start_sniper_for_profile(profile: dict, token: str, chat_id: str) -> tuple[s
     spec_id = str(profile.get("spec_id") or resolve_spec_alias(profile.get("gpu")) or DEFAULT_SPEC_ID).strip()
     has_cfg = os.path.isfile(_resolve_ka_file(None, PROFILES_FILE, "profiles.json"))
     if not has_cfg:
-        port = int(profile.get("local_port") or 18090)
+        port = _resolve_explicit_port(profile, 18090)
         short_name = get_model_short_name(profile)
         sniper = str(profile.get("sniper_service") or "").strip()
         gpu = str(profile.get("gpu") or "L4")
-        if check_health(port)[0]:
+        if port > 0 and check_health(port)[0]:
             return f"✅ <b>{esc(short_name)}</b> 已在线运行，无需重复开机", f"✅ {short_name} 已在线"
         if systemctl_is_active(sniper) in SNIPER_BUSY_STATES:
             return f"⏳ <b>{esc(short_name)}</b> 正在启动中", "⏳ 抢卡部署运行中"
@@ -4281,7 +4410,7 @@ def start_sniper_for_profile(profile: dict, token: str, chat_id: str) -> tuple[s
             return "❌ 当前配置未设置启动服务", "❌ 未配置启动服务"
         rc, out = _run_systemctl("start", sniper, timeout=20)
         if rc != 0:
-            err = sanitize(out, token, chat_id, 240)
+            err = sanitize(out, token, chat_id, 240, plain_text=True)
             return f"❌ 启动失败 (rc={rc})：<code>{esc(err)}</code>", f"❌ 启动失败 (rc={rc})"
         append_profile_log(profile, f"ACTION=up profile={profile.get('id', '')} gpu={gpu}", token=token, chat_id=chat_id)
         return f"🚀 已开始抢 <b>{esc(gpu)}</b> 并自动部署 <b>{esc(short_name)}</b>", f"🚀 已启动抢 {gpu}"
@@ -4827,7 +4956,7 @@ def _release_bound_slot_runtime(
         _write_state_atomic(f"{KA_DIR}/state/{slot}/stop-pending", "1")
     except OSError:
         pass
-    return [], [f"{shorten_runtime_id(bound_rt)} ({sanitize(d_out, token, chat_id, 120)})"]
+    return [], [f"{shorten_runtime_id(bound_rt)} ({sanitize(d_out, token, chat_id, 120, plain_text=True)})"]
 
 
 def _resweep_unbound_slot_inflight(
@@ -4880,7 +5009,7 @@ def _resweep_unbound_slot_inflight(
         if _is_delete_runtime_ok(d_rc, d_out):
             deleted.append(shorten_runtime_id(rn) or rn)
         else:
-            failed.append(f"{shorten_runtime_id(rn)} ({sanitize(d_out, token, chat_id, 120)})")
+            failed.append(f"{shorten_runtime_id(rn)} ({sanitize(d_out, token, chat_id, 120, plain_text=True)})")
     if not deleted and not failed:
         return _defer_to_reaper()
     if not failed:
@@ -4999,13 +5128,22 @@ def _format_slot_down_reply(
     return msg, rt_desc
 
 
+def _resolve_down_slot_port(s: str, td: dict, prof: dict) -> int:
+    if str(td.get("deploy_mode") or "") == "keepalive_only":
+        return 0
+    if "local_port" in td and td["local_port"] is not None:
+        return int(td["local_port"])
+    if s != prof.get("slot") or _profile_uses_no_tunnel(prof):
+        return 0
+    return _resolve_explicit_port(prof, 18090)
+
+
 def _resolve_down_slot_meta(s: str, prof: dict, all_accts: dict[str, dict]) -> tuple[str, str, str, int]:
     acct = account_of_slot(s, all_accts)
     tier = str((all_accts.get(acct) or {}).get("tier") or ACCOUNT_TIER_MAP.get(acct, acct))
     td = read_slot_task(s)
     spec_short = str(td.get("spec_label") or prof.get("spec_short") or prof.get("gpu") or "L4")
-    fb_port = (prof.get("local_port") or 18090) if s == prof.get("slot") else 0
-    return acct, tier, spec_short, int(td.get("local_port") or fb_port)
+    return acct, tier, spec_short, _resolve_down_slot_port(s, td, prof)
 
 
 def _snapshot_slot_inflight(s: str) -> tuple[bool, str]:
@@ -5119,7 +5257,7 @@ def _sweep_one_account_down(
         if _is_delete_runtime_ok(d_rc, d_out):
             deleted.append(shorten_runtime_id(rn) or rn)
         else:
-            failed.append(f"{shorten_runtime_id(rn)} ({sanitize(d_out, token, chat_id, 120)})")
+            failed.append(f"{shorten_runtime_id(rn)} ({sanitize(d_out, token, chat_id, 120, plain_text=True)})")
     if not failed:
         for s in slots:
             for sub in ("bound", "dead"):
@@ -5146,7 +5284,7 @@ def _resolve_all_down_accounts(prof: dict) -> tuple[bool, str, dict[str, dict]]:
             "slot_prefix": re.sub(r"-[0-9]{2}$", "", sl) or "default-slot",
             "slot": sl,
             "quota_project": str(prof.get("quota_project") or ""),
-            "token_file": str(prof.get("token_file") or ""),
+            "token_file": _normalize_account_token_file(p_acct, prof.get("token_file")),
         }
     }
     return False, p_acct, fallback
@@ -6151,7 +6289,7 @@ def register_commands(session: requests.Session, token: str, chat_id: str) -> No
             log(f"setMyCommands succeeded ({len(BOT_COMMANDS)} commands registered)", token, chat_id)
             return
         except Exception as exc:
-            last_err = sanitize(str(exc), token, chat_id, 300)
+            last_err = sanitize(str(exc), token, chat_id, 300, plain_text=True)
             log(f"setMyCommands attempt {attempt}/3 failed: {last_err}", token, chat_id)
             time.sleep(2)
     raise RuntimeError(f"setMyCommands failed after 3 attempts: {last_err}")
@@ -6297,7 +6435,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             handle_text_action(text, token, auth_chat_id)
         except Exception as exc:
-            err_raw = sanitize(f"❌ 执行指令异常：{type(exc).__name__}: {exc}", token, auth_chat_id, 900)
+            err_raw = sanitize(f"❌ 执行指令异常：{type(exc).__name__}: {exc}", token, auth_chat_id, 900, plain_text=True)
             log(err_raw, token, auth_chat_id)
             try:
                 send_message(token, auth_chat_id, f"❌ 执行指令异常：<code>{esc(err_raw)}</code>", with_keyboard=True)
@@ -6310,7 +6448,7 @@ def main(argv: list[str] | None = None) -> int:
         try:
             handle_callback_action(cb, token, auth_chat_id)
         except Exception as exc:
-            err = sanitize(f"❌ 按钮处理异常：{type(exc).__name__}: {exc}", token, auth_chat_id, 1000)
+            err = sanitize(f"❌ 按钮处理异常：{type(exc).__name__}: {exc}", token, auth_chat_id, 1000, plain_text=True)
             log(err, token, auth_chat_id)
             answer_callback_query(None, token, auth_chat_id, str(cb.get("id") or ""), text=err[:180], show_alert=True)
         finally:

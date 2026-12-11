@@ -346,19 +346,26 @@ if dep_mode == "keepalive_only":
 else:
     env_port = os.environ.get("COLAB_LOCAL_PORT", "").strip()
     try:
-        t_sp_port = int(t_sp["local_port"]) if t_sp.get("local_port") is not None else 0
-        task_port = int(task["local_port"]) if task.get("local_port") is not None else 0
-        if env_port:
+        prof_has_zero = "local_port" in prof and prof["local_port"] is not None and int(prof["local_port"]) == 0
+        task_has_deploy_port = (
+            "local_port" in task
+            and task["local_port"] is not None
+            and str(task.get("deploy_mode") or "deploy") != "keepalive_only"
+            and (not env_prof or not prof_has_zero)
+        )
+        if env_port != "":
             port = int(env_port)
-        elif t_sp_port > 0:
-            port = t_sp_port
-        elif task_port > 0:
-            port = task_port
+        elif "local_port" in t_sp and t_sp["local_port"] is not None:
+            port = int(t_sp["local_port"])
+        elif task_has_deploy_port:
+            port = int(task["local_port"])
+        elif "local_port" in prof and prof["local_port"] is not None:
+            port = int(prof["local_port"])
         else:
-            port = int(prof.get("local_port") or 18090)
+            port = 18090
     except (TypeError, ValueError):
         sys.exit("invalid local_port")
-    if port < 1024 or port > 65535 or port in (22, 1022):
+    if port != 0 and (port < 1024 or port > 65535 or port in (22, 1022)):
         sys.exit(f"invalid LOCAL_PORT: {port}")
 
 race_id = str(t_sp.get("race_id") or "").strip()
@@ -460,6 +467,12 @@ log() {
 
 notify_tg() {
   [ -x "$TG_NOTIFY" ] && "$TG_NOTIFY" "$1" >/dev/null 2>&1 || true
+}
+
+format_deploy_port_suffix() {
+  if [ "${LOCAL_PORT:-0}" -gt 0 ] 2>/dev/null; then
+    printf ' · :%s' "$LOCAL_PORT"
+  fi
 }
 
 sanitize_one_line() {
@@ -617,6 +630,10 @@ PY
 
 allocate_or_confirm_deploy_port() {
   [ "$DEPLOY_MODE" = "deploy" ] || return 0
+  if [ "${LOCAL_PORT:-0}" -le 0 ] 2>/dev/null; then
+    LOCAL_PORT=0
+    return 0
+  fi
   if [ -n "${COLAB_LOCAL_PORT:-}" ]; then
     return 0
   fi
@@ -729,6 +746,7 @@ PY
 
 guard_race_shared_port_ready() {
   [ -n "$RACE_ID" ] || return 0
+  [ "${LOCAL_PORT:-0}" -gt 0 ] 2>/dev/null || return 0
   curl -sf --max-time 3 "http://127.0.0.1:${LOCAL_PORT}/health" 2>/dev/null | grep -q '"ok"' || return 0
   local win_slot=""
   [ -f "$KA/state/races/${RACE_ID}.winner" ] && win_slot=$(tr -d '[:space:]' < "$KA/state/races/${RACE_ID}.winner" 2>/dev/null || true)
@@ -1583,7 +1601,7 @@ if [ "$DEPLOY_MODE" = "keepalive_only" ] || [ "$SUPPORTS_DEPLOY" = "0" ]; then
 fi
 
 update_task_json "$SLOT" "deploying" "$RUNTIME_NAME"
-notify_tg "✅ [${SLOT}] 抢到 Colab ${SPEC_LABEL}（${ACCT} · ${TIER} · :${LOCAL_PORT}），已接入保活并开始自动部署：${RUNTIME_NAME}"
+notify_tg "✅ [${SLOT}] 抢到 Colab ${SPEC_LABEL}（${ACCT} · ${TIER}$(format_deploy_port_suffix)），已接入保活并开始自动部署：${RUNTIME_NAME}"
 
 check_race_lost_or_stop
 log "starting auto-deploy on ${RUNTIME_NAME} (account=${ACCT}, slot=${SLOT}, spec=${SPEC_LABEL}, port=${LOCAL_PORT})"
@@ -1635,7 +1653,7 @@ else
     log "ERROR: deployment script failed (rc=${DEPLOY_RC})"
     LAST_ERR=$(tail -n 5 "$LOG" 2>/dev/null || true)
     LAST_ERR=$(sanitize_one_line "$LAST_ERR" 220)
-    notify_tg "❌ [${SLOT}] ${PROFILE_ID} (${TIER} · ${SPEC_LABEL} · :${LOCAL_PORT}) 自动部署失败 (rc=${DEPLOY_RC})：${LAST_ERR:-see $(basename "$LOG")}"
+    notify_tg "❌ [${SLOT}] ${PROFILE_ID} (${TIER} · ${SPEC_LABEL}$(format_deploy_port_suffix)) 自动部署失败 (rc=${DEPLOY_RC})：${LAST_ERR:-see $(basename "$LOG")}"
   else
     log "deployment exited after want/${SLOT} cleared (rc=${DEPLOY_RC})"
   fi
