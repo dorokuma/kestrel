@@ -4281,7 +4281,10 @@ def _is_verified_slot_hot_swap_pid(pid: int, slot: str) -> bool:
     except OSError:
         return False
     has_script = any(os.path.basename(p) == "hot_swap.py" for p in parts)
-    return has_script and (slot in parts or any(p == f"--slot={slot}" for p in parts))
+    has_slot = any(p == f"--slot={slot}" for p in parts) or any(
+        parts[i] == "--slot" and parts[i + 1] == slot for i in range(len(parts) - 1)
+    )
+    return has_script and has_slot
 
 
 def _signal_process_tree(pid: int, sig: int) -> None:
@@ -4376,10 +4379,9 @@ def execute_slot_down(
     if not SAFE_ID_RE.match(s):
         return "❌ 非法槽位名称", "非法槽位", ["invalid slot"]
     all_accts = _safe_load_accounts(prof)
-    acct, tier, spec_short, port = _resolve_down_slot_meta(s, prof, all_accts)
-
     remove_file_if_exists(f"{KA_DIR}/want/{s}")
     _stop_active_slot_swap(s)
+    acct, tier, spec_short, port = _resolve_down_slot_meta(s, prof, all_accts)
     uw = _stop_systemd_unit(sniper_unit_for_slot(s), token, chat_id)
     warnings = [uw] if uw else []
 
@@ -4471,76 +4473,79 @@ def _sweep_one_account_down(
     return True, deleted, failed, ""
 
 
-def execute_all_down(
-    profile: dict | None = None,
-    token: str = "",
-    chat_id: str = "",
-    target_accounts: list[str] | None = None,
-) -> tuple[str, str, list[str]]:
-    prof = profile if profile is not None else get_active_profile()[1]
+def _resolve_all_down_accounts(prof: dict) -> tuple[bool, str, dict[str, dict]]:
     has_cfg = os.path.isfile(_resolve_ka_file(None, PROFILES_FILE, "profiles.json"))
     raw_pacct = str(prof.get("account") or "").strip()
     p_acct = raw_pacct if has_cfg else (raw_pacct or "default")
-    all_accts = _safe_load_accounts(prof) if has_cfg else {
+    if has_cfg:
+        return True, p_acct, _safe_load_accounts(prof)
+    sl = str(prof.get("slot") or "default-slot-01")
+    fallback = {
         p_acct: {
-            "id": p_acct, "tier": get_account_tier(prof),
-            "slot_prefix": re.sub(r"-[0-9]{2}$", "", str(prof.get("slot") or "default-slot-01")) or "default-slot",
-            "slot": str(prof.get("slot") or "default-slot-01"),
+            "id": p_acct,
+            "tier": get_account_tier(prof),
+            "slot_prefix": re.sub(r"-[0-9]{2}$", "", sl) or "default-slot",
+            "slot": sl,
             "quota_project": str(prof.get("quota_project") or ""),
             "token_file": str(prof.get("token_file") or ""),
         }
     }
-    if has_cfg and not all_accts:
-        warnings = [w for w in (_stop_systemd_unit(str(prof.get("sniper_service") or "").strip(), token, chat_id),) if w]
-        for sub in ("want", "state/tasks"):
-            sdir = f"{KA_DIR}/{sub}"
-            for fn in sorted(os.listdir(sdir)) if os.path.isdir(sdir) else ():
-                sl = fn[:-5] if (sub == "state/tasks" and fn.endswith(".json")) else fn
-                if SAFE_ID_RE.match(sl):
-                    uw = _stop_systemd_unit(sniper_unit_for_slot(sl), token, chat_id)
-                    if uw:
-                        warnings.append(uw)
-                    remove_file_if_exists(f"{KA_DIR}/want/{sl}")
-                    mark_slot_task_stopped(sl)
+    return False, p_acct, fallback
+
+
+def _stop_unconfigured_local_slots(sdir: str, is_tasks: bool, token: str, chat_id: str) -> list[str]:
+    if not os.path.isdir(sdir):
+        return []
+    warnings: list[str] = []
+    for fn in sorted(os.listdir(sdir)):
+        sl = fn[:-5] if (is_tasks and fn.endswith(".json")) else fn
+        if not SAFE_ID_RE.match(sl):
+            continue
+        uw = _stop_systemd_unit(sniper_unit_for_slot(sl), token, chat_id)
+        if uw:
+            warnings.append(uw)
+        remove_file_if_exists(f"{KA_DIR}/want/{sl}")
+        _stop_active_slot_swap(sl)
+        mark_slot_task_stopped(sl)
+    return warnings
+
+
+def _execute_unconfigured_local_all_down(prof: dict, token: str, chat_id: str) -> tuple[str, str, list[str]]:
+    uw0 = _stop_systemd_unit(str(prof.get("sniper_service") or "").strip(), token, chat_id)
+    warnings = [uw0] if uw0 else []
+    warnings.extend(_stop_unconfigured_local_slots(f"{KA_DIR}/want", False, token, chat_id))
+    warnings.extend(_stop_unconfigured_local_slots(f"{KA_DIR}/state/tasks", True, token, chat_id))
+    for pt in load_pool_settings()[1]:
+        cleanup_relay_port(pt)
+    msg = "🛑 <b>已一键关机</b>：已清理本地抢卡任务与隧道端口（尚未在 <code>profiles.json</code> 配置 Colab 账号）。"
+    if warnings:
+        msg += "\n⚠️ 注意：\n" + "\n".join(f"• {esc(w)}" for w in warnings)
+    return msg, "无活跃实例", warnings
+
+
+def _cleanup_all_down_ports(
+    full_global_sweep: bool, owned_ports: set[int], prof: dict, all_accts: dict[str, dict]
+) -> None:
+    if full_global_sweep:
         for pt in load_pool_settings()[1]:
             cleanup_relay_port(pt)
-        msg = "🛑 <b>已一键关机</b>：已清理本地抢卡任务与隧道端口（尚未在 <code>profiles.json</code> 配置 Colab 账号）。"
-        if warnings:
-            msg += "\n⚠️ 注意：\n" + "\n".join(f"• {esc(w)}" for w in warnings)
-        return msg, "无活跃实例", warnings
-    sweep_accts = [a for a in (target_accounts or list(all_accts.keys())) if a in all_accts] or ([p_acct] if p_acct else [])
-    slots_by_acct = _collect_down_slots_by_account(prof, all_accts, sweep_accts, has_cfg)
-    owned_ports = _collect_owned_ports_for_accounts(sweep_accts, slots_by_acct, prof, all_accts)
-    warnings = _stop_units_for_all_down(prof, all_accts, slots_by_acct, sweep_accts, has_cfg, target_accounts is None, token, chat_id)
+        return
+    for pt in owned_ports:
+        _clean_unused_slot_port("", pt, prof, all_accts)
 
-    inflight_by_acct: dict[str, list[str]] = {}
-    for a in sweep_accts:
-        for s in slots_by_acct[a]:
-            remove_file_if_exists(f"{KA_DIR}/want/{s}")
-            _stop_active_slot_swap(s)
-        inflight_by_acct[a] = [s for s in slots_by_acct[a] if _has_fresh_create_inflight(s)]
 
-    mcp_bin = _resolve_repo_tool(MCP_ACCT, "bin/mcp_acct.sh")
-    deleted, failed, any_q_fail = [], [], False
-    for a in sweep_accts:
-        rok, d_list, f_list, q_err = _sweep_one_account_down(a, slots_by_acct[a], inflight_by_acct[a], prof, mcp_bin, token, chat_id)
-        if not rok:
-            any_q_fail = True
-            warnings.append(q_err)
-        deleted.extend(d_list)
-        failed.extend(f_list)
-
-    if not any_q_fail and not failed:
-        if target_accounts is None and has_cfg:
-            for pt in load_pool_settings()[1]:
-                cleanup_relay_port(pt)
-        else:
-            for pt in owned_ports:
-                _clean_unused_slot_port("", pt, prof, all_accts)
+def _format_all_down_reply(
+    p_acct: str, prof: dict, any_q_fail: bool, deleted: list[str], failed: list[str],
+    warnings: list[str], token: str, chat_id: str,
+) -> tuple[str, str, list[str]]:
     if failed:
         warnings.append("以下实例释放失败：" + "; ".join(failed))
-
-    rt_desc = "实例查询失败" if any_q_fail else "部分释放失败" if failed else (", ".join(deleted) if deleted else "无活跃实例")
+    if any_q_fail:
+        rt_desc = "实例查询失败"
+    elif failed:
+        rt_desc = "部分释放失败"
+    else:
+        rt_desc = ", ".join(deleted) if deleted else "无活跃实例"
     acct_usage = get_cu_usage(p_acct, token, chat_id)
     bal_str = f"{acct_usage['balance']} CU" if acct_usage.get("ok") else f"查询失败 ({acct_usage.get('error', '')})"
     gpu = str(prof.get("spec_short") or prof.get("gpu") or "L4")
@@ -4549,6 +4554,66 @@ def execute_all_down(
     if warnings:
         msg += "\n⚠️ 注意：\n" + "\n".join(f"• {esc(w)}" for w in warnings)
     return msg, rt_desc, warnings
+
+
+def _stop_swaps_and_snapshot_inflight(
+    sweep_accts: list[str], slots_by_acct: dict[str, list[str]]
+) -> dict[str, list[str]]:
+    inflight_by_acct: dict[str, list[str]] = {}
+    for a in sweep_accts:
+        for s in slots_by_acct[a]:
+            remove_file_if_exists(f"{KA_DIR}/want/{s}")
+            _stop_active_slot_swap(s)
+        inflight_by_acct[a] = [s for s in slots_by_acct[a] if _has_fresh_create_inflight(s)]
+    return inflight_by_acct
+
+
+def _sweep_accounts_for_all_down(
+    sweep_accts: list[str],
+    slots_by_acct: dict[str, list[str]],
+    inflight_by_acct: dict[str, list[str]],
+    prof: dict,
+    warnings: list[str],
+    token: str,
+    chat_id: str,
+) -> tuple[list[str], list[str], bool]:
+    mcp_bin = _resolve_repo_tool(MCP_ACCT, "bin/mcp_acct.sh")
+    deleted: list[str] = []
+    failed: list[str] = []
+    any_q_fail = False
+    for a in sweep_accts:
+        rok, d_list, f_list, q_err = _sweep_one_account_down(
+            a, slots_by_acct[a], inflight_by_acct[a], prof, mcp_bin, token, chat_id
+        )
+        if not rok:
+            any_q_fail = True
+            warnings.append(q_err)
+        deleted.extend(d_list)
+        failed.extend(f_list)
+    return deleted, failed, any_q_fail
+
+
+def execute_all_down(
+    profile: dict | None = None,
+    token: str = "",
+    chat_id: str = "",
+    target_accounts: list[str] | None = None,
+) -> tuple[str, str, list[str]]:
+    prof = profile if profile is not None else get_active_profile()[1]
+    has_cfg, p_acct, all_accts = _resolve_all_down_accounts(prof)
+    if has_cfg and not all_accts:
+        return _execute_unconfigured_local_all_down(prof, token, chat_id)
+    sweep_accts = [a for a in (target_accounts or list(all_accts.keys())) if a in all_accts] or ([p_acct] if p_acct else [])
+    slots_by_acct = _collect_down_slots_by_account(prof, all_accts, sweep_accts, has_cfg)
+    warnings = _stop_units_for_all_down(prof, all_accts, slots_by_acct, sweep_accts, has_cfg, target_accounts is None, token, chat_id)
+    inflight_by_acct = _stop_swaps_and_snapshot_inflight(sweep_accts, slots_by_acct)
+    owned_ports = _collect_owned_ports_for_accounts(sweep_accts, slots_by_acct, prof, all_accts)
+    deleted, failed, any_q_fail = _sweep_accounts_for_all_down(
+        sweep_accts, slots_by_acct, inflight_by_acct, prof, warnings, token, chat_id
+    )
+    if not any_q_fail and not failed:
+        _cleanup_all_down_ports(target_accounts is None and has_cfg, owned_ports, prof, all_accts)
+    return _format_all_down_reply(p_acct, prof, any_q_fail, deleted, failed, warnings, token, chat_id)
 
 
 def execute_down(profile: dict, token: str, chat_id: str) -> tuple[str, str, list[str]]:
@@ -4885,10 +4950,12 @@ def dispatch_slot_hot_swap(
     proc = subprocess.Popen(
         cmd,
         start_new_session=True,
+        stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         close_fds=True,
     )
+    threading.Thread(target=proc.wait, name=f"reap-swap-{proc.pid}", daemon=True).start()
     tgt_name = get_model_short_name(target_prof)
     log(f"dispatched background hot_swap pid={proc.pid} slot={eff_slot} target={t_pid}", token, chat_id)
     return {
