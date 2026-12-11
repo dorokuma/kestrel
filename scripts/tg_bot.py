@@ -144,6 +144,13 @@ _ACTIVE_SWAP_PROCS_LOCK = threading.Lock()
 _ACTIVE_SWAP_PROCS: dict[str, subprocess.Popen] = {}
 _ACTIVE_SNIPER_PROCS_LOCK = threading.Lock()
 _ACTIVE_SNIPER_PROCS: dict[str, subprocess.Popen] = {}
+_SNIPER_SLOT_LOCKS_GUARD = threading.Lock()
+_SNIPER_SLOT_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_sniper_slot_lock(slot: str) -> threading.Lock:
+    with _SNIPER_SLOT_LOCKS_GUARD:
+        return _SNIPER_SLOT_LOCKS.setdefault(slot, threading.Lock())
 _THREAD_HTTP_LOCAL = threading.local()
 _THREAD_HTTP_SESSIONS_LOCK = threading.Lock()
 _THREAD_HTTP_SESSIONS: list[requests.Session] = []
@@ -1513,7 +1520,8 @@ def _spawn_local_sniper_proc(snipe_sh: str, slot: str, log_p: str, env: dict[str
 
 
 def _has_existing_verified_sniper_locked(slot: str, pid_file: str) -> bool:
-    tracked = _ACTIVE_SNIPER_PROCS.get(slot)
+    with _ACTIVE_SNIPER_PROCS_LOCK:
+        tracked = _ACTIVE_SNIPER_PROCS.get(slot)
     if tracked is not None and tracked.poll() is None and tracked.pid > 1:
         return True
     pid = _read_live_local_pid(pid_file)
@@ -1532,17 +1540,19 @@ def _start_sniper_reaper_thread(slot: str, pid_file: str, proc: subprocess.Popen
             with _ACTIVE_SNIPER_PROCS_LOCK:
                 if _ACTIVE_SNIPER_PROCS.get(slot) is proc:
                     _ACTIVE_SNIPER_PROCS.pop(slot, None)
-                _remove_pid_file_if_matches(pid_file, proc.pid)
+            _remove_pid_file_if_matches(pid_file, proc.pid)
 
     threading.Thread(target=_reap, name=f"sniper-reap-{slot}-{proc.pid}", daemon=True).start()
 
 
-def _abort_failed_sniper_registration(slot: str, proc: subprocess.Popen) -> None:
-    if _ACTIVE_SNIPER_PROCS.get(slot) is proc:
-        _ACTIVE_SNIPER_PROCS.pop(slot, None)
+def _abort_failed_sniper_registration(slot: str, pid_file: str, proc: subprocess.Popen) -> None:
+    with _ACTIVE_SNIPER_PROCS_LOCK:
+        if _ACTIVE_SNIPER_PROCS.get(slot) is proc:
+            _ACTIVE_SNIPER_PROCS.pop(slot, None)
     _signal_process_tree(proc.pid, signal.SIGKILL)
     with contextlib.suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=1.0)
+    _remove_pid_file_if_matches(pid_file, proc.pid)
 
 
 def _start_local_sniper_fallback(slot: str) -> tuple[bool, str]:
@@ -1557,7 +1567,7 @@ def _start_local_sniper_fallback(slot: str) -> tuple[bool, str]:
     env["KA_DIR"] = KA_DIR
     log_p = slot_log_path(slot)
     try:
-        with _ACTIVE_SNIPER_PROCS_LOCK:
+        with _get_sniper_slot_lock(slot):
             if _has_existing_verified_sniper_locked(slot, pid_file):
                 return True, ""
             proc = _spawn_local_sniper_proc(snipe_sh, slot, log_p, env)
@@ -1570,12 +1580,13 @@ def _start_local_sniper_fallback(slot: str) -> tuple[bool, str]:
                     return True, ""
                 tail = "\n".join(read_tail_lines(log_p, 3)).strip()
                 return False, (tail or f"rc={fast_rc}")
-            _ACTIVE_SNIPER_PROCS[slot] = proc
+            with _ACTIVE_SNIPER_PROCS_LOCK:
+                _ACTIVE_SNIPER_PROCS[slot] = proc
             _start_sniper_reaper_thread(slot, pid_file, proc)
             try:
                 _write_state_atomic(pid_file, str(proc.pid))
             except BaseException:
-                _abort_failed_sniper_registration(slot, proc)
+                _abort_failed_sniper_registration(slot, pid_file, proc)
                 raise
         return True, ""
     except Exception as exc:
