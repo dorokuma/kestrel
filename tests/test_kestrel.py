@@ -1526,7 +1526,8 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
                 pathlib.Path(tmpdir, "bound", "ultra-slot-01").write_text("runtimes/rt-sib-just-landed\n", encoding="utf-8")
                 return True, [{"name": "runtimes/rt-sib-just-landed"}], ""
 
-            def fake_cmd_1a(cmd, timeout=60):
+            def fake_cmd_1a(cmd, env=None, timeout=60):
+                _ = (env, timeout)
                 if len(cmd) >= 4 and cmd[2] == "delete_runtime":
                     del_calls_1a.append(cmd[3])
                 return 0, ""
@@ -1557,7 +1558,8 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
                     pathlib.Path(tmpdir, "bound", "ultra-slot-01").write_text("runtimes/rt-late-sibling\n", encoding="utf-8")
                 return orig_collect(exclude_slot=exclude_slot)
 
-            def fake_cmd_1b(cmd, timeout=60):
+            def fake_cmd_1b(cmd, env=None, timeout=60):
+                _ = (env, timeout)
                 if len(cmd) >= 4 and cmd[2] == "delete_runtime":
                     del_calls_1b.append(json.loads(cmd[3])["name"])
                 return 0, ""
@@ -1767,7 +1769,7 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
                 self.assertIn("• Ultra：<b>420.0 CU</b>", p_txt_u)
                 self.assertNotIn("• Pro：", p_txt_u)
             sn_cfg = sp.check_output(["bash", snipe_sh, "--print-config"], env=dict(os.environ, KA_DIR=tmpdir), text=True)
-            self.assertIn("ACCT=bob_ultra\nTIER=Ultra\nSLOT=bob_ultra-slot-01", sn_cfg)
+            self.assertIn("ACCT=bob_ultra\nTIER=Ultra\nSLOT=bob-ultra-slot-01", sn_cfg)
 
             cfg_pu = dict(raw_prof, default_account="pro_u", accounts={
                 "pro_u": {"tier": "Pro", "quota_project": "p-pu1"},
@@ -1965,13 +1967,15 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             os.chmod(fake_snipe, 0o755)
 
             def fake_run_cmd(cmd: list[str], env=None, timeout: int = 30) -> tuple[int, str]:
-                if cmd[:2] == ["systemctl", "start"]:
-                    return 5, f"Failed to start {cmd[2]}: Unit {cmd[2]} not found."
-                if cmd[:2] == ["systemctl", "stop"]:
-                    return 5, f"Unit {cmd[2]} not loaded."
-                if cmd[:2] == ["systemctl", "is-active"]:
+                _ = (env, timeout)
+                norm = [cmd[0], *[c for c in cmd[1:] if c not in ("--user", "--no-ask-password")]] if cmd else []
+                if norm[:2] == ["systemctl", "start"]:
+                    return 5, f"Failed to start {norm[2]}: Unit {norm[2]} not found."
+                if norm[:2] == ["systemctl", "stop"]:
+                    return 5, f"Unit {norm[2]} not loaded."
+                if norm[:2] == ["systemctl", "is-active"]:
                     return 1, "System has not been booted with systemd as init system (PID 1)."
-                if cmd[:2] == ["systemctl", "is-enabled"]:
+                if norm[:2] == ["systemctl", "is-enabled"]:
                     return 1, "not-found"
                 return 0, ""
 
@@ -2144,14 +2148,14 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             pathlib.Path(fake_colab).write_text(
                 "#!/bin/bash\n"
                 "python3 - \"$@\" <<'PY'\n"
-                "import json, os, sys\n"
-                f"open({cap_env!r}, 'w', encoding='utf-8').write(json.dumps({{\n"
+                "import json, os, pathlib, sys\n"
+                f"pathlib.Path({cap_env!r}).write_text(json.dumps({{\n"
                 "  'argv': sys.argv[1:],\n"
                 "  'backend': os.environ.get('PYTHON_KEYRING_BACKEND', ''),\n"
                 "  'pythonpath': os.environ.get('PYTHONPATH', ''),\n"
                 "  'tok': os.environ.get('COLAB_CLI_TOKEN', ''),\n"
                 "  'home': os.environ.get('HOME', ''),\n"
-                "}))\n"
+                "}), encoding='utf-8')\n"
                 "PY\n",
                 encoding="utf-8",
             )
@@ -2575,10 +2579,14 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             self.assertEqual(reqs[0], reqs[1])
             self.assertEqual(pathlib.Path(tmpdir, "bound", "pro-slot-01").read_text(encoding="utf-8").strip(), "runtimes/rt-after-124")
 
-            # Verify systemd template has User=root and KillMode=process
+            # Verify systemd templates remove hardcoded User=root and keep KillMode=process
             sniper_unit_tpl = pathlib.Path(_REPO_ROOT, "deploy", "systemd", "kestrel-sniper@.service").read_text(encoding="utf-8")
-            self.assertIn("User=root", sniper_unit_tpl)
-            self.assertIn("KillMode=process", sniper_unit_tpl)
+            bot_unit_tpl = pathlib.Path(_REPO_ROOT, "deploy", "systemd", "kestrel-bot.service").read_text(encoding="utf-8")
+            for tpl_txt in (sniper_unit_tpl, bot_unit_tpl):
+                self.assertNotIn("User=root", tpl_txt)
+                self.assertIn("@KESTREL_USER_DIRECTIVE@", tpl_txt)
+                self.assertIn('Environment="KESTREL_SYSTEMD_SCOPE=@KESTREL_SYSTEMD_SCOPE@"', tpl_txt)
+                self.assertIn("KillMode=process", tpl_txt)
 
             # Verify release-check.sh --ci --out <dir> generates deterministic tarball + sha256 + install.sh
             dist_dir = os.path.join(tmpdir, "dist-out")
@@ -2593,6 +2601,526 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(dist_dir, f"kestrel-{ver}.tar.gz")))
             self.assertTrue(os.path.isfile(os.path.join(dist_dir, f"kestrel-{ver}.tar.gz.sha256")))
             self.assertTrue(os.access(os.path.join(dist_dir, "install.sh"), os.X_OK))
+
+    def test_rootless_systemd_user_sudo_polkit_dual_scope_and_access_denied_fallback(self) -> None:
+        import shutil
+        import stat
+        import subprocess as sp
+
+        with tempfile.TemporaryDirectory() as base_tmp:
+            ka_user = os.path.join(base_tmp, "ka_user")
+            os.makedirs(ka_user, exist_ok=True)
+            for item in ("install.sh", "keepalive.sh", ".env.example", "profiles.example.json", "requirements.txt"):
+                shutil.copy2(os.path.join(_REPO_ROOT, item), os.path.join(ka_user, item))
+            for sub in ("bin", "scripts", "deploy"):
+                shutil.copytree(os.path.join(_REPO_ROOT, sub), os.path.join(ka_user, sub))
+
+            xdg_cfg = os.path.join(base_tmp, "xdg_cfg")
+            linger_dir = os.path.join(base_tmp, "linger_empty")
+            os.makedirs(linger_dir, exist_ok=True)
+
+            # 1) --systemd-user (and non-root --systemd auto-fallback) renders user units without User=
+            u_env = dict(
+                os.environ,
+                XDG_CONFIG_HOME=xdg_cfg,
+                KESTREL_ASSUME_UID="1000",
+                KESTREL_ASSUME_USER="alice",
+                KESTREL_LINGER_DIR=linger_dir,
+            )
+            p_user = sp.run(
+                ["bash", os.path.join(ka_user, "install.sh"), "--no-venv", "--skip-pip", "--systemd-user"],
+                env=u_env,
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(p_user.returncode, 0, p_user.stderr or p_user.stdout)
+            self.assertIn("loginctl enable-linger alice", p_user.stdout)
+            env_txt = pathlib.Path(ka_user, ".env").read_text(encoding="utf-8")
+            self.assertIn("KESTREL_SYSTEMD_SCOPE=user", env_txt)
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(ka_user, ".env")).st_mode), 0o600)
+            user_units_dir = os.path.join(xdg_cfg, "systemd", "user")
+            for uname in ("kestrel-keepalive.service", "kestrel-bot.service", "kestrel-sniper@.service"):
+                utxt = pathlib.Path(user_units_dir, uname).read_text(encoding="utf-8")
+                self.assertNotIn("User=", utxt)
+                self.assertNotIn("network-online.target", utxt)
+                self.assertIn('Environment="KESTREL_SYSTEMD_SCOPE=user"', utxt)
+                self.assertGreater(utxt.index('Environment="KESTREL_SYSTEMD_SCOPE=user"'), utxt.index("EnvironmentFile="))
+                self.assertIn("WantedBy=default.target", utxt)
+                self.assertNotIn("@KESTREL_", utxt)
+
+            xdg_auto = os.path.join(base_tmp, "xdg_auto")
+            p_auto = sp.run(
+                ["bash", os.path.join(ka_user, "install.sh"), "--no-venv", "--skip-pip", "--systemd"],
+                env=dict(u_env, XDG_CONFIG_HOME=xdg_auto),
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(p_auto.returncode, 0, p_auto.stderr or p_auto.stdout)
+            self.assertTrue(os.path.isfile(os.path.join(xdg_auto, "systemd", "user", "kestrel-sniper@.service")))
+            self.assertNotIn("User=", pathlib.Path(xdg_auto, "systemd", "user", "kestrel-bot.service").read_text(encoding="utf-8"))
+
+            # 2) System-scope --systemd under SUDO_USER renders User=alice, syncs .env -> system, and excludes kestrel-race-reap from Polkit
+            sys_units = os.path.join(base_tmp, "etc_systemd")
+            pk_dir = os.path.join(base_tmp, "polkit_rules")
+            p_sys = sp.run(
+                [
+                    "bash",
+                    os.path.join(ka_user, "install.sh"),
+                    "--no-venv",
+                    "--skip-pip",
+                    "--systemd",
+                    "--systemd-dir",
+                    sys_units,
+                    "--polkit-dir",
+                    pk_dir,
+                ],
+                env=dict(os.environ, KESTREL_ASSUME_UID="0", SUDO_USER="alice"),
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(p_sys.returncode, 0, p_sys.stderr or p_sys.stdout)
+            env_sys_txt = pathlib.Path(ka_user, ".env").read_text(encoding="utf-8")
+            self.assertIn("KESTREL_SYSTEMD_SCOPE=system", env_sys_txt)
+            self.assertNotIn("KESTREL_SYSTEMD_SCOPE=user", env_sys_txt)
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.join(ka_user, ".env")).st_mode), 0o600)
+            for uname in ("kestrel-keepalive.service", "kestrel-bot.service", "kestrel-sniper@.service"):
+                stxt = pathlib.Path(sys_units, uname).read_text(encoding="utf-8")
+                self.assertIn("User=alice", stxt)
+                self.assertIn("After=network-online.target", stxt)
+                self.assertIn("Wants=network-online.target", stxt)
+                self.assertIn('Environment="KESTREL_SYSTEMD_SCOPE=system"', stxt)
+                self.assertGreater(stxt.index('Environment="KESTREL_SYSTEMD_SCOPE=system"'), stxt.index("EnvironmentFile="))
+                self.assertIn("WantedBy=multi-user.target", stxt)
+            pk_rule_p = os.path.join(pk_dir, "49-kestrel.rules")
+            self.assertTrue(os.path.isfile(pk_rule_p))
+            self.assertEqual(stat.S_IMODE(os.stat(pk_rule_p).st_mode), 0o644)
+            pk_txt = pathlib.Path(pk_rule_p).read_text(encoding="utf-8")
+            for frag in ("org.freedesktop.systemd1.manage-units", 'subject.user === "alice"', "kestrel-sniper@"):
+                self.assertIn(frag, pk_txt)
+            self.assertNotIn("kestrel-race-reap", pk_txt)
+
+            # 3) Dual-scope systemctl --user / systemd-run --user + XDG_RUNTIME_DIR / DBUS_SESSION_BUS_ADDRESS enrichment
+            p_path = _write_two_account_fixture(os.path.join(ka_user, "profiles.json"))
+            run_user_dir = os.path.join(base_tmp, "run_user_1000")
+            os.makedirs(run_user_dir, exist_ok=True)
+            pathlib.Path(run_user_dir, "bus").write_text("", encoding="utf-8")
+            seen_cmds: list[list[str]] = []
+            seen_envs: list[dict[str, str]] = []
+
+            def track_user_sys(cmd: list[str], env=None, timeout: int = 30) -> tuple[int, str]:
+                _ = timeout
+                seen_cmds.append(list(cmd))
+                if env:
+                    seen_envs.append(dict(env))
+                if "is-active" in cmd:
+                    return 3, "inactive"
+                return 0, ""
+
+            clean_scope_env = {
+                "KESTREL_SYSTEMD_SCOPE": "auto",
+                "KESTREL_ASSUME_UID": "1000",
+                "XDG_CONFIG_HOME": xdg_cfg,
+                "KESTREL_RUN_USER_DIR": run_user_dir,
+                "XDG_RUNTIME_DIR": "",
+                "DBUS_SESSION_BUS_ADDRESS": "",
+            }
+            with (
+                mock.patch.dict(os.environ, clean_scope_env, clear=False),
+                mock.patch.object(tg_bot, "KA_DIR", ka_user),
+                mock.patch.object(tg_bot, "ENV_FILE", os.path.join(ka_user, ".env.nonexistent")),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "run_cmd", side_effect=track_user_sys),
+            ):
+                self.assertEqual(tg_bot.resolve_systemd_scope(), "user")
+                _, prof, _ = tg_bot.get_active_profile()
+                l_res = tg_bot.launch_slot_task("primary_pro", "l4", "keepalive_only", profile=prof)
+                self.assertTrue(l_res["ok"], l_res)
+                w_stop = tg_bot._stop_systemd_unit("kestrel-sniper@pro-slot-01.service")
+                self.assertEqual(w_stop, "")
+            self.assertTrue(any(c[:4] == ["systemctl", "--user", "--no-ask-password", "start"] for c in seen_cmds), seen_cmds)
+            self.assertTrue(any(c[:4] == ["systemctl", "--user", "--no-ask-password", "stop"] for c in seen_cmds), seen_cmds)
+            self.assertEqual(seen_envs[-1].get("XDG_RUNTIME_DIR"), run_user_dir)
+            self.assertEqual(seen_envs[-1].get("DBUS_SESSION_BUS_ADDRESS"), f"unix:path={run_user_dir}/bus")
+
+            # Verify snipe.sh re-arm cleans stale exec-alert/exec-fails/auth-state, and systemd-run --user stripping parent env still protects active user-scope sibling
+            fake_bin = os.path.join(base_tmp, "fake_sys_bin")
+            os.makedirs(fake_bin, exist_ok=True)
+            sys_calls_log = os.path.join(base_tmp, "snipe_sys_calls.log")
+            reap_del_log = os.path.join(base_tmp, "reap_del.log")
+            pathlib.Path(fake_bin, "systemctl").write_text(
+                "#!/bin/bash\n"
+                f'printf "systemctl %s XDG=%s DBUS=%s\\n" "$*" "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS" >> {sys_calls_log!r}\n'
+                'if [[ " $* " == *" --user "* ]] && [[ " $* " == *" is-active "* ]] && [[ " $* " == *"ultra-slot-02"* ]]; then\n'
+                '  echo "active"; exit 0\n'
+                "fi\n"
+                'if [[ " $* " == *" is-active "* ]]; then echo "inactive"; exit 3; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(os.path.join(fake_bin, "systemctl"), 0o755)
+            pathlib.Path(fake_bin, "systemd-run").write_text(
+                "#!/bin/bash\n"
+                f'printf "systemd-run %s XDG=%s DBUS=%s\\n" "$*" "$XDG_RUNTIME_DIR" "$DBUS_SESSION_BUS_ADDRESS" >> {sys_calls_log!r}\n'
+                'while [ $# -gt 0 ]; do\n'
+                '  case "$1" in --*) shift ;; *) break ;; esac\n'
+                "done\n"
+                f'env -i PATH="{fake_bin}:/usr/bin:/bin" HOME={base_tmp!r} "$@"\n',
+                encoding="utf-8",
+            )
+            os.chmod(os.path.join(fake_bin, "systemd-run"), 0o755)
+            mock_mcp = os.path.join(base_tmp, "mock_race_mcp.sh")
+            pathlib.Path(mock_mcp).write_text(
+                "#!/bin/bash\n"
+                'if [ "$2" = "list_runtimes" ]; then\n'
+                '  if [ "$1" = "secondary_ultra" ]; then echo \'{"runtimes":[{"name":"runtimes/rt-sib-protected"}]}\'; else echo \'{"runtimes":[]}\'; fi\n'
+                "  exit 0\n"
+                "fi\n"
+                'if [ "$2" = "create_runtime" ]; then echo \'{"name":"runtimes/rt-user-win"}\'; exit 0; fi\n'
+                f'if [ "$2" = "delete_runtime" ]; then echo "$1 $3" >> {reap_del_log!r}; exit 0; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(mock_mcp, 0o755)
+            os.makedirs(os.path.join(ka_user, "state", "pro-slot-01"), exist_ok=True)
+            for stale_f in ("exec-alert", "exec-fails", "auth-state"):
+                pathlib.Path(ka_user, "state", "pro-slot-01", stale_f).write_text("stale", encoding="utf-8")
+            os.makedirs(os.path.join(ka_user, "state", "ultra-slot-01"), exist_ok=True)
+            pathlib.Path(ka_user, "state", "ultra-slot-01", "create-inflight").write_text("1700000000 secondary_ultra req-u\n", encoding="utf-8")
+            pathlib.Path(ka_user, "state", "tasks", "ultra-slot-02.json").write_text(
+                json.dumps({"slot": "ultra-slot-02", "account": "secondary_ultra", "status": "sniping", "updated_at": 1.0}),
+                encoding="utf-8",
+            )
+            pathlib.Path(ka_user, "state", "tasks", "pro-slot-01.json").write_text(
+                json.dumps({
+                    "slot": "pro-slot-01",
+                    "profile_id": "hooked-l4",
+                    "account": "primary_pro",
+                    "tier": "Pro",
+                    "spec_id": "t4",
+                    "spec_label": "T4",
+                    "variant": "VARIANT_GPU",
+                    "accelerator": "T4",
+                    "shape": "SHAPE_STANDARD",
+                    "deploy_mode": "keepalive_only",
+                    "local_port": 0,
+                    "race_id": "race-user-scope",
+                    "race_peers": ["ultra-slot-01"],
+                    "status": "sniping",
+                }),
+                encoding="utf-8",
+            )
+            sn_env = dict(
+                os.environ,
+                PATH=f"{fake_bin}:{os.environ.get('PATH', '')}",
+                KESTREL_HOME=ka_user,
+                KA_DIR=ka_user,
+                KESTREL_SYSTEMD_SCOPE="user",
+                KESTREL_RUN_USER_DIR=run_user_dir,
+                MCP_ACCT_BIN=mock_mcp,
+                RACE_REAPER_DELAYS="0",
+                SNIPE_INTERVAL="1",
+            )
+            sn_env.pop("XDG_RUNTIME_DIR", None)
+            sn_env.pop("DBUS_SESSION_BUS_ADDRESS", None)
+            pc_out = sp.check_output(["bash", os.path.join(_REPO_ROOT, "scripts", "snipe.sh"), "--print-config"], env=sn_env, text=True)
+            self.assertIn("SYSTEMD_SCOPE=user", pc_out)
+            sn_res = sp.run(["bash", os.path.join(_REPO_ROOT, "scripts", "snipe.sh"), "--slot", "pro-slot-01"], env=sn_env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(sn_res.returncode, 0, sn_res.stderr or sn_res.stdout)
+            for stale_f in ("exec-alert", "exec-fails", "auth-state"):
+                self.assertFalse(os.path.exists(os.path.join(ka_user, "state", "pro-slot-01", stale_f)))
+            logged_sys = pathlib.Path(sys_calls_log).read_text(encoding="utf-8")
+            self.assertIn("systemctl --user --no-ask-password stop kestrel-sniper@ultra-slot-01.service", logged_sys)
+            self.assertIn("systemd-run --user --no-ask-password --setenv=KESTREL_RESOLVED_SYSTEMD_SCOPE=user --unit=kestrel-race-reap-ultra-slot-01-", logged_sys)
+            self.assertIn("systemctl --user --no-ask-password is-active kestrel-sniper@ultra-slot-02.service", logged_sys)
+            self.assertFalse(os.path.exists(reap_del_log))
+            self.assertIn(f"DBUS=unix:path={run_user_dir}/bus", logged_sys)
+
+            # 4) Polkit-less "Access denied" automatically falls back to local setsid + sniper.pid
+            fake_sleep_snipe = os.path.join(base_tmp, "fake_sleep_snipe.sh")
+            pathlib.Path(fake_sleep_snipe).write_text("#!/bin/bash\nsleep 30\n", encoding="utf-8")
+            os.chmod(fake_sleep_snipe, 0o755)
+            for fn in ("pro-slot-01",):
+                tg_bot.remove_file_if_exists(os.path.join(ka_user, "want", fn))
+                tg_bot.remove_file_if_exists(os.path.join(ka_user, "bound", fn))
+                tg_bot.remove_file_if_exists(os.path.join(ka_user, "state", "tasks", f"{fn}.json"))
+
+            def denied_sys_cmd(cmd: list[str], env=None, timeout: int = 30) -> tuple[int, str]:
+                _ = (env, timeout)
+                if "start" in cmd:
+                    return 1, "Failed to start kestrel-sniper@pro-slot-01.service: Access denied"
+                if "stop" in cmd:
+                    return 1, "Failed to stop kestrel-sniper@pro-slot-01.service: Access denied"
+                if "is-active" in cmd:
+                    return 3, "inactive"
+                return 1, "Access denied"
+
+            with (
+                mock.patch.dict(os.environ, {"KESTREL_SYSTEMD_SCOPE": "system"}, clear=False),
+                mock.patch.object(tg_bot, "KA_DIR", ka_user),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "SNIPE_SCRIPT", fake_sleep_snipe),
+                mock.patch.object(tg_bot, "run_cmd", side_effect=denied_sys_cmd),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+            ):
+                _, prof_fb, _ = tg_bot.get_active_profile()
+                fb_res = tg_bot.launch_slot_task("primary_pro", "l4", "keepalive_only", profile=prof_fb)
+                self.assertTrue(fb_res["ok"], fb_res)
+                fb_slot = str(fb_res["slot"])
+                pid_f = os.path.join(ka_user, "state", fb_slot, "sniper.pid")
+                self.assertGreater(tg_bot._read_live_local_pid(pid_f), 1)
+                self.assertEqual(tg_bot.systemctl_is_active(f"kestrel-sniper@{fb_slot}.service"), "active")
+                _, _, warns_fb = tg_bot.execute_slot_down(fb_slot, profile=prof_fb)
+                self.assertEqual(warns_fb, [])
+                self.assertFalse(os.path.exists(pid_f))
+
+    def test_aip122_session_id_legacy_slot_hot_upgrade_and_exec_alert_panel(self) -> None:
+        import re
+        import subprocess as sp
+        import post_boot_hook
+
+        m_log = tg_bot.SLOT_LOG_LINE_RE.match("[2026-12-11 14:00:00 CST] [s-20x-slot-01] kestrel-sniper started")
+        self.assertIsNotNone(m_log)
+        self.assertEqual(m_log.group(3), "s-20x-slot-01")  # type: ignore[union-attr]
+
+        aip122_re = re.compile(r"^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$")
+        cases = (
+            ("20x-slot-01", "k-20x-slot-01"),
+            ("Pro_Slot.01", "pro-slot-01"),
+            ("___", "k-session"),
+            ("9", "k-9"),
+            ("A" * 80, None),
+        )
+        for raw_in, exp_out in cases:
+            py_sid = tg_bot.sanitize_colab_session_id(raw_in)
+            hk_sid = post_boot_hook.sanitize_colab_session_id(raw_in)
+            sh_sid = sp.check_output(
+                ["bash", "-c", f'D={_REPO_ROOT!r}; . "$D/bin/mcp_lib.sh"; mcp_sanitize_session_id "$1"', "_", raw_in],
+                text=True,
+            )
+            self.assertEqual(py_sid, hk_sid)
+            self.assertEqual(py_sid, sh_sid)
+            self.assertRegex(py_sid, aip122_re)
+            if exp_out is not None:
+                self.assertEqual(py_sid, exp_out)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for sub in ("want", "bound", "dead", "logs", "state/tasks"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            cfg = {
+                "default_account": "20x",
+                "default_spec": "l4",
+                "accounts": {
+                    "20x": {
+                        "tier": "Pro",
+                        "slot_prefix": "20x-slot",
+                        "slot": "20x-slot-01",
+                        "quota_project": "proj-20x",
+                        "max_slots": 2,
+                    },
+                    "Pro_Team": {
+                        "tier": "Ultra",
+                        "slot_prefix": "Pro_Slot",
+                        "slot": "Pro_Slot.01",
+                        "quota_project": "proj-pt",
+                        "max_slots": 2,
+                    },
+                },
+            }
+            p_path = os.path.join(tmpdir, "profiles.json")
+            pathlib.Path(p_path).write_text(json.dumps(cfg), encoding="utf-8")
+            for acct in ("20x", "Pro_Team"):
+                tf = os.path.join(tmpdir, "accounts", acct, ".config", "colab-cli", "token.json")
+                os.makedirs(os.path.dirname(tf), exist_ok=True)
+                pathlib.Path(tf).write_text("{}", encoding="utf-8")
+
+            # Seed an active pre-upgrade legacy slot want/20x-slot-01 + bound/20x-slot-01 (no state/20x-slot-01/account)
+            pathlib.Path(tmpdir, "want", "20x-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmpdir, "bound", "20x-slot-01").write_text("runtimes/rt-legacy-20x\n", encoding="utf-8")
+
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+            ):
+                _, accts = tg_bot.load_accounts_config()
+                self.assertEqual((accts["20x"]["slot_prefix"], accts["20x"]["slot"]), ("s-20x-slot", "s-20x-slot-01"))
+                self.assertEqual((accts["Pro_Team"]["slot_prefix"], accts["Pro_Team"]["slot"]), ("pro-slot", "pro-slot-01"))
+                self.assertEqual(tg_bot.account_of_slot("20x-slot-01", accts), "20x")
+                # Because legacy 20x-slot-01 is live, next allocated slot skips s-20x-slot-01 and yields s-20x-slot-02
+                self.assertEqual(tg_bot.allocate_slot_for_account("20x", accts["20x"]), "s-20x-slot-02")
+
+                # Verify fetch_hw_stats & post_boot_hook sanitize sessionId on legacy/uppercase/underscore slots
+                pathlib.Path(tmpdir, "want", "Pro_Slot.01").write_text("", encoding="utf-8")
+                pathlib.Path(tmpdir, "bound", "Pro_Slot.01").write_text("runtimes/rt-hw-pt\n", encoding="utf-8")
+                fake_mcp = mock.Mock()
+
+                def _strict_mcp_call(tool_name: str, args: dict):
+                    if tool_name == "list_sessions":
+                        return {"sessions": []}
+                    if tool_name == "create_session":
+                        sid = args["sessionId"]
+                        assert aip122_re.match(sid), f"invalid AIP-122 sessionId: {sid!r}"
+                        return {"name": f"{args['parent']}/sessions/{sid}"}
+                    if tool_name == "execute_code":
+                        return {"stdout": tg_bot.HW_STAT_MARKER + json.dumps({"gpu": [], "mem": {"used_gib": 1.0, "total_gib": 12.0}}) + "\n"}
+                    return {}
+
+                fake_mcp.call.side_effect = _strict_mcp_call
+                with mock.patch.object(tg_bot, "_load_colab_mcp", return_value=fake_mcp):
+                    hw_res = tg_bot.fetch_hw_stats({"slot": "Pro_Slot.01", "account": "Pro_Team", "local_port": 0})
+                self.assertTrue(hw_res["ok"], hw_res)
+                os.unlink(os.path.join(tmpdir, "want", "Pro_Slot.01"))
+                os.unlink(os.path.join(tmpdir, "bound", "Pro_Slot.01"))
+
+                hk_sess = post_boot_hook.ensure_hook_session(fake_mcp, "runtimes/rt-hk", session_id="20x_Hook.01")
+                self.assertEqual(hk_sess, "runtimes/rt-hk/sessions/k-20x-hook-01")
+
+            pc = sp.check_output(
+                ["bash", os.path.join(_REPO_ROOT, "scripts", "snipe.sh"), "--print-config"],
+                env=dict(os.environ, KESTREL_HOME=tmpdir, KA_DIR=tmpdir),
+                text=True,
+            )
+            self.assertIn("SLOT=s-20x-slot-01", pc)
+
+            # End-to-end keepalive.sh verification:
+            # - 20x-slot-01 (legacy live slot) succeeds via k-20x-slot-01
+            # - s-20x-slot-02 fails create_session 3x -> writes exec-alert + pushes Telegram alert + panel renders degraded -> recovers on round 4
+            # - pro-slot-01 fails create_session with 401 -> enters auth-state via handle_auth
+            pathlib.Path(tmpdir, "want", "s-20x-slot-02").write_text("", encoding="utf-8")
+            pathlib.Path(tmpdir, "bound", "s-20x-slot-02").write_text("runtimes/rt-wedged-20x\n", encoding="utf-8")
+            pathlib.Path(tmpdir, "want", "pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmpdir, "bound", "pro-slot-01").write_text("runtimes/rt-401check-pt\n", encoding="utf-8")
+            mode_flag = os.path.join(tmpdir, "wedged_mode")
+            pathlib.Path(mode_flag).write_text("fail", encoding="utf-8")
+            notify_log = os.path.join(tmpdir, "tg_alerts.log")
+            fake_notify = os.path.join(tmpdir, "fake_notify.sh")
+            pathlib.Path(fake_notify).write_text(
+                f'#!/bin/bash\nprintf "%s\\n" "$1" >> {notify_log!r}\n',
+                encoding="utf-8",
+            )
+            os.chmod(fake_notify, 0o755)
+            fake_colab = os.path.join(tmpdir, "fake_colab_ok.sh")
+            pathlib.Path(fake_colab).write_text(
+                '#!/bin/bash\nprintf "Subscription tier: Colab Pro\\nCurrent balance: 90.00 compute units\\nUsage rate: 2.00/hr\\nActive assignments: 1\\n"\n',
+                encoding="utf-8",
+            )
+            os.chmod(fake_colab, 0o755)
+            fake_mcp_py = os.path.join(tmpdir, "fake_mcp_strict.py")
+            pathlib.Path(fake_mcp_py).write_text(
+                "import json, pathlib, re, sys\n"
+                "aip = re.compile(r'^[a-z]([a-z0-9-]{0,61}[a-z0-9])?$')\n"
+                "tool = sys.argv[2]\n"
+                "args = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}\n"
+                f"cur_mode = pathlib.Path({mode_flag!r}).read_text().strip()\n"
+                "if tool == 'list_runtimes':\n"
+                "    if cur_mode in ('false_empty_2', 'false_empty_3'):\n"
+                f"        pathlib.Path({mode_flag!r}).write_text('false_empty_3' if cur_mode == 'false_empty_2' else 'ok')\n"
+                "        print(json.dumps({'runtimes': [{'name': 'runtimes/rt-legacy-20x'}]}))\n"
+                "    else:\n"
+                "        print(json.dumps({'runtimes': [\n"
+                "            {'name': 'runtimes/rt-legacy-20x'},\n"
+                "            {'name': 'runtimes/rt-wedged-20x'},\n"
+                "            {'name': 'runtimes/rt-401check-pt'},\n"
+                "        ]}))\n"
+                "elif tool == 'list_sessions':\n"
+                "    print(json.dumps({'sessions': []}))\n"
+                "elif tool == 'create_session':\n"
+                "    parent, sid = args.get('parent', ''), args.get('sessionId', '')\n"
+                "    if not aip.match(sid):\n"
+                "        sys.stderr.write('ToolError: INVALID_ARGUMENT: Request contains an invalid argument.\\n')\n"
+                "        sys.exit(1)\n"
+                "    if parent == 'runtimes/rt-401check-pt':\n"
+                "        sys.stderr.write('HTTPError: 401 Unauthorized: invalid credentials\\n')\n"
+                "        sys.exit(1)\n"
+                "    if parent == 'runtimes/rt-wedged-20x' and cur_mode == 'fail':\n"
+                "        sys.stderr.write('ToolError: FAILED_PRECONDITION: kernel runtime unresponsive\\n')\n"
+                "        sys.exit(1)\n"
+                "    if parent == 'runtimes/rt-wedged-20x' and cur_mode == 'false_empty_1':\n"
+                f"        pathlib.Path({mode_flag!r}).write_text('false_empty_2')\n"
+                "        sys.stderr.write('ToolError: FAILED_PRECONDITION: kernel runtime hiccup\\n')\n"
+                "        sys.exit(1)\n"
+                "    print(json.dumps({'name': f'{parent}/sessions/{sid}'}))\n"
+                "elif tool == 'execute_code':\n"
+                "    print(json.dumps({'stdout': 'ka 999.1\\n'}))\n"
+                "else:\n"
+                "    print('{}')\n",
+                encoding="utf-8",
+            )
+            ka_env = dict(
+                os.environ,
+                KESTREL_HOME=tmpdir,
+                KESTREL_COLAB_BIN=fake_colab,
+                MCP_PY=sys.executable,
+                MCP_BIN=fake_mcp_py,
+                TG_NOTIFY=fake_notify,
+                KA_AUTH_BACKOFF="0",
+                KESTREL_EXEC_ALERT_THRESHOLD="3",
+            )
+            ka_sh = os.path.join(_REPO_ROOT, "keepalive.sh")
+            for idx in range(1, 4):
+                r_ka = sp.run(["bash", ka_sh, "--once"], env=ka_env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(r_ka.returncode, 0, r_ka.stderr or r_ka.stdout)
+                if idx < 3:
+                    self.assertFalse(os.path.exists(os.path.join(tmpdir, "state", "s-20x-slot-02", "exec-alert")))
+
+            # Legacy 20x-slot-01 created valid k-20x-slot-01 session and succeeded!
+            self.assertEqual(
+                pathlib.Path(tmpdir, "state", "20x-slot-01", "mcp_session").read_text(encoding="utf-8").strip(),
+                "runtimes/rt-legacy-20x/sessions/k-20x-slot-01",
+            )
+            # 401 on create_session entered auth-state!
+            self.assertTrue(os.path.isfile(os.path.join(tmpdir, "state", "pro-slot-01", "auth-state")))
+            ka_log = pathlib.Path(tmpdir, "logs", "keepalive.log").read_text(encoding="utf-8")
+            self.assertIn("no session: ToolError: FAILED_PRECONDITION: kernel runtime unresponsive", ka_log)
+            self.assertIn("[pro-slot-01] ALERT AUTH failure", ka_log)
+
+            # 3rd failure wrote exec-alert and pushed Telegram alert!
+            ea_path = os.path.join(tmpdir, "state", "s-20x-slot-02", "exec-alert")
+            self.assertTrue(os.path.isfile(ea_path))
+            ea_obj = json.loads(pathlib.Path(ea_path).read_text(encoding="utf-8"))
+            self.assertEqual(ea_obj["fails"], 3)
+            alerts_txt = pathlib.Path(notify_log).read_text(encoding="utf-8")
+            self.assertIn("⚠️ Colab 保活心跳连续失败 [s-20x-slot-02]（账户: 20x，连续 3 次）", alerts_txt)
+
+            # Panel MUST display degraded heartbeat warning instead of false-green "保活正常"!
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "systemctl_is_active", side_effect=lambda u: "active" if u == tg_bot.KEEPALIVE_SERVICE else "inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+                mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "90.0", "rate": "2.00/hr"}),
+            ):
+                _, prof_deg, _ = tg_bot.get_active_profile()
+                deg_panel = tg_bot.build_panel_text(prof_deg)
+                self.assertNotIn("保活正常", deg_panel)
+                self.assertIn("⚠️ 心跳异常", deg_panel)
+                self.assertIn("连续 3 次", deg_panel)
+
+            # Round 4: initial probe fails + list_runtimes transiently omits runtime -> confirm_gone probe_exec succeeds (rc=3) -> clears exec-alert & sends recovery notice!
+            pathlib.Path(mode_flag).write_text("false_empty_1", encoding="utf-8")
+            os.unlink(os.path.join(tmpdir, "want", "pro-slot-01"))
+            r_rec = sp.run(["bash", ka_sh, "--once"], env=ka_env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r_rec.returncode, 0, r_rec.stderr or r_rec.stdout)
+            self.assertFalse(os.path.exists(ea_path))
+            self.assertFalse(os.path.exists(os.path.join(tmpdir, "state", "s-20x-slot-02", "exec-fails")))
+            ka_log_after = pathlib.Path(tmpdir, "logs", "keepalive.log").read_text(encoding="utf-8")
+            self.assertIn("gone-check: probe ok (false-empty recovered)", ka_log_after)
+            alerts_after = pathlib.Path(notify_log).read_text(encoding="utf-8")
+            self.assertIn("✅ Colab 保活心跳已恢复 [s-20x-slot-02]（账户: 20x）", alerts_after)
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "systemctl_is_active", side_effect=lambda u: "active" if u == tg_bot.KEEPALIVE_SERVICE else "inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+                mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "90.0", "rate": "2.00/hr"}),
+            ):
+                ok_panel = tg_bot.build_panel_text(prof_deg)
+                self.assertIn("保活正常", ok_panel)
 
 
 if __name__ == "__main__":

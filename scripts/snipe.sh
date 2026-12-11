@@ -86,6 +86,36 @@ RACE_REAPER_DELAYS="${RACE_REAPER_DELAYS:-5 20 50 110}"
 SNIPER_UNIT_PREFIX="${KESTREL_SNIPER_UNIT_PREFIX:-kestrel-sniper@}"
 KEEPALIVE_UNIT="${KESTREL_KEEPALIVE_UNIT:-kestrel-keepalive.service}"
 
+resolve_systemd_scope() {
+  local raw="${KESTREL_SYSTEMD_SCOPE:-auto}"
+  raw="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]')"
+  case "$raw" in
+    user) printf 'user'; return 0 ;;
+    system) printf 'system'; return 0 ;;
+  esac
+  local eff_uid="${KESTREL_ASSUME_UID:-$(id -u)}"
+  local xdg_cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
+  if [ "$eff_uid" -ne 0 ] 2>/dev/null && { [ -f "$xdg_cfg/systemd/user/${SNIPER_UNIT_PREFIX}.service" ] || [ -f "$xdg_cfg/systemd/user/kestrel-sniper@.service" ]; }; then
+    printf 'user'
+  else
+    printf 'system'
+  fi
+}
+SYSTEMD_SCOPE="$(resolve_systemd_scope)"
+SYSTEMCTL_ARGS=(--no-ask-password)
+if [ "$SYSTEMD_SCOPE" = "user" ]; then
+  SYSTEMCTL_ARGS=(--user --no-ask-password)
+  _eff_uid="${KESTREL_ASSUME_UID:-$(id -u)}"
+  _cand_rt="${KESTREL_RUN_USER_DIR:-/run/user/$_eff_uid}"
+  if [ -z "${XDG_RUNTIME_DIR:-}" ] && [ -d "$_cand_rt" ]; then
+    export XDG_RUNTIME_DIR="$_cand_rt"
+  fi
+  if [ -n "${XDG_RUNTIME_DIR:-}" ] && [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && [ -e "$XDG_RUNTIME_DIR/bus" ]; then
+    export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+  fi
+fi
+export KESTREL_RESOLVED_SYSTEMD_SCOPE="$SYSTEMD_SCOPE"
+
 CLI_SLOT="${COLAB_SLOT:-}"
 PRINT_CONFIG=0
 while [ $# -gt 0 ]; do
@@ -126,6 +156,17 @@ def read_txt(p):
     except OSError:
         return ""
 
+def norm_slot(v, p="s-"):
+    s = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9-]+", "-", str(v or "").strip().lower())).strip("-")
+    if not s:
+        return ""
+    if not ("a" <= s[0] <= "z"):
+        p = re.sub(r"[^a-z0-9-]+", "-", str(p or "s-").strip().lower()).strip("-") or "s"
+        if not ("a" <= p[0] <= "z"):
+            p = f"s-{p}"
+        s = f"{p}-{s}"
+    return s[:32].rstrip("-")
+
 accts = {}
 raw_accts = raw.get("accounts")
 used_prim = set()
@@ -134,12 +175,15 @@ if isinstance(raw_accts, dict) and raw_accts:
         if isinstance(acfg, dict) and str(aid).strip():
             k = str(aid).strip()
             m = {mk: str(mv) for mk, mv in acfg.items() if mv is not None}
-            has_exp_slot = bool(str(acfg.get("slot") or "").strip())
-            if not m.get("slot_prefix"):
-                s0 = m.get("slot", "")
-                m["slot_prefix"] = re.sub(r"-[0-9]{2}$", "", s0) if re.search(r"-[0-9]{2}$", s0) else f"{k}-slot"
-            if not m.get("slot"):
-                m["slot"] = f"{m['slot_prefix']}-01"
+            raw_s0 = m.get("slot", "").strip()
+            raw_p0 = m.get("slot_prefix", "").strip()
+            has_exp_slot = bool(raw_s0)
+            if not raw_p0:
+                raw_p0 = re.sub(r"-[0-9]{2}$", "", raw_s0) if re.search(r"-[0-9]{2}$", raw_s0) else f"{k}-slot"
+            m["raw_slot"] = raw_s0
+            m["raw_slot_prefix"] = raw_p0
+            m["slot_prefix"] = norm_slot(raw_p0)[:28].rstrip("-") or "s-slot"
+            m["slot"] = (norm_slot(raw_s0) if raw_s0 else "") or f"{m['slot_prefix']}-01"
             if not has_exp_slot and m["slot"] in used_prim:
                 for idx in range(1, len(raw_accts) + 5):
                     cs = f"{m['slot_prefix']}-{idx:02d}"
@@ -178,9 +222,17 @@ def res_acct(v):
     return ""
 
 def acct_from_slot(s):
+    ns = norm_slot(s)
     for aid, acfg in accts.items():
-        pref = str(acfg.get("slot_prefix") or "").strip()
-        if acfg.get("slot") == s or (pref and s.startswith(pref + "-")):
+        if s in (acfg.get("slot"), acfg.get("raw_slot")) or (ns and ns == acfg.get("slot")):
+            return aid
+    prefs = []
+    for aid, acfg in accts.items():
+        for pf in (str(acfg.get("slot_prefix") or "").strip(), str(acfg.get("raw_slot_prefix") or "").strip()):
+            if pf:
+                prefs.append((len(pf), pf, aid))
+    for _, pref, aid in sorted(prefs, reverse=True):
+        if s.startswith(pref + "-") or (ns and ns.startswith(pref + "-")):
             return aid
     return res_acct(read_txt(os.path.join(ka_dir, "state", s, "account")))
 
@@ -356,8 +408,8 @@ LOG="${_CFG[15]}"
 ACCT_TOKEN_FILE="${_CFG[16]:-$KA/accounts/$ACCT/.config/colab-cli/token.json}"
 
 if [ "$PRINT_CONFIG" -eq 1 ]; then
-  printf "PROFILE_ID=%s\nACCT=%s\nTIER=%s\nSLOT=%s\nSPEC_ID=%s\nSPEC_LABEL=%s\nVARIANT=%s\nGPU=%s\nSHAPE=%s\nSUPPORTS_DEPLOY=%s\nDEPLOY_MODE=%s\nLOCAL_PORT=%s\nRACE_ID=%s\nRACE_PEERS=%s\nDEPLOY_PY=%s\nLOG=%s\n" \
-    "$PROFILE_ID" "$ACCT" "$TIER" "$SLOT" "$SPEC_ID" "$SPEC_LABEL" "$VARIANT" "$GPU" "$SHAPE" "$SUPPORTS_DEPLOY" "$DEPLOY_MODE" "$LOCAL_PORT" "$RACE_ID" "$RACE_PEERS" "$DEPLOY_PY" "$LOG"
+  printf "PROFILE_ID=%s\nACCT=%s\nTIER=%s\nSLOT=%s\nSPEC_ID=%s\nSPEC_LABEL=%s\nVARIANT=%s\nGPU=%s\nSHAPE=%s\nSUPPORTS_DEPLOY=%s\nDEPLOY_MODE=%s\nLOCAL_PORT=%s\nRACE_ID=%s\nRACE_PEERS=%s\nDEPLOY_PY=%s\nLOG=%s\nSYSTEMD_SCOPE=%s\n" \
+    "$PROFILE_ID" "$ACCT" "$TIER" "$SLOT" "$SPEC_ID" "$SPEC_LABEL" "$VARIANT" "$GPU" "$SHAPE" "$SUPPORTS_DEPLOY" "$DEPLOY_MODE" "$LOCAL_PORT" "$RACE_ID" "$RACE_PEERS" "$DEPLOY_PY" "$LOG" "$SYSTEMD_SCOPE"
   exit 0
 fi
 
@@ -396,7 +448,8 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
     data = {}
     if os.path.isfile(t_path):
         try:
-            data = json.loads(open(t_path, "r", encoding="utf-8").read()) or {}
+            with open(t_path, "r", encoding="utf-8") as rf:
+                data = json.load(rf) or {}
         except Exception:
             data = {}
     if not data:
@@ -543,8 +596,9 @@ with open(os.path.join(st_dir, "bound_claim.lock"), "a+", encoding="utf-8") as l
             if fn == my_slot or fn.startswith("."):
                 continue
             try:
-                if open(os.path.join(b_dir, fn), "r", encoding="utf-8").read().strip() == target:
-                    sys.exit(0)
+                with open(os.path.join(b_dir, fn), "r", encoding="utf-8") as bf:
+                    if bf.read().strip() == target:
+                        sys.exit(0)
             except OSError:
                 sys.exit(0)
 sys.exit(1)
@@ -556,30 +610,37 @@ spawn_peer_late_reaper() {
   [ -n "$peer" ] && [ -n "$exp_inf" ] || return 0
   local reaper_py
   reaper_py=$(cat <<'RPY'
-import errno, fcntl, json, os, subprocess, sys, time
+import errno, fcntl, json, os, pathlib, subprocess, sys, time
 ka, mcp_bin, peer, exp_inf, delays_raw, dis_sys = sys.argv[1:7]
+sys_scope = (sys.argv[7] if len(sys.argv) > 7 else os.environ.get("KESTREL_RESOLVED_SYSTEMD_SCOPE", "system")).strip().lower()
 inf_p = os.path.join(ka, "state", peer, "create-inflight")
 stopped_st = {"inactive", "failed", "not-found", "none", "unknown", ""}
 
 def read_peer_acct():
     ap = os.path.join(ka, "state", peer, "account")
     if os.path.isfile(ap):
-        return open(ap, "r", encoding="utf-8").read().strip()
+        return pathlib.Path(ap).read_text(encoding="utf-8").strip()
     tp = os.path.join(ka, "state", "tasks", f"{peer}.json")
     if os.path.isfile(tp):
-        return str((json.load(open(tp, "r", encoding="utf-8")) or {}).get("account") or "").strip()
+        return str((json.loads(pathlib.Path(tp).read_text(encoding="utf-8")) or {}).get("account") or "").strip()
     if len(exp_inf.split()) >= 2: return exp_inf.split()[1]
     pf = os.path.join(ka, "profiles.json")
     if os.path.isfile(pf):
         try:
-            ac = (json.load(open(pf, "r", encoding="utf-8")) or {}).get("accounts") or {}
+            ac = (json.loads(pathlib.Path(pf).read_text(encoding="utf-8")) or {}).get("accounts") or {}
             if isinstance(ac, dict) and ac:
+                import re as _re
+                def _ns(v):
+                    x = _re.sub(r"-{2,}", "-", _re.sub(r"[^a-z0-9-]+", "-", str(v or "").strip().lower())).strip("-")
+                    return (f"s-{x}" if x and not ("a" <= x[0] <= "z") else x)[:32].rstrip("-")
+                np = _ns(peer)
                 for a, c in ac.items():
                     if not isinstance(c, dict): continue
                     sl0 = str(c.get("slot") or "").strip()
                     dp = f"{a}-slot"
                     pf0 = str(c.get("slot_prefix") or (sl0[:-3] if len(sl0) > 3 and sl0[-3] == "-" and sl0[-2:].isdigit() else dp)).strip()
-                    if sl0 == peer or (pf0 and peer.startswith(pf0 + "-")):
+                    nsl0, npf0 = _ns(sl0), _ns(pf0)[:28].rstrip("-")
+                    if peer in (sl0, nsl0) or (np and np == nsl0) or (pf0 and peer.startswith(pf0 + "-")) or (npf0 and (peer.startswith(npf0 + "-") or (np and np.startswith(npf0 + "-")))):
                         return a
                 return ""
         except Exception:
@@ -634,14 +695,22 @@ def snapshot_guard():
                     sib_pf = os.path.join(ka, "state", sib, "sniper.pid")
                     if os.path.isfile(sib_pf):
                         try:
-                            os.kill(int(open(sib_pf, "r", encoding="utf-8").read().strip()), 0)
+                            os.kill(int(pathlib.Path(sib_pf).read_text(encoding="utf-8").strip()), 0)
                             return "defer", set()
                         except Exception:
                             pass
                     if dis_sys != "1":
                         u_pref = os.environ.get("KESTREL_SNIPER_UNIT_PREFIX", "kestrel-sniper@").strip() or "kestrel-sniper@"
-                        sp = subprocess.run(["systemctl", "is-active", f"{u_pref}{sib}.service"], capture_output=True, text=True, timeout=5)
-                        st = (sp.stdout or "").splitlines()[0].strip() if sp.stdout else ""
+                        s_cmd = (
+                            ["systemctl", "--user", "--no-ask-password", "is-active", f"{u_pref}{sib}.service"]
+                            if sys_scope == "user"
+                            else ["systemctl", "--no-ask-password", "is-active", f"{u_pref}{sib}.service"]
+                        )
+                        try:
+                            sp = subprocess.run(s_cmd, capture_output=True, text=True, timeout=5)
+                            st = (sp.stdout or "").splitlines()[0].strip() if sp.stdout else ""
+                        except Exception:
+                            st = ""
                         if st not in stopped_st: return "defer", set()
                     elif (time.time() - float(td.get("updated_at") or 0)) <= 60:
                         return "defer", set()
@@ -652,7 +721,7 @@ def snapshot_guard():
                 sib_inf = os.path.join(st_dir, fn, "create-inflight")
                 if os.path.isfile(sib_inf) and not os.path.isfile(os.path.join(ka, "bound", fn)):
                     try:
-                        parts = open(sib_inf, "r", encoding="utf-8").read().strip().split()
+                        parts = pathlib.Path(sib_inf).read_text(encoding="utf-8").strip().split()
                         if len(parts) >= 2 and parts[1] == p_acct and (time.time() - float(parts[0])) <= 210:
                             return "defer", set()
                     except Exception:
@@ -685,22 +754,26 @@ for d_str in delays_raw.split():
             if dp.returncode != 0: all_ok = False
         if not deferred and all_ok:
             try:
-                if open(inf_p, "r", encoding="utf-8").read().strip() == exp_inf: os.unlink(inf_p)
+                if pathlib.Path(inf_p).read_text(encoding="utf-8").strip() == exp_inf: os.unlink(inf_p)
             except OSError: pass
             sys.exit(0)
 try:
-    if os.path.isfile(inf_p) and open(inf_p, "r", encoding="utf-8").read().strip() == exp_inf: os.unlink(inf_p)
+    if os.path.isfile(inf_p) and pathlib.Path(inf_p).read_text(encoding="utf-8").strip() == exp_inf: os.unlink(inf_p)
 except OSError: pass
 RPY
 )
   if [ "${SNIPE_RUN_REAPER_SYNC:-0}" = "1" ]; then
-    "$VENV_PY" -c "$reaper_py" "$KA" "$MCP_ACCT" "$peer" "$exp_inf" "$RACE_REAPER_DELAYS" "${DISABLE_SYSTEMD_STOP:-0}"
+    "$VENV_PY" -c "$reaper_py" "$KA" "$MCP_ACCT" "$peer" "$exp_inf" "$RACE_REAPER_DELAYS" "${DISABLE_SYSTEMD_STOP:-0}" "$SYSTEMD_SCOPE"
     return 0
   fi
-  if [ "${DISABLE_SYSTEMD_RUN:-0}" != "1" ] && command -v systemd-run >/dev/null 2>&1; then
-    systemd-run --unit="kestrel-race-reap-${peer}-$$" --collect "$VENV_PY" -c "$reaper_py" "$KA" "$MCP_ACCT" "$peer" "$exp_inf" "$RACE_REAPER_DELAYS" "${DISABLE_SYSTEMD_STOP:-0}" >/dev/null 2>&1 && return 0
+  if [ "$SYSTEMD_SCOPE" = "user" ] && [ "${DISABLE_SYSTEMD_RUN:-0}" != "1" ] && command -v systemd-run >/dev/null 2>&1; then
+    systemd-run --user --no-ask-password --setenv=KESTREL_RESOLVED_SYSTEMD_SCOPE=user --unit="kestrel-race-reap-${peer}-$$" --collect "$VENV_PY" -c "$reaper_py" "$KA" "$MCP_ACCT" "$peer" "$exp_inf" "$RACE_REAPER_DELAYS" "${DISABLE_SYSTEMD_STOP:-0}" "$SYSTEMD_SCOPE" >/dev/null 2>&1 && return 0
   fi
-  nohup "$VENV_PY" -c "$reaper_py" "$KA" "$MCP_ACCT" "$peer" "$exp_inf" "$RACE_REAPER_DELAYS" "${DISABLE_SYSTEMD_STOP:-0}" >/dev/null 2>&1 &
+  if command -v setsid >/dev/null 2>&1; then
+    setsid "$VENV_PY" -c "$reaper_py" "$KA" "$MCP_ACCT" "$peer" "$exp_inf" "$RACE_REAPER_DELAYS" "${DISABLE_SYSTEMD_STOP:-0}" "$SYSTEMD_SCOPE" >/dev/null 2>&1 </dev/null &
+  else
+    nohup "$VENV_PY" -c "$reaper_py" "$KA" "$MCP_ACCT" "$peer" "$exp_inf" "$RACE_REAPER_DELAYS" "${DISABLE_SYSTEMD_STOP:-0}" "$SYSTEMD_SCOPE" >/dev/null 2>&1 </dev/null &
+  fi
 }
 
 check_race_lost_or_stop
@@ -722,7 +795,8 @@ lock_p = os.path.join(ka, "state", "tasks.lock")
 with open(lock_p, "a+", encoding="utf-8") as lf:
     fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
     try:
-        data = json.loads(open(t_path, "r", encoding="utf-8").read()) or {}
+        with open(t_path, "r", encoding="utf-8") as rf:
+            data = json.load(rf) or {}
     except Exception:
         sys.exit(0)
     data["status"] = "stopped"
@@ -744,6 +818,9 @@ arm_slot_keepalive() {
   rm -f "$KA/dead/$SLOT" \
     "$INFLIGHT_FILE" \
     "$KA/state/$SLOT/auth-stopped" \
+    "$KA/state/$SLOT/auth-state" \
+    "$KA/state/$SLOT/exec-alert" \
+    "$KA/state/$SLOT/exec-fails" \
     "$KA/state/$SLOT/mcp_session" \
     "$KA/state/$SLOT/connection.json" \
     "$KA/state/$SLOT/stop-pending" \
@@ -790,7 +867,7 @@ while true; do
   fi
 
   PARSED_LIST=$("$VENV_PY" - "$KA" "$SLOT" "$LIST_OUT" "$VARIANT" "$GPU" "$SHAPE" "$ACCT" <<'PY' 2>&1
-import errno, fcntl, json, os, subprocess, sys, time
+import errno, fcntl, json, os, re, subprocess, sys, time
 ka, my_slot, list_raw, t_var, t_gpu, t_shp, my_acct = sys.argv[1:8]
 try:
     data = json.loads(list_raw) or {}
@@ -838,7 +915,8 @@ try:
                 if not fn.endswith(".json") or fn.startswith("."):
                     continue
                 try:
-                    td = json.load(open(os.path.join(t_dir, fn), "r", encoding="utf-8")) or {}
+                    with open(os.path.join(t_dir, fn), "r", encoding="utf-8") as tf:
+                        td = json.load(tf) or {}
                 except Exception:
                     td = {}
                 if isinstance(td, dict):
@@ -866,15 +944,21 @@ try:
                 pf = os.path.join(ka, "profiles.json")
                 if os.path.isfile(pf):
                     try:
-                        ac_m = (json.load(open(pf, "r", encoding="utf-8")) or {}).get("accounts") or {}
+                        with open(pf, "r", encoding="utf-8") as pff:
+                            ac_m = (json.load(pff) or {}).get("accounts") or {}
                         if isinstance(ac_m, dict) and ac_m:
+                            def _ns2(v):
+                                x = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9-]+", "-", str(v or "").strip().lower())).strip("-")
+                                return (f"s-{x}" if x and not ("a" <= x[0] <= "z") else x)[:32].rstrip("-")
+                            nsib = _ns2(sib)
                             s_acct = "__NONE__"
                             for a, c in ac_m.items():
                                 if not isinstance(c, dict): continue
                                 sl0 = str(c.get("slot") or "").strip()
                                 dp = f"{a}-slot"
                                 pf0 = str(c.get("slot_prefix") or (sl0[:-3] if len(sl0) > 3 and sl0[-3] == "-" and sl0[-2:].isdigit() else dp)).strip()
-                                if sl0 == sib or (pf0 and sib.startswith(pf0 + "-")):
+                                nsl0, npf0 = _ns2(sl0), _ns2(pf0)[:28].rstrip("-")
+                                if sib in (sl0, nsl0) or (nsib and nsib == nsl0) or (pf0 and sib.startswith(pf0 + "-")) or (npf0 and (sib.startswith(npf0 + "-") or (nsib and nsib.startswith(npf0 + "-")))):
                                     s_acct = a; break
                     except Exception:
                         pass
@@ -910,7 +994,12 @@ try:
                         pass
                 try:
                     u_pref = os.environ.get("KESTREL_SNIPER_UNIT_PREFIX", "kestrel-sniper@").strip() or "kestrel-sniper@"
-                    sp = subprocess.run(["systemctl", "is-active", f"{u_pref}{sib}.service"], capture_output=True, text=True, timeout=5)
+                    s_cmd = (
+                        ["systemctl", "--user", "--no-ask-password", "is-active", f"{u_pref}{sib}.service"]
+                        if os.environ.get("KESTREL_RESOLVED_SYSTEMD_SCOPE") == "user"
+                        else ["systemctl", "--no-ask-password", "is-active", f"{u_pref}{sib}.service"]
+                    )
+                    sp = subprocess.run(s_cmd, capture_output=True, text=True, timeout=5)
                     st = (sp.stdout or "").splitlines()[0].strip() if sp.stdout else ""
                     if st not in stopped_st:
                         sib_inflight = True
@@ -1128,7 +1217,7 @@ except Exception:
               rm -f "$KA/state/$PEER/sniper.pid"
             fi
             if [ "${DISABLE_SYSTEMD_STOP:-0}" != "1" ] && command -v systemctl >/dev/null 2>&1; then
-              systemctl stop "${SNIPER_UNIT_PREFIX}${PEER}.service" >/dev/null 2>&1 || true
+              systemctl "${SYSTEMCTL_ARGS[@]}" stop "${SNIPER_UNIT_PREFIX}${PEER}.service" >/dev/null 2>&1 || true
             fi
           fi
           mark_peer_stopped "$PEER"

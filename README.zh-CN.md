@@ -11,7 +11,7 @@
     <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-0f766e?style=flat-square&labelColor=18181b"></a>
     <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-2563eb?style=flat-square&labelColor=18181b">
     <img alt="Transport: Colab MCP" src="https://img.shields.io/badge/Transport-Colab_MCP-0284c7?style=flat-square&labelColor=18181b">
-    <img alt="Release: v0.1.0" src="https://img.shields.io/badge/Release-v0.1.0-10b981?style=flat-square&labelColor=18181b">
+    <img alt="Release: v0.1.1" src="https://img.shields.io/badge/Release-v0.1.1-10b981?style=flat-square&labelColor=18181b">
   </p>
 
   <p><a href="README.md">English</a> | 简体中文</p>
@@ -33,7 +33,7 @@
 - **官方 Colab MCP 流式直连**：`bin/colab_mcp.py` 支持 JSON-RPC 与 SSE 事件流。遇到 `DEADLINE_EXCEEDED`、`UNAVAILABLE` 或本地等待超时时，自动携带原 `requestId` 或 `executionId` 重连，避免重复开出多台机器或二次执行代码。
 - **实例身份校验保活与低余额保护**：`keepalive.sh` 默认每 240 秒发送一次轻量内核心跳，并经多轮复核确认真掉线，避免短暂网络抖动误报。余额巡检基于 `colab usage` 按账号独立运行，低于 `KESTREL_CU_MIN`（默认 `5` CU）时先核对槽位绑定的实例身份再安全停机；`Free` 档位账号与 `0.00/hr` 免费配额实例自动豁免低余额停机。
 - **硬件规格与业务任务分离**：通过 `list_runtime_specs` 动态探测各账号对 11 种官方 GPU / TPU / CPU 规格的真实可用权限，不写死任何静态费率估算。默认提供纯抢卡保活，也可在 `profiles.json` 中配置 `deploy_script`（如 `examples/post_boot_hook.py`）实现抢到卡后自动拉起任务并分配 `18090..18099` 本地端口。
-- **支持 `systemd` 常驻与前台直跑**：既可安装为系统级 `systemd` 服务（`kestrel-keepalive.service`、`kestrel-bot.service`、`kestrel-sniper@.service`），也可在容器或无 `systemd` 环境下直接前台运行。
+- **免 `sudo` 用户级守护与前台直跑**：原生支持普通用户 `systemd --user` 常驻（`kestrel-keepalive.service`、`kestrel-bot.service`、`kestrel-sniper@.service`），也支持安装为非 `root` 系统级服务，或在容器及无 `systemd` 环境下直接前台运行。
 
 ## 环境要求
 
@@ -85,6 +85,8 @@ KESTREL_CU_MIN=5
 }
 ```
 
+建议 `slot_prefix` 与 `slot` 以小写字母开头，仅使用小写字母、数字和连字符（若以数字开头或含下划线，Kestrel 会自动规整为合法的 Colab 会话 ID）。
+
 ### 3. 登录各账号的独立 Colab OAuth 会话
 
 对每个账号执行一次 `bin/kestrel-login`。兼容 `google-colab-cli` `0.7.x` 与 `0.8.x+`，各账号令牌会独立保存至 `accounts/<account_id>/.config/colab-cli/token.json`（权限 `0600`）：
@@ -95,14 +97,22 @@ KESTREL_CU_MIN=5
 
 ### 4. 启动服务
 
-使用 `systemd` 后台常驻：
+免 `sudo` 普通用户 `systemd --user` 常驻（推荐）：
+
+```bash
+./install.sh --systemd-user
+systemctl --user enable --now kestrel-keepalive.service kestrel-bot.service
+loginctl enable-linger "$USER"  # 可选：退出 SSH 后继续保持用户级服务后台运行
+```
+
+系统级 `systemd` 常驻（默认以当前普通用户身份运行，不绑定 `root`）：
 
 ```bash
 sudo ./install.sh --systemd
 sudo systemctl enable --now kestrel-keepalive.service kestrel-bot.service
 ```
 
-无 `systemd` 环境直接前台运行：
+容器或无 `systemd` 环境直接前台运行：
 
 ```bash
 ./keepalive.sh &

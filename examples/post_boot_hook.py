@@ -16,6 +16,7 @@ server, ComfyUI worker, or JAX training job inside the remote Colab runtime.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -201,13 +202,28 @@ def verify_deploy_vram(mcp: object, session: str, min_vram_mib: int = 20000) -> 
     raise RuntimeError(f"unexpected VRAM probe output: {stdout[:240]!r}")
 
 
+def sanitize_colab_session_id(raw: object) -> str:
+    """Normalize an arbitrary string into a Colab AIP-122 sessionId."""
+    orig = str(raw or "").strip()
+    s = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9-]+", "-", orig.lower())).strip("-")
+    if not s:
+        s = "k-session"
+    elif not ("a" <= s[0] <= "z"):
+        s = f"k-{s}"
+    if len(s) > 63:
+        digest = hashlib.sha1(orig.encode("utf-8")).hexdigest()[:8]
+        s = f"{(s[:54].rstrip('-') or 'k')}-{digest}"
+    return s
+
+
 def ensure_hook_session(mcp: object, runtime: str, session_id: str = "kestrel-hook") -> str:
-    want = f"{runtime}/sessions/{session_id}"
+    sid = sanitize_colab_session_id(session_id)
+    want = f"{runtime}/sessions/{sid}"
     listed = mcp.call("list_sessions", {"parent": runtime}) or {}  # type: ignore[attr-defined]
     for item in listed.get("sessions") or []:
         if isinstance(item, dict) and str(item.get("name") or "") == want:
             return want
-    created = mcp.call("create_session", {"parent": runtime, "sessionId": session_id}) or {}  # type: ignore[attr-defined]
+    created = mcp.call("create_session", {"parent": runtime, "sessionId": sid}) or {}  # type: ignore[attr-defined]
     name = str(created.get("name") or "").strip()
     if not name:
         raise RuntimeError(f"failed to create kernel session {want}")
