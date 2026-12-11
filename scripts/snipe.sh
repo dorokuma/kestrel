@@ -1287,7 +1287,38 @@ notify_tg "✅ [${SLOT}] 抢到 Colab ${SPEC_LABEL}（${ACCT} · ${TIER} · :${L
 
 guard_existing_service
 log "starting auto-deploy on ${RUNTIME_NAME} (account=${ACCT}, slot=${SLOT}, spec=${SPEC_LABEL}, port=${LOCAL_PORT})"
-if "$VENV_PY" "$DEPLOY_PY" "$RUNTIME_NAME" --account "$ACCT" --slot "$SLOT" --spec-label "$SPEC_LABEL" --local-port "$LOCAL_PORT" --log-file "$LOG"; then
+mapfile -t _DEPLOY_ENV_JSON < <("$VENV_PY" - "$KA" "$PROFILE_ID" "$SPEC_ID" <<'PY' 2>/dev/null || true
+import json, pathlib, sys
+ka, pid, sid = sys.argv[1:4]
+p = pathlib.Path(ka, "profiles.json")
+raw = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
+profs = raw.get("profiles") if isinstance(raw.get("profiles"), dict) else {}
+cur = dict(profs.get(pid) or {"id": pid})
+cur["id"] = pid
+compat = {}
+for k, v in profs.items():
+    if not isinstance(v, dict) or not str(v.get("deploy_script") or "").strip():
+        continue
+    cs = v.get("compatible_specs")
+    comp = [str(x).strip().lower() for x in cs if str(x).strip()] if isinstance(cs, list) else ([x.strip().lower() for x in cs.split(",") if x.strip()] if isinstance(cs, str) else [])
+    if not comp or sid.lower() in comp:
+        d = dict(v)
+        d["id"] = str(k).strip()
+        compat[d["id"]] = d
+print(json.dumps(cur, ensure_ascii=False))
+print(json.dumps(compat, ensure_ascii=False))
+PY
+)
+export KESTREL_PROFILE_ID="$PROFILE_ID"
+export KESTREL_SPEC_ID="$SPEC_ID"
+export KESTREL_DEPLOY_PHASE="full"
+export KESTREL_PROFILE_JSON="${_DEPLOY_ENV_JSON[0]:-{}}"
+export KESTREL_COMPATIBLE_PROFILES_JSON="${_DEPLOY_ENV_JSON[1]:-{}}"
+_EXTRA_DEPLOY_ARGS=()
+if grep -q "KESTREL_SUPPORTS_DEPLOY_PHASES" "$DEPLOY_PY" 2>/dev/null; then
+  _EXTRA_DEPLOY_ARGS=(--profile "$PROFILE_ID" --phase full)
+fi
+if "$VENV_PY" "$DEPLOY_PY" "$RUNTIME_NAME" --account "$ACCT" --slot "$SLOT" --spec-label "$SPEC_LABEL" --local-port "$LOCAL_PORT" --log-file "$LOG" "${_EXTRA_DEPLOY_ARGS[@]}"; then
   update_task_json "$SLOT" "online" "$RUNTIME_NAME"
   log "deployment completed and verified; sniper exiting cleanly (keepalive held by ${KEEPALIVE_UNIT})"
   exit 0

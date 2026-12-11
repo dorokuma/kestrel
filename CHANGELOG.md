@@ -4,6 +4,16 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
+### Added
+- In-place zero-teardown workload hot-swap engine (`scripts/hot_swap.py`) with three-phase `prepull` -> `cutover` -> `rollback` orchestration, per-slot non-blocking `switch.lock`, isolated `swap-<slot>` Colab MCP kernel sessions (preventing `keepalive.sh` blockage and reclaiming `jupyter-children` kernel RAM via `delete_session`), dynamic `keepalive_only` (`0` -> `18090..18099`) port upgrades, and automatic rollback that never drops `bound/<slot>`.
+- Reference `mostlygeek/llama-swap` (`v280`) multi-model router hook (`examples/llama_swap_hook.py`) generating deterministic injection-safe quoted YAML (`globalTTL: 0`, `disableKeepAlives: true`, `pins.default`) decoupled from dynamic active profile state (zero unnecessary `-watch-config` proxy reloads), guarding against direct or symlinked `tmpfs`/`ramfs` weight downloads (`realpath` + `/proc/mounts`), polling `run_id`-isolated detached downloads under Colab MCP's 300-second ceiling, managing reverse tunnels via `tunnel.pid` + `tunnel.spec`, and switching active profiles via `PUT /api/profiles/active` (`{"name": ...}`) + `GET /upstream/<model>/health` with FIFO request queuing.
+- Telegram `/switch` command and `🔄 原机换模` two-step inline menu (`sw_menu` / `sw_slot:<slot>` / `sw_go:<digest12>`, strictly within the 64-byte `callback_data` budget), non-blocking background `hot_swap.py` dispatch, live panel model/hot-swap phase badges, and coordinated `execute_slot_down` abort handling.
+
+### Changed
+- Upgraded `examples/post_boot_hook.py` and `scripts/snipe.sh` to support `--profile`, `--phase`, `KESTREL_SUPPORTS_DEPLOY_PHASES`, and exported `KESTREL_PROFILE_JSON` / `KESTREL_COMPATIBLE_PROFILES_JSON` metadata on initial runtime provisioning.
+
 ## [0.1.1] - 2026-12-11
 
 ### Added

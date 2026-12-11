@@ -230,20 +230,21 @@ class TimelineAndNoiseTest(unittest.TestCase):
     def test_hw_button_added_to_panel_row3(self) -> None:
         panel_markup = tg_bot.build_panel_markup({})
         rows = panel_markup["inline_keyboard"]
-        self.assertEqual(len(rows), 4)
+        self.assertEqual(len(rows), 5)
         self.assertEqual([b["callback_data"] for b in rows[0]], ["launch_menu", "down_menu"])
         self.assertEqual([b["callback_data"] for b in rows[1]], ["refresh", "hw"])
         self.assertEqual(rows[1][1]["text"], "📊 硬件占用 (多卡)")
         self.assertEqual([b["callback_data"] for b in rows[2]], ["logs", "specs"])
         self.assertEqual([b["callback_data"] for b in rows[3]], ["accounts", "profiles"])
         self.assertEqual(rows[3][0]["text"], "👤 默认账号：Pro")
+        self.assertEqual([b["callback_data"] for b in rows[4]], ["sw_menu"])
 
         hw_markup = tg_bot.build_hw_markup()
         hw_texts = [btn["text"] for row in hw_markup["inline_keyboard"] for btn in row]
         self.assertEqual(hw_texts, ["🔄 刷新硬件", "↩️ 返回控制台"])
 
         cmd_names = [c["command"] for c in tg_bot.BOT_COMMANDS]
-        for expected_cmd in ("hw", "account", "race", "spec", "down"):
+        for expected_cmd in ("hw", "account", "race", "spec", "switch", "down"):
             self.assertIn(expected_cmd, cmd_names)
 
     def test_build_hw_text_renders_html_card(self) -> None:
@@ -836,6 +837,8 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
             {"slot": "pro-slot-01", "tier": "Pro", "spec_short": "L4", "local_port": 18090, "state": "online"},
             {"slot": "ultra-slot-04", "tier": "Ultra", "spec_short": "A100-80G", "local_port": 0, "state": "sniping"},
         ]
+        max_slot = "s" * 29 + "-01"
+        max_prof = "p" * 32
         markups = [
             tg_bot.build_panel_markup(prof),
             tg_bot.build_launch_menu_markup(prof),
@@ -847,6 +850,8 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
             tg_bot.build_down_menu_markup(sample_slots),
             tg_bot.build_slot_down_confirm_markup("ultra-slot-04"),
             tg_bot.build_accounts_markup(accts, "primary_pro"),
+            tg_bot.build_swap_slots_markup([*sample_slots, {"slot": max_slot, "tier": "Pro", "spec_short": "L4", "local_port": 18090, "state": "online"}]),
+            tg_bot.build_swap_profiles_markup(max_slot, {max_prof: {"name": "Max-Len-Profile"}}, current_profile_id=max_prof, multi_slot=True),
         ]
         for mk in markups:
             for row in mk["inline_keyboard"]:
@@ -1883,7 +1888,9 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             ["bash", os.path.join(_REPO_ROOT, "scripts", "snipe.sh"), "--help"],
             ["bash", os.path.join(_REPO_ROOT, "scripts", "release-check.sh"), "--help"],
             [sys.executable, os.path.join(_REPO_ROOT, "scripts", "tg_bot.py"), "--help"],
+            [sys.executable, os.path.join(_REPO_ROOT, "scripts", "hot_swap.py"), "--help"],
             [sys.executable, os.path.join(_REPO_ROOT, "examples", "post_boot_hook.py"), "--help"],
+            [sys.executable, os.path.join(_REPO_ROOT, "examples", "llama_swap_hook.py"), "--help"],
             [sys.executable, os.path.join(_REPO_ROOT, "bin", "colab_mcp.py"), "--help"],
             [sys.executable, os.path.join(_REPO_ROOT, "bin", "colab_token.py"), "--help"],
         ]
@@ -3121,6 +3128,719 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             ):
                 ok_panel = tg_bot.build_panel_text(prof_deg)
                 self.assertIn("保活正常", ok_panel)
+
+    def test_hot_swap_three_phase_prepull_cutover_rollback_and_keepalive_port_upgrade(self) -> None:
+        import http.server
+        import socketserver
+        import subprocess as sp
+        import threading
+        import time
+        import hot_swap
+
+        probed_paths: list[str] = []
+
+        class _HealthHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                probed_paths.append(self.path)
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"status":"ok"}')
+
+            def log_message(self, *_a: object) -> None:
+                return
+
+        with socketserver.TCPServer(("127.0.0.1", 0), _HealthHandler) as httpd:
+            ep_port = int(httpd.server_address[1])
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            try:
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01", "state/pro-slot-02"):
+                        os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+                    # Script outside ka_dir and _REPO_ROOT must be rejected by realpath confinement
+                    with tempfile.NamedTemporaryFile("w", suffix=".py", delete=False) as ext_f:
+                        ext_f.write("#!/usr/bin/env python3\n")
+                        ext_path = ext_f.name
+                    try:
+                        self.assertEqual(hot_swap._resolve_script_path(tmpdir, ext_path), "")
+                        self.assertEqual(hot_swap._resolve_script_path(tmpdir, "../../" + os.path.basename(ext_path)), "")
+                    finally:
+                        os.unlink(ext_path)
+
+                    phase_log = os.path.join(tmpdir, "phases.jsonl")
+                    hook_py = os.path.join(tmpdir, "phase_hook.py")
+                    pathlib.Path(hook_py).write_text(
+                        "#!/usr/bin/env python3\n"
+                        "# KESTREL_SUPPORTS_DEPLOY_PHASES = 1\n"
+                        "import json, os, sys\n"
+                        "phase = os.environ.get('KESTREL_DEPLOY_PHASE', '')\n"
+                        "pid = os.environ.get('KESTREL_PROFILE_ID', '')\n"
+                        "rec = {'phase': phase, 'pid': pid, 'sid': os.environ.get('KESTREL_MCP_SESSION_ID', ''), 'argv': sys.argv[1:]}\n"
+                        f"with open({phase_log!r}, 'a', encoding='utf-8') as f: f.write(json.dumps(rec) + '\\n')\n"
+                        "if pid == 'model-bad-prepull' and phase == 'prepull': sys.exit(11)\n"
+                        "if pid == 'model-bad-cutover' and phase == 'cutover': sys.exit(12)\n"
+                        "sys.exit(0)\n",
+                        encoding="utf-8",
+                    )
+                    os.chmod(hook_py, 0o755)
+                    cfg = {
+                        "default": "keepalive-only",
+                        "default_account": "primary_pro",
+                        "default_spec": "l4",
+                        "port_pool": [ep_port],
+                        "accounts": {
+                            "primary_pro": {"tier": "Pro", "slot_prefix": "pro-slot", "slot": "pro-slot-01", "quota_project": "proj-1", "max_slots": 4}
+                        },
+                        "profiles": {
+                            "keepalive-only": {"name": "Keepalive", "deploy_script": ""},
+                            "model-alpha": {
+                                "name": "Alpha-LLM",
+                                "short_name": "Alpha",
+                                "local_port": ep_port,
+                                "deploy_script": "phase_hook.py",
+                                "compatible_specs": ["l4"],
+                                "llama_swap": {"model_id": "alpha-v1", "cmd": "llama-server -m /content/a.gguf"},
+                            },
+                            "model-bad-prepull": {"name": "BadPre", "local_port": ep_port, "deploy_script": "phase_hook.py", "compatible_specs": ["l4"]},
+                            "model-bad-cutover": {"name": "BadCut", "local_port": ep_port, "deploy_script": "phase_hook.py", "compatible_specs": ["l4"]},
+                        },
+                    }
+                    pathlib.Path(tmpdir, "profiles.json").write_text(json.dumps(cfg), encoding="utf-8")
+                    ka_sess_f = pathlib.Path(tmpdir, "state", "pro-slot-01", "mcp_session")
+                    ka_sess_f.write_text("runtimes/rt-keep-01/sessions/pro-slot-01\n", encoding="utf-8")
+                    for sl, rt in (("pro-slot-01", "runtimes/rt-keep-01"), ("pro-slot-02", "runtimes/rt-keep-02")):
+                        pathlib.Path(tmpdir, "want", sl).write_text("", encoding="utf-8")
+                        pathlib.Path(tmpdir, "bound", sl).write_text(rt + "\n", encoding="utf-8")
+                        pathlib.Path(tmpdir, "state", "tasks", f"{sl}.json").write_text(
+                            json.dumps({"slot": sl, "profile_id": "keepalive-only", "account": "primary_pro", "tier": "Pro", "spec_id": "l4", "spec_label": "L4", "deploy_mode": "keepalive_only", "local_port": 0, "status": "online", "runtime_name": rt}),
+                            encoding="utf-8",
+                        )
+
+                    fake_mcp = mock.Mock()
+                    fake_mcp.call.return_value = {"sessions": []}
+                    fake_mcp.call_reattaching.return_value = {"stdout": "KEEPALIVE_ROLLBACK_CLEAN_OK\n"}
+                    with (
+                        mock.patch.object(hot_swap, "_load_colab_mcp", return_value=fake_mcp),
+                        mock.patch.object(hot_swap, "_get_listening_tcp_ports", return_value=set()),
+                    ):
+                        # 1) Pure-keepalive (port 0) upgrades in place to model-alpha and probes /upstream/alpha-v1/health
+                        rc1 = hot_swap.main(["--slot", "pro-slot-01", "--profile", "model-alpha", "--ka-dir", tmpdir])
+                        self.assertEqual(rc1, hot_swap.EXIT_OK)
+                        self.assertIn("/upstream/alpha-v1/health", probed_paths)
+                        t1 = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+                        self.assertEqual((t1["profile_id"], t1["deploy_mode"], t1["local_port"], t1["status"]), ("model-alpha", "deploy", ep_port, "online"))
+                        self.assertEqual(ka_sess_f.read_text(encoding="utf-8").strip(), "runtimes/rt-keep-01/sessions/pro-slot-01")
+                        fake_mcp.call.assert_called_with("delete_session", {"name": "runtimes/rt-keep-01/sessions/swap-pro-slot-01"})
+
+                        # 1b) Idempotent same-profile call without --force short-circuits with 0 extra hook invocations
+                        cnt_before = len(pathlib.Path(phase_log).read_text(encoding="utf-8").splitlines())
+                        self.assertEqual(hot_swap.main(["--slot", "pro-slot-01", "--profile", "model-alpha", "--ka-dir", tmpdir]), hot_swap.EXIT_OK)
+                        self.assertEqual(len(pathlib.Path(phase_log).read_text(encoding="utf-8").splitlines()), cnt_before)
+
+                        # 2) Prepull failure leaves model-alpha online; if slot was stopped concurrently, returns EXIT_SLOT_ABORTED
+                        rc2 = hot_swap.main(["--slot", "pro-slot-01", "--profile", "model-bad-prepull", "--ka-dir", tmpdir])
+                        self.assertEqual(rc2, hot_swap.EXIT_PREPULL_FAILED)
+                        t2 = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+                        self.assertEqual((t2["profile_id"], t2["status"], t2["local_port"]), ("model-alpha", "online", ep_port))
+
+                        orig_invoke = hot_swap._invoke_hook_phase
+
+                        def _stop_mid_prepull(*a: object, **kw: object) -> int:
+                            os.unlink(os.path.join(tmpdir, "want", "pro-slot-01"))
+                            return 11
+
+                        with mock.patch.object(hot_swap, "_invoke_hook_phase", side_effect=_stop_mid_prepull):
+                            rc_aborted = hot_swap.main(["--slot", "pro-slot-01", "--profile", "model-bad-prepull", "--ka-dir", tmpdir])
+                        self.assertEqual(rc_aborted, hot_swap.EXIT_SLOT_ABORTED)
+                        pathlib.Path(tmpdir, "want", "pro-slot-01").write_text("", encoding="utf-8")
+                        _ = orig_invoke
+
+                        # 3) Cutover failure automatically rolls back to model-alpha and preserves bound runtime
+                        rc3 = hot_swap.main(["--slot", "pro-slot-01", "--profile", "model-bad-cutover", "--ka-dir", tmpdir])
+                        self.assertEqual(rc3, hot_swap.EXIT_CUTOVER_FAILED)
+                        t3 = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+                        self.assertEqual((t3["profile_id"], t3["status"]), ("model-alpha", "online"))
+                        self.assertIn("hot_swap_rolled_back:model-bad-cutover", t3["last_error"])
+                        self.assertEqual(pathlib.Path(tmpdir, "bound", "pro-slot-01").read_text(encoding="utf-8").strip(), "runtimes/rt-keep-01")
+
+                        # 4) Pure-keepalive pro-slot-02 (0 -> relay_port) cutover failure cleans remote + host relay listener & resets port=0
+                        relay_holder = sp.Popen(
+                            [
+                                sys.executable,
+                                "-c",
+                                "import socket, sys, time\n"
+                                "kestrel_test_relay = sys.argv[1]\n"
+                                "s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+                                "s.bind(('127.0.0.1', 0)); s.listen(1)\n"
+                                "sys.stdout.write(str(s.getsockname()[1]) + '\\n'); sys.stdout.flush()\n"
+                                "time.sleep(20)\n",
+                                "kestrel_test_relay_placeholder",
+                            ],
+                            stdout=sp.PIPE,
+                            stderr=sp.DEVNULL,
+                            text=True,
+                        )
+                        try:
+                            assert relay_holder.stdout is not None
+                            alloc_p = int(relay_holder.stdout.readline().strip())
+                            relay_holder.stdout.close()
+                            # Re-spawn binding exact alloc_p with port in argv so _is_relay_or_forwarder_pid matches cmdline
+                            relay_holder.terminate()
+                            relay_holder.wait(timeout=3)
+                            relay_holder = sp.Popen(
+                                [
+                                    sys.executable,
+                                    "-c",
+                                    "import socket, sys, time\n"
+                                    "s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n"
+                                    "s.bind(('127.0.0.1', int(sys.argv[2]))); s.listen(1)\n"
+                                    "sys.stdout.write('READY\\n'); sys.stdout.flush()\n"
+                                    "time.sleep(20)\n",
+                                    "kestrel_test_relay",
+                                    str(alloc_p),
+                                ],
+                                stdout=sp.PIPE,
+                                stderr=sp.DEVNULL,
+                                text=True,
+                            )
+                            assert relay_holder.stdout is not None
+                            self.assertEqual(relay_holder.stdout.readline().strip(), "READY")
+                            relay_holder.stdout.close()
+
+                            cfg["port_pool"] = [ep_port, alloc_p]
+                            pathlib.Path(tmpdir, "profiles.json").write_text(json.dumps(cfg), encoding="utf-8")
+                            fake_mcp.call_reattaching.reset_mock()
+                            rc4 = hot_swap.main(["--slot", "pro-slot-02", "--profile", "model-bad-cutover", "--ka-dir", tmpdir])
+                            self.assertEqual(rc4, hot_swap.EXIT_CUTOVER_FAILED)
+                            self.assertTrue(fake_mcp.call_reattaching.called)
+                            relay_holder.wait(timeout=3)
+                            self.assertIsNotNone(relay_holder.poll())
+                            t4 = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-02.json").read_text(encoding="utf-8"))
+                            self.assertEqual((t4["deploy_mode"], t4["local_port"], t4["status"]), ("keepalive_only", 0, "online"))
+                            self.assertTrue(os.path.isfile(os.path.join(tmpdir, "bound", "pro-slot-02")))
+                        finally:
+                            if relay_holder.poll() is None:
+                                relay_holder.kill()
+                                relay_holder.wait(timeout=3)
+
+                    recs = [json.loads(ln) for ln in pathlib.Path(phase_log).read_text(encoding="utf-8").splitlines()]
+                    self.assertTrue(all(r["sid"].startswith("swap-pro-slot-0") for r in recs))
+                    self.assertIn(("rollback", "model-alpha"), [(r["phase"], r["pid"]) for r in recs])
+            finally:
+                httpd.shutdown()
+
+    def test_hot_swap_slot_lock_mutex_and_midflight_slot_down_abort(self) -> None:
+        import fcntl
+        import signal
+        import subprocess as sp
+        import time
+        import hot_swap
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            ready_flag = os.path.join(tmpdir, "prepull_entered")
+            hook_pid_f = os.path.join(tmpdir, "child_hook.pid")
+            slow_hook = os.path.join(tmpdir, "slow_hook.py")
+            pathlib.Path(slow_hook).write_text(
+                "#!/usr/bin/env python3\n"
+                "# KESTREL_SUPPORTS_DEPLOY_PHASES = 1\n"
+                "import os, pathlib, sys, time\n"
+                f"pathlib.Path({hook_pid_f!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+                f"pathlib.Path({ready_flag!r}).write_text('1', encoding='utf-8')\n"
+                "time.sleep(25)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            os.chmod(slow_hook, 0o755)
+            p_path = os.path.join(tmpdir, "profiles.json")
+            pathlib.Path(p_path).write_text(
+                json.dumps({
+                    "default": "keepalive-only",
+                    "default_account": "primary_pro",
+                    "accounts": {"primary_pro": {"tier": "Pro", "slot_prefix": "pro-slot", "slot": "pro-slot-01", "quota_project": "proj-1"}},
+                    "profiles": {"slow-model": {"name": "Slow-LLM", "short_name": "SlowLLM", "deploy_script": "slow_hook.py", "skip_local_health_check": True}},
+                }),
+                encoding="utf-8",
+            )
+            pathlib.Path(tmpdir, "want", "pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmpdir, "bound", "pro-slot-01").write_text("runtimes/rt-lock-01\n", encoding="utf-8")
+            pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").write_text(
+                json.dumps({"slot": "pro-slot-01", "profile_id": "keepalive-only", "account": "primary_pro", "tier": "Pro", "spec_id": "l4", "spec_label": "L4", "deploy_mode": "keepalive_only", "local_port": 0, "status": "online", "runtime_name": "runtimes/rt-lock-01"}),
+                encoding="utf-8",
+            )
+
+            # 1) Held switch.lock rejects concurrent swap with EXIT_LOCK_BUSY (73)
+            lock_f = os.path.join(tmpdir, "state", "pro-slot-01", "switch.lock")
+            with open(lock_f, "a+", encoding="utf-8") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                rc_busy = hot_swap.main(["--slot", "pro-slot-01", "--profile", "slow-model", "--ka-dir", tmpdir])
+                self.assertEqual(rc_busy, hot_swap.EXIT_LOCK_BUSY)
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+            # 1b) Direct SIGTERM to foreground hot_swap.py triggers finally cleanup & kills child hook process group
+            sig_proc = sp.Popen(
+                [sys.executable, os.path.join(_REPO_ROOT, "scripts", "hot_swap.py"), "--slot", "pro-slot-01", "--profile", "slow-model", "--ka-dir", tmpdir],
+                start_new_session=True,
+                stdin=sp.DEVNULL,
+                stdout=sp.DEVNULL,
+                stderr=sp.DEVNULL,
+            )
+            try:
+                for _ in range(60):
+                    if os.path.isfile(ready_flag):
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(os.path.isfile(ready_flag))
+                child_pid = int(pathlib.Path(hook_pid_f).read_text(encoding="utf-8").strip())
+                os.kill(sig_proc.pid, signal.SIGTERM)
+                sig_proc.wait(timeout=5)
+                self.assertFalse(os.path.exists(os.path.join(tmpdir, "state", "pro-slot-01", "switch.pid")))
+                self.assertFalse(os.path.exists(os.path.join(tmpdir, "state", "pro-slot-01", "switch_state.json")))
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+            finally:
+                if sig_proc.poll() is None:
+                    sig_proc.kill()
+                    sig_proc.wait(timeout=5)
+            os.unlink(ready_flag)
+            os.unlink(hook_pid_f)
+
+            # 2) In-flight hot_swap shows live panel phase badge & gets cleanly terminated by execute_slot_down
+            proc = sp.Popen(
+                [sys.executable, os.path.join(_REPO_ROOT, "scripts", "hot_swap.py"), "--slot", "pro-slot-01", "--profile", "slow-model", "--ka-dir", tmpdir],
+                start_new_session=True,
+                stdin=sp.DEVNULL,
+                stdout=sp.DEVNULL,
+                stderr=sp.DEVNULL,
+            )
+            try:
+                for _ in range(60):
+                    if os.path.isfile(ready_flag):
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(os.path.isfile(ready_flag))
+                self.assertFalse(tg_bot._is_verified_slot_hot_swap_pid(proc.pid, "pro-slot"))
+                self.assertTrue(tg_bot._is_verified_slot_hot_swap_pid(proc.pid, "pro-slot-01"))
+                fake_mcp_sh = os.path.join(tmpdir, "fake_mcp_acct.sh")
+                pathlib.Path(fake_mcp_sh).write_text('#!/bin/bash\necho "{}"\nexit 0\n', encoding="utf-8")
+                os.chmod(fake_mcp_sh, 0o755)
+                with (
+                    mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                    mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                    mock.patch.object(tg_bot, "MCP_ACCT", fake_mcp_sh),
+                    mock.patch.object(tg_bot, "systemctl_is_active", return_value="active"),
+                    mock.patch.object(tg_bot, "_stop_systemd_unit", return_value=""),
+                    mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+                    mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "80.0", "rate": "2.0/hr"}),
+                ):
+                    _, prof, _ = tg_bot.get_active_profile()
+                    panel_mid = tg_bot.build_panel_text(prof)
+                    self.assertIn("🔄 热切 → SlowLLM · 预拉取中", panel_mid)
+                    _, _, warns = tg_bot.execute_slot_down("pro-slot-01", profile=prof)
+                    self.assertEqual(warns, [])
+                proc.wait(timeout=5)
+                td_after = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+                self.assertEqual(td_after["status"], "stopped")
+                self.assertFalse(os.path.exists(os.path.join(tmpdir, "bound", "pro-slot-01")))
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+
+    def _verify_remote_sandbox_prepull_and_cutover(
+        self, llama_swap_hook: object, sample_mounts: str, yaml_txt: str, port: int, set_watched_cfg: object
+    ) -> None:
+        import hashlib
+        import subprocess as sp
+        import time
+
+        hook = llama_swap_hook  # type: ignore[assignment]
+        bind_watch = set_watched_cfg  # type: ignore[assignment]
+        with tempfile.TemporaryDirectory() as sdir:
+            shm_link = os.path.join(sdir, "sneaky_shm")
+            os.symlink("/dev/shm", shm_link)
+            with self.assertRaisesRegex(ValueError, "tmpfs"):
+                hook.validate_weight_storage_target(os.path.join(shm_link, "m.gguf"), sample_mounts, 50 * 1024**3)
+
+            # Remote prepull code rejects symlinked tmpfs in a real python3 -c subprocess
+            bad_code = hook._build_remote_prepull_start_code(
+                "pro-slot-01",
+                [{"path": os.path.join(shm_link, "w.gguf"), "url": "file:///dev/null"}],
+                "",
+                0.0,
+                run_id="bad1",
+                work_dir=sdir,
+                mounts_override=sample_mounts,
+            )
+            compile(bad_code, "<remote:bad_prepull>", "exec")
+            bad_res = sp.run([sys.executable, "-c", bad_code], capture_output=True, text=True)
+            self.assertNotEqual(bad_res.returncode, 0)
+            self.assertIn("tmpfs", bad_res.stderr)
+
+            # Adversarial quotes/newlines/hashes in weights & prepull_cmd compile and execute cleanly
+            src_w = os.path.join(sdir, "src.bin")
+            payload_b = b"gguf-test-weights"
+            pathlib.Path(src_w).write_bytes(payload_b)
+            dst_w = os.path.join(sdir, "models", "qwen'quote\"ok.gguf")
+            marker_f = os.path.join(sdir, "cmd_ran.txt")
+            start_code = hook._build_remote_prepull_start_code(
+                "pro-slot-01",
+                [{"path": dst_w, "url": f"file://{src_w}", "sha256": hashlib.sha256(payload_b).hexdigest()}],
+                f"printf 'ok:#1' > {marker_f!r}",
+                0.001,
+                run_id="ok1",
+                work_dir=sdir,
+                mounts_override=sample_mounts,
+            )
+            compile(start_code, "<remote:prepull_start>", "exec")
+            init_proc = sp.run([sys.executable, "-c", start_code], capture_output=True, text=True, check=True)
+            st_path = hook._extract_prepull_status_path(init_proc.stdout)
+            self.assertTrue(st_path.endswith("_ok1.json"))
+            poll_code = hook._build_remote_prepull_poll_code(st_path)
+            compile(poll_code, "<remote:prepull_poll>", "exec")
+            for _ in range(40):
+                p_out = sp.run([sys.executable, "-c", poll_code], capture_output=True, text=True, check=True).stdout.strip()
+                st_obj = json.loads(p_out.splitlines()[-1])
+                if st_obj.get("state") == "done":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(st_obj.get("state"), "done")
+            self.assertEqual(pathlib.Path(dst_w).read_bytes(), payload_b)
+            self.assertEqual(pathlib.Path(marker_f).read_text(encoding="utf-8"), "ok:#1")
+
+            # Simulate an already-running process with '-listen 127.0.0.1:<port>' in cmdline; tunnel_cmd MUST still launch
+            listen_addr = f"127.0.0.1:{port}"
+            fake_swap_bin = os.path.join(sdir, "llama-swap")
+            pathlib.Path(fake_swap_bin).write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            os.chmod(fake_swap_bin, 0o755)
+            bind_watch(os.path.join(sdir, "config.yaml"))
+            decoy = sp.Popen(
+                [sys.executable, "-c", "import time; time.sleep(20)", "llama-swap", "-listen", listen_addr],
+                stdin=sp.DEVNULL,
+                stdout=sp.DEVNULL,
+                stderr=sp.DEVNULL,
+            )
+            tun_marker = os.path.join(sdir, "tunnel_started.txt")
+            cut_code = hook._build_remote_cutover_code(
+                yaml_txt,
+                "p-coder",
+                "qwen-coder",
+                False,
+                f"{sys.executable} -c \"import pathlib, time; pathlib.Path({tun_marker!r}).write_text('up', encoding='utf-8'); time.sleep(20)\"",
+                root_dir=sdir,
+                listen_addr=listen_addr,
+            )
+            compile(cut_code, "<remote:cutover>", "exec")
+            try:
+                c_res = sp.run(
+                    [sys.executable, "-c", cut_code],
+                    env=dict(os.environ, LLAMA_SWAP_BIN=fake_swap_bin),
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+                self.assertIn("LLAMA_SWAP_READY:p-coder:qwen-coder", c_res.stdout)
+                for _ in range(40):
+                    if os.path.isfile(tun_marker):
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(os.path.isfile(tun_marker))
+                tpid = int(pathlib.Path(sdir, "tunnel.pid").read_text(encoding="utf-8").strip())
+                self.assertNotEqual(tpid, decoy.pid)
+                os.kill(tpid, 9)
+                try:
+                    os.waitpid(tpid, 0)
+                except ChildProcessError:
+                    pass
+            finally:
+                decoy.kill()
+                decoy.wait(timeout=3)
+
+    def test_llama_swap_hook_yaml_injection_tmpfs_guard_and_queued_http_switch(self) -> None:
+        import http.server
+        import socketserver
+        import threading
+        import time
+        import llama_swap_hook
+
+        sample_mounts = (
+            "overlay / overlay rw,relatime 0 0\n"
+            "tmpfs /dev/shm tmpfs rw,nosuid,nodev 0 0\n"
+            "tmpfs /run tmpfs rw,nosuid,nodev,mode=755 0 0\n"
+            "tmpfs /mnt/ram\\040disk tmpfs rw 0 0\n"
+        )
+        with self.assertRaisesRegex(ValueError, "tmpfs"):
+            llama_swap_hook.validate_weight_storage_target("/dev/shm/weights.gguf", sample_mounts, 50 * 1024**3)
+        with self.assertRaisesRegex(ValueError, "tmpfs"):
+            llama_swap_hook.validate_weight_storage_target("/mnt/ram disk/weights.gguf", sample_mounts, 50 * 1024**3)
+        if os.path.islink("/var/run"):
+            with self.assertRaisesRegex(ValueError, "tmpfs"):
+                llama_swap_hook.validate_weight_storage_target("/var/run/weights.gguf", sample_mounts, 50 * 1024**3)
+        with self.assertRaisesRegex(ValueError, "insufficient disk space"):
+            llama_swap_hook.validate_weight_storage_target("/content/models/w.gguf", sample_mounts, 2 * 1024**3, 10 * 1024**3)
+        self.assertNotIn("hf_sampleval12345", llama_swap_hook.redact_secrets("Authorization: Bearer hf_sampleval12345 https://u:p@h/m?auth=abc"))
+        self.assertEqual(llama_swap_hook.DEFAULT_LLAMA_SWAP_URL, llama_swap_hook._resolve_llama_swap_download_url())
+        self.assertEqual(llama_swap_hook.main(["runtimes/rt-1", "--slot", "../bad", "--profile", "p-coder"]), 2)
+        self.assertEqual(llama_swap_hook.main(["runtimes/rt-1", "--local-port", "1022", "--profile", "p-coder"]), 2)
+
+        profs = {
+            "p-coder": {
+                "llama_swap": {
+                    "model_id": "qwen-coder",
+                    "cmd": '/content/llama-server --host 127.0.0.1 --port ${PORT} --prompt "hi: #inject\npwn: 1"',
+                    "aliases": ["coder:v1"],
+                    "env": ["FLAG=a:b#c"],
+                }
+            },
+            "p-reason": {
+                "llama_swap": {
+                    "model_id": "r1-reason",
+                    "cmd": "/content/llama-server --host 127.0.0.1 --port ${PORT} -m /content/r1.gguf",
+                }
+            },
+            "p-bad": {
+                "llama_swap": {
+                    "model_id": "broken-model",
+                    "cmd": "/content/llama-server --host 127.0.0.1 --port ${PORT} -m /content/bad.gguf",
+                }
+            },
+        }
+        yaml_coder, act_mid = llama_swap_hook.generate_llama_swap_config("p-coder", profs)
+        yaml_reason, reason_mid = llama_swap_hook.generate_llama_swap_config("p-reason", profs)
+        yaml_bad, _ = llama_swap_hook.generate_llama_swap_config("p-bad", profs)
+        self.assertEqual((act_mid, reason_mid), ("qwen-coder", "r1-reason"))
+        self.assertEqual(yaml_coder, yaml_reason)
+        self.assertEqual(yaml_reason, yaml_bad)
+        self.assertNotIn("on_startup", yaml_coder)
+        self.assertNotIn("\npwn: 1", yaml_coder)
+        self.assertIn("\\npwn: 1", yaml_coder)
+
+        swap_calls: list[tuple[str, str]] = []
+        state_lock = threading.Lock()
+        swap_state: dict[str, object] = {"active": None, "profiles": set(), "watch_path": "", "paused": False}
+        watch_sig: dict[str, tuple[int, int]] = {"last": (0, 0)}
+        stop_watch = threading.Event()
+
+        def _set_watched_cfg(path: str) -> None:
+            with state_lock:
+                swap_state["watch_path"] = path
+                if os.path.isfile(path):
+                    st = os.stat(path)
+                    watch_sig["last"] = (st.st_ino, st.st_mtime_ns)
+                    txt = pathlib.Path(path).read_text(encoding="utf-8")
+                    swap_state["profiles"] = set(llama_swap_hook._parse_yaml_sections(txt)[1].keys())
+                else:
+                    watch_sig["last"] = (0, 0)
+                    swap_state["profiles"] = set()
+                swap_state["active"] = None
+
+        def _async_watch_loop() -> None:
+            while not stop_watch.is_set():
+                time.sleep(0.02)
+                with state_lock:
+                    wp = str(swap_state["watch_path"])
+                    paused = bool(swap_state["paused"])
+                if paused or not wp or not os.path.isfile(wp):
+                    continue
+                try:
+                    st = os.stat(wp)
+                    cur_sig = (st.st_ino, st.st_mtime_ns)
+                    if cur_sig == watch_sig["last"]:
+                        continue
+                    watch_sig["last"] = cur_sig
+                    snap_txt = pathlib.Path(wp).read_text(encoding="utf-8")
+                except OSError:
+                    continue
+                # Simulate llama-swap -watch-config 0.25s async debounce + ProxyManager rebuild resetting active=None
+                time.sleep(0.25)
+                new_pids = set(llama_swap_hook._parse_yaml_sections(snap_txt)[1].keys())
+                with state_lock:
+                    swap_state["profiles"] = new_pids
+                    swap_state["active"] = None
+
+        threading.Thread(target=_async_watch_loop, daemon=True).start()
+
+        class _MockLlamaSwap(http.server.BaseHTTPRequestHandler):
+            def do_PUT(self) -> None:
+                ln = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(ln).decode("utf-8"))
+                if "name" not in body:
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"missing name field"}')
+                    return
+                pname = str(body["name"])
+                swap_calls.append(("PUT", f"{self.path}:{pname}"))
+                with state_lock:
+                    ok_p = pname in swap_state["profiles"]  # type: ignore[operator]
+                    if ok_p:
+                        swap_state["active"] = pname
+                self.send_response(200 if ok_p else 404)
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+            def do_GET(self) -> None:
+                swap_calls.append(("GET", self.path))
+                if self.path == "/running":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b'{"running":[]}')
+                    return
+                if self.path == "/api/profiles":
+                    with state_lock:
+                        payload = {"active": swap_state["active"], "profiles": sorted(swap_state["profiles"])}  # type: ignore[arg-type]
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps(payload).encode("utf-8"))
+                    return
+                code = 503 if "broken-model" in self.path else 200
+                self.send_response(code)
+                self.end_headers()
+                self.wfile.write(b'{"status":"ok"}')
+
+            def log_message(self, *_a: object) -> None:
+                return
+
+        with socketserver.TCPServer(("127.0.0.1", 0), _MockLlamaSwap) as httpd:
+            port = int(httpd.server_address[1])
+            threading.Thread(target=httpd.serve_forever, daemon=True).start()
+            try:
+                base_u = f"http://127.0.0.1:{port}"
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    cfg_p = os.path.join(tmpdir, "config.yaml")
+                    pathlib.Path(cfg_p).write_text("# bootstrap-v0\n", encoding="utf-8")
+                    _set_watched_cfg(cfg_p)
+
+                    # Round A: initial write waits for 0.25s async reload then activates p-coder
+                    llama_swap_hook.switch_local_llama_swap(base_u, cfg_p, yaml_coder, "p-coder", "qwen-coder", timeout=5.0)
+                    self.assertEqual(pathlib.Path(f"{cfg_p}.prev").read_text(encoding="utf-8"), "# bootstrap-v0\n")
+                    inode_a = os.stat(cfg_p).st_ino
+
+                    # Round A -> B: unchanged static routing table MUST NOT rewrite config.yaml
+                    llama_swap_hook.switch_local_llama_swap(base_u, cfg_p, yaml_reason, "p-reason", "r1-reason", timeout=5.0)
+                    self.assertEqual(os.stat(cfg_p).st_ino, inode_a)
+                    self.assertIn(("PUT", "/api/profiles/active:p-reason"), swap_calls)
+
+                    # Parameter edit on existing profile (same profile ID set!) MUST arm & wait past 0.25s async reset to None
+                    with state_lock:
+                        swap_state["active"] = None
+                    profs_tuned = json.loads(json.dumps(profs))
+                    profs_tuned["p-coder"]["llama_swap"]["cmd"] += " --ctx-size 16384"
+                    yaml_tuned, _ = llama_swap_hook.generate_llama_swap_config("p-coder", profs_tuned)
+                    llama_swap_hook.switch_local_llama_swap(base_u, cfg_p, yaml_tuned, "p-coder", "qwen-coder", timeout=5.0)
+                    time.sleep(0.35)
+                    st_chk, body_chk = llama_swap_hook._http_call(f"{base_u}/api/profiles", method="GET", timeout=2.0)
+                    self.assertEqual((st_chk, json.loads(body_chk)["active"]), (200, "p-coder"))
+
+                    # Legacy {"profile": ...} returns HTTP 400; unknown profile returns HTTP 404 RuntimeError
+                    st_bad_body, _ = llama_swap_hook._http_call(
+                        f"{base_u}/api/profiles/active", method="PUT", json_body={"profile": "p-coder"}, timeout=5.0
+                    )
+                    self.assertEqual(st_bad_body, 400)
+                    with self.assertRaisesRegex(RuntimeError, "HTTP 404"):
+                        llama_swap_hook.switch_local_llama_swap(base_u, cfg_p, yaml_tuned, "p-nonexistent", "r1-reason", timeout=5.0)
+
+                    # Adding extra broken profile fails at upstream health -> rollback to p-reason skips disk rewrite (equiv!)
+                    profs_extra = json.loads(json.dumps(profs_tuned))
+                    profs_extra["p-extra-bad"] = {"llama_swap": {"model_id": "broken-model-2", "cmd": "llama-server -m /bad2"}}
+                    yaml_extra, _ = llama_swap_hook.generate_llama_swap_config("p-extra-bad", profs_extra)
+                    with self.assertRaises(RuntimeError):
+                        llama_swap_hook.switch_local_llama_swap(base_u, cfg_p, yaml_extra, "p-extra-bad", "broken-model-2", timeout=5.0)
+                    inode_pre_rb = os.stat(cfg_p).st_ino
+                    llama_swap_hook.switch_local_llama_swap(
+                        base_u, cfg_p, yaml_tuned, "p-reason", "r1-reason", timeout=5.0, restore_prev_backup=True
+                    )
+                    self.assertEqual(os.stat(cfg_p).st_ino, inode_pre_rb)
+                    time.sleep(0.35)
+                    _, body_rb = llama_swap_hook._http_call(f"{base_u}/api/profiles", method="GET", timeout=2.0)
+                    self.assertEqual(json.loads(body_rb)["active"], "p-reason")
+
+                    # Hung watcher raises explicit timeout RuntimeError instead of silently continuing
+                    with state_lock:
+                        swap_state["paused"] = True
+                    try:
+                        with self.assertRaisesRegex(RuntimeError, "timed out waiting for llama-swap config reload"):
+                            llama_swap_hook.switch_local_llama_swap(base_u, cfg_p, yaml_coder, "p-coder", "qwen-coder", timeout=0.6)
+                    finally:
+                        with state_lock:
+                            swap_state["paused"] = False
+
+                self._verify_remote_sandbox_prepull_and_cutover(llama_swap_hook, sample_mounts, yaml_coder, port, _set_watched_cfg)
+            finally:
+                stop_watch.set()
+                httpd.shutdown()
+
+    def test_telegram_switch_command_two_step_callbacks_and_nonblocking_dispatch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            for sub in ("want", "bound", "dead", "logs", "state/tasks"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            hook_f = os.path.join(tmpdir, "noop_hook.py")
+            pathlib.Path(hook_f).write_text("#!/usr/bin/env python3\n", encoding="utf-8")
+            os.chmod(hook_f, 0o755)
+            p_path = os.path.join(tmpdir, "profiles.json")
+            pathlib.Path(p_path).write_text(
+                json.dumps({
+                    "default": "p-coder",
+                    "default_account": "primary_pro",
+                    "accounts": {"primary_pro": {"tier": "Pro", "slot_prefix": "pro-slot", "slot": "pro-slot-01", "quota_project": "proj-1", "max_slots": 4}},
+                    "profiles": {
+                        "p-coder": {"name": "Qwen Coder", "short_name": "Qwen-Coder", "deploy_script": hook_f, "compatible_specs": ["l4"]},
+                        "p-reason": {"name": "R1 Distill", "short_name": "R1-Distill", "deploy_script": hook_f, "compatible_specs": ["l4"]},
+                        "p-h100-only": {"name": "H100 Giant", "deploy_script": hook_f, "compatible_specs": ["h100"]},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            pathlib.Path(tmpdir, "want", "pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmpdir, "bound", "pro-slot-01").write_text("runtimes/rt-sw-1\n", encoding="utf-8")
+            pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").write_text(
+                json.dumps({"slot": "pro-slot-01", "profile_id": "p-coder", "account": "primary_pro", "tier": "Pro", "spec_id": "l4", "spec_label": "L4", "deploy_mode": "deploy", "local_port": 18090, "status": "online", "runtime_name": "runtimes/rt-sw-1"}),
+                encoding="utf-8",
+            )
+            fake_proc = mock.Mock(pid=43210)
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="active"),
+                mock.patch.object(tg_bot, "check_health", return_value=(True, "ok")),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+                mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "95.0", "rate": "2.0/hr"}),
+                mock.patch.object(tg_bot.subprocess, "Popen", return_value=fake_proc) as m_popen,
+                mock.patch.object(tg_bot, "send_message") as m_send,
+                mock.patch.object(tg_bot, "edit_message_text") as m_edit,
+                mock.patch.object(tg_bot, "answer_callback_query") as m_ans,
+            ):
+                _, prof, _ = tg_bot.get_active_profile()
+                self.assertIn("[Qwen-Coder]", tg_bot.build_panel_text(prof))
+
+                # 1 bound slot: sw_menu jumps straight to compatible profile picker (h100-only hidden)
+                tg_bot.handle_callback_action({"id": "c1", "data": "sw_menu", "message": {"message_id": 11}}, "tok", "1")
+                mk1 = m_edit.call_args.kwargs["reply_markup"]
+                cbs1 = [b["callback_data"] for r in mk1["inline_keyboard"] for b in r]
+                exp_tok = tg_bot.make_swap_callback_token("pro-slot-01", "p-reason")
+                self.assertIn(exp_tok, cbs1)
+                self.assertNotIn(tg_bot.make_swap_callback_token("pro-slot-01", "p-h100-only"), cbs1)
+
+                # Clicking sw_go:<digest12> dispatches background hot_swap.py with stdin=DEVNULL and reaps via wait()
+                tg_bot.handle_callback_action({"id": "c2", "data": exp_tok, "message": {"message_id": 11}}, "tok", "1")
+                self.assertEqual(m_popen.call_count, 1)
+                self.assertEqual(m_popen.call_args.kwargs.get("stdin"), tg_bot.subprocess.DEVNULL)
+                p_cmd = m_popen.call_args.args[0]
+                self.assertIn("--slot", p_cmd)
+                self.assertIn("p-reason", p_cmd)
+                fake_proc.wait.assert_called()
+
+                # /switch <profile> with 1 bound slot dispatches directly; with 2 bound slots prompts slot selection
+                tg_bot.handle_text_action("/switch p-reason", "tok", "1")
+                self.assertEqual(m_popen.call_count, 2)
+                pathlib.Path(tmpdir, "want", "pro-slot-02").write_text("", encoding="utf-8")
+                pathlib.Path(tmpdir, "bound", "pro-slot-02").write_text("runtimes/rt-sw-2\n", encoding="utf-8")
+                tg_bot.handle_text_action("/switch p-reason", "tok", "1")
+                self.assertEqual(m_popen.call_count, 2)
+                self.assertIn("2</b> 个在线槽位", m_send.call_args.args[2])
+                tg_bot.handle_text_action("/switch pro-slot-02 p-reason", "tok", "1")
+                self.assertEqual(m_popen.call_count, 3)
+                _ = m_ans
 
 
 if __name__ == "__main__":

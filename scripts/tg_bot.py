@@ -65,6 +65,7 @@ def _resolve_default_colab_bin(ka_dir: str = KA_DIR) -> str:
 ENV_FILE = os.environ.get("TG_ENV_FILE", "").strip() or f"{KA_DIR}/.env"
 MCP_ACCT = f"{KA_DIR}/bin/mcp_acct.sh"
 SNIPE_SCRIPT = f"{KA_DIR}/scripts/snipe.sh"
+HOT_SWAP_SCRIPT = f"{KA_DIR}/scripts/hot_swap.py"
 COLAB_BIN = _resolve_default_colab_bin()
 KEEPALIVE_SERVICE = os.environ.get("KESTREL_KEEPALIVE_UNIT", "kestrel-keepalive.service").strip() or "kestrel-keepalive.service"
 SNIPER_UNIT_PREFIX = os.environ.get("KESTREL_SNIPER_UNIT_PREFIX", "kestrel-sniper@").strip() or "kestrel-sniper@"
@@ -176,6 +177,10 @@ QUOTA_CAPPED_RE = re.compile(r"\bQUOTA_CAPPED\b")
 ENTITLEMENT_ERR_RE = re.compile(r"\bENTITLEMENT_ERROR\b")
 STAGE_LABELS = {
     "starting": "正在初始化部署环境",
+    "prepull": "正在后台预拉取新模型",
+    "prepull_ok": "模型预拉取完成",
+    "cutover": "正在原机无缝切流",
+    "rollback": "切流异常，正在自动回滚",
     "download_llama": "正在准备推理引擎",
     "download_model": "正在下载模型",
     "start_llama_server": "正在启动推理服务",
@@ -184,11 +189,19 @@ STAGE_LABELS = {
     "ready": "部署就绪，等待端口健康",
 }
 TIMELINE_STAGE_MAP = {
+    "prepull": "⬇️ 后台预拉取模型权重",
+    "cutover": "🔄 原机无缝切流换模",
+    "rollback": "↩️ 自动回滚恢复原模型",
     "download_llama": "📦 准备推理引擎",
     "download_model": "⬇️ 校验 / 下载模型权重",
     "start_llama_server": "⚙️ 启动模型加载显存",
     "wait_health": "⚙️ 启动模型加载显存",
     "ready": "🚀 服务就绪（已通）",
+}
+SWAP_PHASE_LABELS = {
+    "prepull": "预拉取中",
+    "cutover": "切流中",
+    "rollback": "回滚中",
 }
 ERROR_SUMMARY_RULES = (
     ("error_llama_exited", "推理进程意外退出"),
@@ -212,6 +225,7 @@ BOT_COMMANDS = [
     {"command": "hw", "description": "并发查看全部在线槽位硬件占用"},
     {"command": "logs", "description": "查看多槽位归并运行记录与时间线"},
     {"command": "spec", "description": "查看或切换默认目标硬件卡型"},
+    {"command": "switch", "description": "不退卡原机热切在线槽位模型"},
     {"command": "account", "description": "查看或切换默认 Colab 账号"},
     {"command": "help", "description": "查看指令说明"},
 ]
@@ -2425,6 +2439,184 @@ def _read_slot_exec_alert(slot: str) -> dict | None:
     return {"fails": 0, "last_error": raw[:160]}
 
 
+def _parse_switch_state_payload(slot: str, obj: dict) -> dict | None:
+    pid = int(obj.get("pid", 0) or 0)
+    if pid <= 1 or _read_live_local_pid(f"{KA_DIR}/state/{slot}/switch.pid") != pid:
+        return None
+    phase = str(obj.get("phase", "cutover") or "cutover").strip().lower()
+    to_pid = str(obj.get("to_profile", "")).strip()
+    to_name = str(obj.get("to_name", "")).strip() or to_pid
+    return {
+        "from_profile": str(obj.get("from_profile", "")).strip(),
+        "to_profile": to_pid,
+        "to_name": to_name,
+        "phase": phase,
+        "phase_label": SWAP_PHASE_LABELS.get(phase, phase),
+        "pid": pid,
+    }
+
+
+def _read_slot_switch_state(slot: str) -> dict | None:
+    st_path = f"{KA_DIR}/state/{slot}/switch_state.json"
+    if not SAFE_ID_RE.match(slot) or not os.path.isfile(st_path):
+        return None
+    try:
+        obj = _read_json_file(st_path)
+    except Exception:
+        return None
+    return _parse_switch_state_payload(slot, obj) if isinstance(obj, dict) else None
+
+
+def _safe_load_raw_profiles_map() -> dict[str, dict]:
+    try:
+        return load_profiles_config()[1]
+    except Exception:
+        return {}
+
+
+def _resolve_profile_short_badge(prof_id: str, profiles_map: dict[str, dict], dep_mode: str) -> str:
+    if dep_mode != "deploy" or not prof_id:
+        return ""
+    entry = profiles_map.get(prof_id)
+    if isinstance(entry, dict):
+        return get_model_short_name(entry)
+    return prof_id
+
+
+def _append_dir_slot_names(cand_slots: list[str], dir_path: str, strip_json: bool = False) -> None:
+    if not os.path.isdir(dir_path):
+        return
+    for fn in sorted(os.listdir(dir_path)):
+        if strip_json:
+            if not fn.endswith(".json"):
+                continue
+            name = fn[:-5]
+        else:
+            name = fn
+        if SAFE_ID_RE.match(name) and name not in cand_slots:
+            cand_slots.append(name)
+
+
+def _collect_candidate_slot_names(accts: dict[str, dict], max_slots: int) -> list[str]:
+    cand_slots: list[str] = []
+    for aid, acfg in accts.items():
+        for s in account_slot_candidates(aid, acfg, max_slots):
+            if s not in cand_slots:
+                cand_slots.append(s)
+    _append_dir_slot_names(cand_slots, f"{KA_DIR}/want")
+    _append_dir_slot_names(cand_slots, f"{KA_DIR}/bound")
+    _append_dir_slot_names(cand_slots, f"{KA_DIR}/state/tasks", strip_json=True)
+    return cand_slots
+
+
+def _resolve_discovered_slot_account(
+    slot: str, accts: dict[str, dict], td: dict, active_flags: bool
+) -> dict | None:
+    aid = account_of_slot(slot, accts)
+    if aid in accts:
+        return accts[aid]
+    if not active_flags:
+        return None
+    return {
+        "id": aid,
+        "tier": "Custom",
+        "slot_prefix": f"{aid}-slot",
+        "slot": slot,
+        "max_slots": 4,
+        "quota_project": str(td.get("quota_project", "")),
+        "token_file": f"{KA_DIR}/accounts/{aid}/.config/colab-cli/token.json",
+    }
+
+
+def _classify_bound_slot_state(dep_mode: str, port: int, t_status: str, unit_busy: bool) -> tuple[str, bool]:
+    if dep_mode == "keepalive_only" or port <= 0:
+        return "online", False
+    health_ok = check_health(port, timeout=1.5)[0]
+    if not health_ok and (unit_busy or t_status == "deploying") and not (t_status == "online" and not unit_busy):
+        return "deploying", False
+    return "online", health_ok
+
+
+def _classify_discovered_slot_state(
+    bound_rt: str, wanted: bool, dead: bool, inflight: bool, unit_busy: bool, dep_mode: str, port: int, t_status: str
+) -> tuple[str, bool]:
+    if bound_rt and wanted and not dead:
+        return _classify_bound_slot_state(dep_mode, port, t_status, unit_busy)
+    if unit_busy or inflight:
+        return ("deploying" if (bound_rt and t_status == "deploying") else "sniping"), False
+    if dead and wanted:
+        return "dead", False
+    return (t_status if t_status in ("quota_capped", "entitlement_error", "deploy_failed") else ""), False
+
+
+def _resolve_slot_spec_and_port(
+    slot: str, td: dict, cat: dict[str, dict], profile: dict | None
+) -> tuple[str, str, str, int]:
+    fb_spec = profile.get("spec_id", DEFAULT_SPEC_ID) if isinstance(profile, dict) else DEFAULT_SPEC_ID
+    spec_id = str(td.get("spec_id") or fb_spec).lower()
+    scfg = cat.get(spec_id, {})
+    spec_short = str(td.get("spec_label") or scfg.get("short_label", "L4"))
+    sup_dep = bool(td["supports_deploy"]) if "supports_deploy" in td else profile_supports_spec_deploy(profile, spec_id)
+    dep_mode = str(td.get("deploy_mode") or ("deploy" if sup_dep else "keepalive_only"))
+    fb_port = 18090 if slot.endswith("-01") else 0
+    return spec_id, spec_short, dep_mode, (0 if dep_mode == "keepalive_only" else int(td.get("local_port") or fb_port))
+
+
+def _read_slot_liveness_flags(slot: str) -> tuple[str, bool, bool, bool, bool]:
+    bound_rt = load_bound_runtime(slot)
+    wanted = os.path.isfile(f"{KA_DIR}/want/{slot}")
+    dead = os.path.isfile(f"{KA_DIR}/dead/{slot}")
+    inflight = _has_fresh_create_inflight(slot)
+    unit_busy = systemctl_is_active(sniper_unit_for_slot(slot)) in SNIPER_BUSY_STATES
+    return bound_rt, wanted, dead, inflight, unit_busy
+
+
+def _build_discovered_slot_record(
+    slot: str,
+    accts: dict[str, dict],
+    cat: dict[str, dict],
+    profile: dict | None,
+    profiles_map: dict[str, dict],
+) -> dict | None:
+    td = read_slot_task(slot)
+    bound_rt, wanted, dead, inflight, unit_busy = _read_slot_liveness_flags(slot)
+    acfg = _resolve_discovered_slot_account(slot, accts, td, any((wanted, bound_rt, inflight, unit_busy)))
+    if acfg is None:
+        return None
+
+    aid = str(acfg["id"])
+    tier = str(acfg.get("tier") or ACCOUNT_TIER_MAP.get(aid, aid))
+    spec_id, spec_short, dep_mode, port = _resolve_slot_spec_and_port(slot, td, cat, profile)
+    state, health_ok = _classify_discovered_slot_state(
+        bound_rt, wanted, dead, inflight, unit_busy, dep_mode, port, str(td.get("status", ""))
+    )
+    if not state:
+        return None
+    prog = parse_sniper_progress(read_tail_lines(slot_log_path(slot), 30)) if state in ("sniping", "deploying") else ""
+    prof_id = str(td.get("profile_id", "")).strip()
+    return {
+        "slot": slot,
+        "account": aid,
+        "tier": tier,
+        "state": state,
+        "spec_id": spec_id,
+        "spec_short": spec_short,
+        "deploy_mode": dep_mode,
+        "local_port": port,
+        "runtime": bound_rt or str(td.get("runtime_name", "")),
+        "health_ok": health_ok,
+        "race_id": str(td.get("race_id", "")),
+        "progress": prog,
+        "profile_id": prof_id,
+        "profile_short": _resolve_profile_short_badge(prof_id, profiles_map, dep_mode),
+        "switch_state": _read_slot_switch_state(slot),
+        "exec_alert": _read_slot_exec_alert(slot) if state == "online" else None,
+        "last_error": str(td.get("last_error", "")),
+        "token_file": acfg["token_file"],
+        "quota_project": acfg["quota_project"],
+    }
+
+
 def discover_slot_states(
     profile: dict | None = None,
     all_accounts: dict[str, dict] | None = None,
@@ -2433,88 +2625,12 @@ def discover_slot_states(
     accts = all_accounts if all_accounts is not None else _safe_load_accounts(profile)
     _, cat = load_hardware_catalog() if catalog is None else (DEFAULT_SPEC_ID, catalog)
     max_slots, _ = load_pool_settings()
-    cand_slots: list[str] = []
-    for aid, acfg in accts.items():
-        for s in account_slot_candidates(aid, acfg, max_slots):
-            if s not in cand_slots:
-                cand_slots.append(s)
-    for sub in ("want", "bound"):
-        sdir = f"{KA_DIR}/{sub}"
-        if os.path.isdir(sdir):
-            for fn in sorted(os.listdir(sdir)):
-                if SAFE_ID_RE.match(fn) and fn not in cand_slots:
-                    cand_slots.append(fn)
-    tdir = f"{KA_DIR}/state/tasks"
-    if os.path.isdir(tdir):
-        for fn in sorted(os.listdir(tdir)):
-            if fn.endswith(".json") and SAFE_ID_RE.match(fn[:-5]) and fn[:-5] not in cand_slots:
-                cand_slots.append(fn[:-5])
-
+    profiles_map = _safe_load_raw_profiles_map()
     results: list[dict] = []
-    for slot in cand_slots:
-        td = read_slot_task(slot)
-        bound_rt = load_bound_runtime(slot)
-        wanted = os.path.isfile(f"{KA_DIR}/want/{slot}")
-        dead = os.path.isfile(f"{KA_DIR}/dead/{slot}")
-        inflight = _has_fresh_create_inflight(slot)
-        unit_st = systemctl_is_active(sniper_unit_for_slot(slot))
-        unit_busy = unit_st in SNIPER_BUSY_STATES
-        aid = account_of_slot(slot, accts)
-        if aid not in accts:
-            if not wanted and not bound_rt and not inflight and not unit_busy:
-                continue
-            acfg = {
-                "id": aid, "tier": "Custom", "slot_prefix": f"{aid}-slot", "slot": slot,
-                "max_slots": 4, "quota_project": str(td.get("quota_project") or ""),
-                "token_file": f"{KA_DIR}/accounts/{aid}/.config/colab-cli/token.json",
-            }
-        else:
-            acfg = accts[aid]
-        tier = str(acfg.get("tier") or ACCOUNT_TIER_MAP.get(aid, aid))
-        t_status = str(td.get("status") or "")
-        spec_id = str(td.get("spec_id") or (profile or {}).get("spec_id") or DEFAULT_SPEC_ID).lower()
-        scfg = cat.get(spec_id) or cat.get(DEFAULT_SPEC_ID) or {}
-        spec_short = str(td.get("spec_label") or scfg.get("short_label") or "L4")
-        sup_dep = bool(td["supports_deploy"]) if "supports_deploy" in td else profile_supports_spec_deploy(profile, spec_id)
-        dep_mode = str(td.get("deploy_mode") or ("deploy" if sup_dep else "keepalive_only"))
-        port = 0 if dep_mode == "keepalive_only" else int(td.get("local_port") or (18090 if slot.endswith("-01") else 0))
-        race_id = str(td.get("race_id") or "")
-
-        state = ""
-        health_ok = False
-        if bound_rt and wanted and not dead:
-            if dep_mode == "keepalive_only" or port <= 0:
-                state = "online"
-            else:
-                health_ok = check_health(port, timeout=1.5)[0]
-                if health_ok or (t_status == "online" and not unit_busy):
-                    state = "online"
-                elif unit_busy or t_status == "deploying":
-                    state = "deploying"
-                else:
-                    state = "online"
-        elif unit_busy or inflight:
-            state = "deploying" if (bound_rt and t_status == "deploying") else "sniping"
-        elif dead and wanted:
-            state = "dead"
-        elif t_status in ("quota_capped", "entitlement_error", "deploy_failed"):
-            state = t_status
-
-        if not state:
-            continue
-        prog = ""
-        if state in ("sniping", "deploying"):
-            prog = parse_sniper_progress(read_tail_lines(slot_log_path(slot), 30))
-        exec_alert = _read_slot_exec_alert(slot) if state == "online" else None
-        results.append({
-            "slot": slot, "account": aid, "tier": tier, "state": state,
-            "spec_id": spec_id, "spec_short": spec_short, "deploy_mode": dep_mode,
-            "local_port": port, "runtime": bound_rt or str(td.get("runtime_name") or ""),
-            "health_ok": health_ok, "race_id": race_id, "progress": prog,
-            "exec_alert": exec_alert,
-            "last_error": str(td.get("last_error") or ""), "token_file": acfg["token_file"],
-            "quota_project": acfg["quota_project"],
-        })
+    for slot in _collect_candidate_slot_names(accts, max_slots):
+        rec = _build_discovered_slot_record(slot, accts, cat, profile, profiles_map)
+        if rec is not None:
+            results.append(rec)
     return results
 
 
@@ -2577,26 +2693,9 @@ def collect_snapshot(profile: dict, token: str = "", chat_id: str = "") -> dict:
     }
 
 
-def render_panel_text(
-    profile: dict,
-    snap: dict,
-    progress_text: str = "",
-    token: str = "",
-    chat_id: str = "",
-    note: str = "",
-    now_str: str | None = None,
-) -> str:
-    short_name = get_model_short_name(profile)
-    spec_short = str(profile.get("spec_short") or profile.get("gpu") or "L4").strip()
-    tier = get_account_tier(profile)
-    recipe = get_short_recipe(profile)
-    slot_states: list[dict] = snap.get("slot_states") or []
-    online_slots = [s for s in slot_states if s["state"] == "online"]
-    degraded_online = [s for s in online_slots if s.get("exec_alert")]
-    busy_slots = [s for s in slot_states if s["state"] in ("sniping", "deploying")]
-    alert_slots = [s for s in slot_states if s["state"] in ("quota_capped", "entitlement_error", "deploy_failed", "dead")]
-    sniper_active = bool(busy_slots) or (snap.get("sniper_state") in SNIPER_BUSY_STATES)
-
+def _build_panel_header(
+    short_name: str, snap: dict, online_slots: list[dict], degraded_online: list[dict], busy_slots: list[dict], sniper_active: bool
+) -> tuple[str, str]:
     if online_slots or snap.get("health_ok"):
         cnt = max(len(online_slots), 1)
         if degraded_online:
@@ -2618,81 +2717,179 @@ def render_panel_text(
         ka_word = "⚠️ 心跳异常"
     else:
         ka_word = "保活正常"
-    sub_base = f"默认：{esc(tier)} · {esc(spec_short)}"
-    subtitle = f"{sub_base} · {esc(recipe)}" if recipe else sub_base
+    return title, ka_word
 
-    accts_map = snap.get("accounts") if isinstance(snap.get("accounts"), dict) else _safe_load_accounts(profile)
-    lines = [title, subtitle, "", "<b>💳 余额与计费</b>"]
-    if isinstance(snap.get("cu_by_acct"), dict):
-        cu_keys = list(accts_map.keys()) if accts_map else list(snap["cu_by_acct"].keys())
-        if cu_keys:
-            for aid in cu_keys:
-                info = snap["cu_by_acct"].get(aid, {"ok": False, "error": "unavailable"})
-                lines.append(format_cu_line(_account_display_label(aid, accts_map), info))
-        else:
-            lines.append("• ⚠️ 尚未在 <code>profiles.json</code> 配置 Colab 账号")
-    else:
-        for k_l, lbl_l in (("pro", "Pro"), ("ultra", "Ultra")):
-            if isinstance(snap.get(k_l), dict):
-                lines.append(format_cu_line(lbl_l, snap[k_l]))
 
-    lines.extend(["", f"<b>🖥️ 多槽位总览</b>（{ka_word}）"])
-    bound_rt_set: set[str] = set()
-    for s in online_slots:
-        p_lbl = f":{s['local_port']}" if s.get("local_port", 0) > 0 else "纯保活"
-        rt_short = shorten_runtime_id(s.get("runtime", ""))
-        if s.get("runtime"):
-            bound_rt_set.add(s["runtime"])
-        rt_part = f" · <code>{esc(rt_short)}</code>" if rt_short else ""
-        ea = s.get("exec_alert")
-        if isinstance(ea, dict) and ea:
-            ea_fails = int(ea.get("fails") or 0)
-            ea_err = sanitize(str(ea.get("last_error") or ""), token, chat_id, 72)
-            cnt_part = f"（连续 {ea_fails} 次）" if ea_fails > 0 else ""
-            err_part = f"：<code>{esc(ea_err)}</code>" if ea_err else ""
-            lines.append(
-                f"• ⚠️ <code>{esc(s['slot'])}</code> {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> ({esc(p_lbl)}){rt_part} — ⚠️ 心跳异常{esc(cnt_part)}{err_part}"
-            )
-        else:
-            lines.append(f"• 🟢 <code>{esc(s['slot'])}</code> {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> ({esc(p_lbl)}){rt_part}")
+def _render_panel_cu_lines(snap: dict, accts_map: dict[str, dict]) -> list[str]:
+    cu_by_acct = snap.get("cu_by_acct")
+    if isinstance(cu_by_acct, dict):
+        cu_keys = list(accts_map.keys()) if accts_map else list(cu_by_acct.keys())
+        if not cu_keys:
+            return ["• ⚠️ 尚未在 <code>profiles.json</code> 配置 Colab 账号"]
+        return [
+            format_cu_line(_account_display_label(aid, accts_map), cu_by_acct.get(aid, {"ok": False, "error": "unavailable"}))
+            for aid in cu_keys
+        ]
+    return [
+        format_cu_line(lbl_l, snap[k_l])
+        for k_l, lbl_l in (("pro", "Pro"), ("ultra", "Ultra"))
+        if isinstance(snap.get(k_l), dict)
+    ]
 
+
+def _format_slot_model_suffix(s: dict) -> str:
+    sw = s.get("switch_state")
+    if isinstance(sw, dict) and sw.get("to_profile"):
+        to_lbl = str(sw.get("to_name") or sw["to_profile"])
+        ph_lbl = str(sw.get("phase_label") or sw.get("phase") or "换模中")
+        return f" [🔄 热切 → {esc(to_lbl)} · {esc(ph_lbl)}]"
+    prof_short = str(s.get("profile_short") or "").strip()
+    return f" [{esc(prof_short)}]" if prof_short else ""
+
+
+def _render_single_online_slot_line(s: dict, token: str, chat_id: str) -> str:
+    p_lbl = f":{s['local_port']}" if s.get("local_port", 0) > 0 else "纯保活"
+    rt_short = shorten_runtime_id(s.get("runtime", ""))
+    rt_part = f" · <code>{esc(rt_short)}</code>" if rt_short else ""
+    m_part = _format_slot_model_suffix(s)
+    ea = s.get("exec_alert")
+    if isinstance(ea, dict) and ea:
+        ea_fails = int(ea.get("fails") or 0)
+        ea_err = sanitize(str(ea.get("last_error") or ""), token, chat_id, 72)
+        cnt_part = f"（连续 {ea_fails} 次）" if ea_fails > 0 else ""
+        err_part = f"：<code>{esc(ea_err)}</code>" if ea_err else ""
+        return (
+            f"• ⚠️ <code>{esc(s['slot'])}</code> {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> "
+            f"({esc(p_lbl)}){m_part}{rt_part} — ⚠️ 心跳异常{esc(cnt_part)}{err_part}"
+        )
+    return f"• 🟢 <code>{esc(s['slot'])}</code> {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> ({esc(p_lbl)}){m_part}{rt_part}"
+
+
+def _render_busy_and_alert_slot_lines(
+    busy_slots: list[dict], alert_slots: list[dict], progress_text: str, token: str, chat_id: str
+) -> list[str]:
+    out: list[str] = []
     for s in busy_slots:
-        if s.get("runtime"):
-            bound_rt_set.add(s["runtime"])
         r_tag = " · 🏁竞速" if s.get("race_id") else ""
         p_lbl = f":{s['local_port']}" if s.get("local_port", 0) > 0 else "纯保活"
+        m_part = _format_slot_model_suffix(s)
         prog = s.get("progress") or progress_text or ("部署中" if s["state"] == "deploying" else "抢卡中")
-        lines.append(f"• 🟡 <code>{esc(s['slot'])}</code> {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> ({esc(p_lbl)}{r_tag}) — {esc(sanitize(prog, token, chat_id, 60))}")
-
+        out.append(
+            f"• 🟡 <code>{esc(s['slot'])}</code> {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> "
+            f"({esc(p_lbl)}{r_tag}){m_part} — {esc(sanitize(prog, token, chat_id, 60))}"
+        )
+    st_map = {"quota_capped": "并发上限停抢", "entitlement_error": "无卡型权限停抢", "deploy_failed": "部署失败", "dead": "实例失联"}
     for s in alert_slots:
-        st_map = {"quota_capped": "并发上限停抢", "entitlement_error": "无卡型权限停抢", "deploy_failed": "部署失败", "dead": "实例失联"}
-        lines.append(f"• ⚠️ <code>{esc(s['slot'])}</code> {esc(s['tier'])}·{esc(s['spec_short'])} — {st_map.get(s['state'], s['state'])}")
+        out.append(f"• ⚠️ <code>{esc(s['slot'])}</code> {esc(s['tier'])}·{esc(s['spec_short'])} — {st_map.get(s['state'], s['state'])}")
+    return out
 
+
+def _resolve_panel_rts_by_acct(snap: dict, profile: dict, accts_map: dict[str, dict]) -> dict:
+    if isinstance(snap.get("rts_by_acct"), dict):
+        return snap["rts_by_acct"]
     def_a = str(profile.get("account") or next(iter(accts_map), ""))
-    rts_by_acct: dict = snap["rts_by_acct"] if isinstance(snap.get("rts_by_acct"), dict) else ({def_a: (snap.get("rt_ok", True), snap.get("runtimes") or [], "")} if def_a else {})
-    cat_map = snap.get("catalog") or DEFAULT_HARDWARE_CATALOG
+    if not def_a:
+        return {}
+    return {def_a: (snap.get("rt_ok", True), snap.get("runtimes") or [], "")}
+
+
+def _render_unbound_runtime_lines(rts_by_acct: dict, accts_map: dict[str, dict], bound_rt_set: set[str], cat_map: dict) -> list[str]:
+    out: list[str] = []
     for aid, (rok, rlist, _) in rts_by_acct.items():
         t_lbl = _account_display_label(aid, accts_map)
         if not rok:
-            lines.append(f"• ⚠️ {esc(t_lbl)} 实例查询失败")
+            out.append(f"• ⚠️ {esc(t_lbl)} 实例查询失败")
             continue
         for rt in rlist:
             rn = str(rt.get("name") or "")
             if rn and rn not in bound_rt_set:
                 sp_lbl = match_runtime_spec_short(rt, cat_map)
-                lines.append(f"• 🟢 {esc(t_lbl)} 未绑槽在线 <b>{esc(sp_lbl)}</b> · <code>{esc(shorten_runtime_id(rn))}</code>")
+                out.append(f"• 🟢 {esc(t_lbl)} 未绑槽在线 <b>{esc(sp_lbl)}</b> · <code>{esc(shorten_runtime_id(rn))}</code>")
+    return out
 
-    if not online_slots and not busy_slots and not alert_slots and snap.get("health_ok"):
-        lines.append(f"• 🟢 本地主端口 :{int(profile.get('local_port') or 18090)} 在线")
-    elif not online_slots and not busy_slots and not alert_slots and not any(rlist for _, (_, rlist, _) in rts_by_acct.items()):
-        if sniper_active:
-            lines.append(f"• 🟡 进度：{esc(sanitize(progress_text or '正在抢卡 / 部署中', token, chat_id, 120))}")
-        else:
-            lines.append("• ⚪ 当前无活跃槽位或抢卡任务")
 
+def _render_empty_panel_fallback(
+    profile: dict, snap: dict, sniper_active: bool, progress_text: str, any_rts: bool, token: str, chat_id: str
+) -> list[str]:
+    if snap.get("health_ok"):
+        return [f"• 🟢 本地主端口 :{int(profile.get('local_port') or 18090)} 在线"]
+    if any_rts:
+        return []
+    if sniper_active:
+        return [f"• 🟡 进度：{esc(sanitize(progress_text or '正在抢卡 / 部署中', token, chat_id, 120))}"]
+    return ["• ⚪ 当前无活跃槽位或抢卡任务"]
+
+
+def _partition_panel_slots(slot_states: list[dict]) -> tuple[list[dict], list[dict], list[dict], list[dict]]:
+    online = [s for s in slot_states if s["state"] == "online"]
+    degraded = [s for s in online if s.get("exec_alert")]
+    busy = [s for s in slot_states if s["state"] in ("sniping", "deploying")]
+    alerts = [s for s in slot_states if s["state"] in ("quota_capped", "entitlement_error", "deploy_failed", "dead")]
+    return online, degraded, busy, alerts
+
+
+def _format_panel_subtitle(profile: dict) -> str:
+    spec_short = str(profile.get("spec_short") or profile.get("gpu") or "L4").strip()
+    tier = get_account_tier(profile)
+    recipe = get_short_recipe(profile)
+    sub_base = f"默认：{esc(tier)} · {esc(spec_short)}"
+    return f"{sub_base} · {esc(recipe)}" if recipe else sub_base
+
+
+def _render_panel_slot_overview_body(
+    profile: dict,
+    snap: dict,
+    accts_map: dict[str, dict],
+    online_slots: list[dict],
+    busy_slots: list[dict],
+    alert_slots: list[dict],
+    sniper_active: bool,
+    progress_text: str,
+    token: str,
+    chat_id: str,
+) -> list[str]:
+    lines: list[str] = [_render_single_online_slot_line(s, token, chat_id) for s in online_slots]
+    lines.extend(_render_busy_and_alert_slot_lines(busy_slots, alert_slots, progress_text, token, chat_id))
+    bound_rt_set = {s["runtime"] for s in (*online_slots, *busy_slots) if s.get("runtime")}
+    rts_by_acct = _resolve_panel_rts_by_acct(snap, profile, accts_map)
+    cat_map = snap.get("catalog") or DEFAULT_HARDWARE_CATALOG
+    lines.extend(_render_unbound_runtime_lines(rts_by_acct, accts_map, bound_rt_set, cat_map))
+    if not any((online_slots, busy_slots, alert_slots)):
+        any_rts = any(bool(rlist) for _, (_, rlist, _) in rts_by_acct.items())
+        lines.extend(_render_empty_panel_fallback(profile, snap, sniper_active, progress_text, any_rts, token, chat_id))
+    return lines
+
+
+def render_panel_text(
+    profile: dict,
+    snap: dict,
+    progress_text: str = "",
+    token: str = "",
+    chat_id: str = "",
+    note: str = "",
+    now_str: str | None = None,
+) -> str:
+    online_slots, degraded_online, busy_slots, alert_slots = _partition_panel_slots(snap.get("slot_states") or [])
+    sniper_active = bool(busy_slots) or (snap.get("sniper_state") in SNIPER_BUSY_STATES)
+    title, ka_word = _build_panel_header(
+        get_model_short_name(profile), snap, online_slots, degraded_online, busy_slots, sniper_active
+    )
+    accts_map = snap["accounts"] if isinstance(snap.get("accounts"), dict) else _safe_load_accounts(profile)
+
+    lines = [
+        title,
+        _format_panel_subtitle(profile),
+        "",
+        "<b>💳 余额与计费</b>",
+        *_render_panel_cu_lines(snap, accts_map),
+        "",
+        f"<b>🖥️ 多槽位总览</b>（{ka_word}）",
+        *_render_panel_slot_overview_body(
+            profile, snap, accts_map, online_slots, busy_slots, alert_slots, sniper_active, progress_text, token, chat_id
+        ),
+    ]
     if note:
         lines.append(f"• 📌 操作：{esc(sanitize(note, token, chat_id, limit=180))}")
-
     ts = now_str if now_str is not None else time.strftime("%H:%M:%S")
     lines.extend(["", f"🕒 更新于 {esc(ts)}"])
     return sanitize("\n".join(lines), token, chat_id, limit=MAX_MSG_LEN)
@@ -2726,6 +2923,9 @@ def build_panel_markup(profile: dict) -> dict:
             [
                 {"text": f"👤 默认账号：{tier}", "callback_data": "accounts"},
                 {"text": "🧩 模型配置", "callback_data": "profiles"},
+            ],
+            [
+                {"text": "🔄 原机换模", "callback_data": "sw_menu"},
             ],
         ]
     }
@@ -3040,6 +3240,102 @@ def build_logs_markup() -> dict:
             ]
         ]
     }
+
+
+def make_swap_callback_token(slot: str, profile_id: str) -> str:
+    digest = hashlib.sha1(f"{slot}\0{profile_id}".encode("utf-8")).hexdigest()[:12]
+    return f"sw_go:{digest}"
+
+
+def resolve_swap_callback_token(
+    digest: str, bound_slots: list[dict], all_profiles: dict[str, dict]
+) -> tuple[dict | None, str]:
+    key = str(digest or "").strip().lower()
+    for sinfo in bound_slots:
+        slot = str(sinfo.get("slot") or "")
+        for pid in all_profiles:
+            if hashlib.sha1(f"{slot}\0{pid}".encode("utf-8")).hexdigest()[:12] == key:
+                return sinfo, pid
+    return None, ""
+
+
+def get_compatible_deploy_profiles(spec_id: str, all_profiles: dict[str, dict]) -> dict[str, dict]:
+    sid = str(spec_id or DEFAULT_SPEC_ID).strip().lower()
+    return {pid: prof for pid, prof in all_profiles.items() if profile_supports_spec_deploy(prof, sid)}
+
+
+def get_swappable_bound_slots(profile: dict | None = None) -> list[dict]:
+    out: list[dict] = []
+    for sinfo in discover_slot_states(profile):
+        sl = str(sinfo.get("slot") or "")
+        if not sl or not load_bound_runtime(sl):
+            continue
+        if not os.path.isfile(f"{KA_DIR}/want/{sl}") or os.path.isfile(f"{KA_DIR}/dead/{sl}"):
+            continue
+        if os.path.isfile(f"{KA_DIR}/state/{sl}/stop-pending"):
+            continue
+        out.append(sinfo)
+    return out
+
+
+def build_swap_slots_text(bound_slots: list[dict]) -> str:
+    if not bound_slots:
+        return "🔄 <b>原机换模（不退卡）</b>\n\n⚪ 当前无已绑卡在线槽位，请先通过 /up 或「新增抢卡」分配显卡。"
+    lines = ["🔄 <b>原机换模 · 选择目标槽位</b>", "", "点击要原机切换模型的在线槽位（全程保留已抢显卡与保活心跳）："]
+    for s in bound_slots:
+        cur = s.get("profile_short") or ("纯保活" if s.get("deploy_mode") == "keepalive_only" else "默认")
+        p_lbl = f":{s['local_port']}" if s.get("local_port", 0) > 0 else "纯保活"
+        lines.append(f"• <code>{esc(s['slot'])}</code> · {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> ({esc(p_lbl)}) [{esc(cur)}]")
+    return "\n".join(lines)
+
+
+def build_swap_slots_markup(bound_slots: list[dict]) -> dict:
+    rows: list[list[dict]] = []
+    for s in bound_slots:
+        cur = s.get("profile_short") or ("纯保活" if s.get("deploy_mode") == "keepalive_only" else "在线")
+        lbl = f"🔄 {s['slot']} ({s['tier']}·{s['spec_short']} · {cur})"
+        rows.append([{"text": lbl[:60], "callback_data": f"sw_slot:{s['slot']}"}])
+    rows.append([{"text": "↩️ 返回控制台", "callback_data": "refresh"}])
+    return {"inline_keyboard": rows}
+
+
+def build_swap_profiles_text(sinfo: dict, compat_profiles: dict[str, dict]) -> str:
+    slot = str(sinfo.get("slot") or "")
+    spec_short = str(sinfo.get("spec_short") or "L4")
+    cur_pid = str(sinfo.get("profile_id") or "")
+    cur_lbl = str(sinfo.get("profile_short") or cur_pid or "纯保活")
+    header = (
+        f"🔄 <b>原机换模 · <code>{esc(slot)}</code></b>（{esc(str(sinfo.get('tier') or ''))}·<b>{esc(spec_short)}</b>）\n"
+        f"当前负载：<b>{esc(cur_lbl)}</b>\n"
+    )
+    if not compat_profiles:
+        return header + "\n⚠️ <code>profiles.json</code> 中暂无兼容该卡型且配置了 <code>deploy_script</code> 的模型配置。"
+    lines = [header, "先后台预拉取新模型权重（旧模型不断流），就绪后原机切流并探活，失败自动回滚保卡："]
+    for pid, prof in compat_profiles.items():
+        mark = "✅ 当前" if (pid == cur_pid and sinfo.get("deploy_mode") == "deploy") else "▫️ 可选"
+        rec = get_short_recipe(prof)
+        rec_s = f" · {esc(rec)}" if rec else ""
+        lines.append(f"{mark} <b>{esc(get_model_short_name(prof))}</b> (<code>{esc(pid)}</code>){rec_s}")
+    return "\n".join(lines)
+
+
+def build_swap_profiles_markup(
+    slot: str,
+    compat_profiles: dict[str, dict],
+    current_profile_id: str = "",
+    current_deploy_mode: str = "deploy",
+    multi_slot: bool = False,
+) -> dict:
+    rows: list[list[dict]] = []
+    for pid, prof in compat_profiles.items():
+        is_cur = pid == current_profile_id and current_deploy_mode == "deploy"
+        prefix = "✅ 当前 · " if is_cur else "🔄 "
+        btn_txt = f"{prefix}{prof.get('name', pid)}"
+        rows.append([{"text": btn_txt[:60], "callback_data": make_swap_callback_token(slot, pid)}])
+    nav = [{"text": "↩️ 返回槽位列表", "callback_data": "sw_slots"}] if multi_slot else []
+    nav.append({"text": "↩️ 返回控制台", "callback_data": "refresh"})
+    rows.append(nav)
+    return {"inline_keyboard": rows}
 
 
 def build_accounts_text(
@@ -3973,6 +4269,105 @@ def _resweep_unbound_slot_inflight(
     return True, deleted, failed, []
 
 
+def _is_verified_slot_hot_swap_pid(pid: int, slot: str) -> bool:
+    if pid <= 1:
+        return False
+    cmdline_p = f"/proc/{pid}/cmdline"
+    if not os.path.isfile(cmdline_p):
+        return False
+    try:
+        with open(cmdline_p, "rb") as rf:
+            parts = [seg.decode("utf-8", errors="ignore") for seg in rf.read().split(b"\0") if seg]
+    except OSError:
+        return False
+    has_script = any(os.path.basename(p) == "hot_swap.py" for p in parts)
+    has_slot = any(p == f"--slot={slot}" for p in parts) or any(
+        parts[i] == "--slot" and parts[i + 1] == slot for i in range(len(parts) - 1)
+    )
+    return has_script and has_slot
+
+
+def _signal_process_tree(pid: int, sig: int) -> None:
+    try:
+        os.killpg(pid, sig)
+    except OSError:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
+def _stop_active_slot_swap(slot: str) -> bool:
+    pid_f = f"{KA_DIR}/state/{slot}/switch.pid"
+    st_f = f"{KA_DIR}/state/{slot}/switch_state.json"
+    pid = _read_live_local_pid(pid_f)
+    stopped = False
+    if pid > 1 and _is_verified_slot_hot_swap_pid(pid, slot):
+        stopped = True
+        _signal_process_tree(pid, signal.SIGTERM)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and _is_verified_slot_hot_swap_pid(pid, slot):
+            time.sleep(0.05)
+        if _is_verified_slot_hot_swap_pid(pid, slot):
+            _signal_process_tree(pid, signal.SIGKILL)
+    remove_file_if_exists(pid_f)
+    remove_file_if_exists(st_f)
+    return stopped
+
+
+def _finalize_bound_slot_down(
+    acct: str, s: str, bound_rt: str, port: int, prof: dict, all_accts: dict[str, dict], mcp_bin: str, token: str, chat_id: str
+) -> tuple[list[str], list[str]]:
+    ok_prot, protected = collect_protected_runtimes(exclude_slot=s)
+    deleted, failed = _release_bound_slot_runtime(acct, s, bound_rt, ok_prot, protected, mcp_bin, token, chat_id)
+    if not failed:
+        for sub in ("bound", "dead"):
+            remove_file_if_exists(f"{KA_DIR}/{sub}/{s}")
+        _clear_slot_transient_state(s, include_inflight=True)
+        mark_slot_task_stopped(s)
+        _clean_unused_slot_port(s, port, prof, all_accts)
+    return deleted, failed
+
+
+def _finalize_unbound_slot_down(
+    acct: str, s: str, inflight_before: bool, port: int, prof: dict, all_accts: dict[str, dict], mcp_bin: str, token: str, chat_id: str
+) -> tuple[bool, list[str], list[str], list[str]]:
+    remove_file_if_exists(f"{KA_DIR}/dead/{s}")
+    mark_slot_task_stopped(s)
+    _clean_unused_slot_port(s, port, prof, all_accts)
+    if not inflight_before:
+        _clear_slot_transient_state(s, include_inflight=True)
+        return True, [], [], []
+    ok_prot, protected = collect_protected_runtimes(exclude_slot=s)
+    return _resweep_unbound_slot_inflight(acct, s, prof, ok_prot, protected, mcp_bin, token, chat_id)
+
+
+def _format_slot_down_reply(
+    s: str, tier: str, spec_short: str, rt_ok: bool, deleted: list[str], failed: list[str], warnings: list[str]
+) -> tuple[str, str]:
+    if failed:
+        warnings.append("以下实例释放失败：" + "; ".join(failed))
+    if not rt_ok:
+        rt_desc = "实例查询失败"
+    elif failed:
+        rt_desc = "部分释放失败"
+    else:
+        rt_desc = ", ".join(deleted) if deleted else "已撤单/无独占实例"
+    msg = f"⏹ <b>已关停槽位</b> <code>{esc(s)}</code>（{esc(tier)} · {esc(spec_short)} → {esc(rt_desc)}），其他槽位不受影响。"
+    if warnings:
+        msg += "\n⚠️ 注意：\n" + "\n".join(f"• {esc(w)}" for w in warnings)
+    return msg, rt_desc
+
+
+def _resolve_down_slot_meta(s: str, prof: dict, all_accts: dict[str, dict]) -> tuple[str, str, str, int]:
+    acct = account_of_slot(s, all_accts)
+    tier = str((all_accts.get(acct) or {}).get("tier") or ACCOUNT_TIER_MAP.get(acct, acct))
+    td = read_slot_task(s)
+    spec_short = str(td.get("spec_label") or prof.get("spec_short") or prof.get("gpu") or "L4")
+    fb_port = (prof.get("local_port") or 18090) if s == prof.get("slot") else 0
+    return acct, tier, spec_short, int(td.get("local_port") or fb_port)
+
+
 def execute_slot_down(
     slot: str,
     token: str = "",
@@ -3981,48 +4376,29 @@ def execute_slot_down(
 ) -> tuple[str, str, list[str]]:
     s = str(slot or "").strip()
     prof = profile if profile is not None else get_active_profile()[1]
-    if not s or not SAFE_ID_RE.match(s):
+    if not SAFE_ID_RE.match(s):
         return "❌ 非法槽位名称", "非法槽位", ["invalid slot"]
     all_accts = _safe_load_accounts(prof)
-    acct = account_of_slot(s, all_accts)
-    tier = str((all_accts.get(acct) or {}).get("tier") or ACCOUNT_TIER_MAP.get(acct, acct))
-    td = read_slot_task(s)
-    spec_short = str(td.get("spec_label") or prof.get("spec_short") or prof.get("gpu") or "L4")
-    port = int(td.get("local_port") or (prof.get("local_port") or 18090 if s == prof.get("slot") else 0))
-    warnings = [w for w in (_stop_systemd_unit(sniper_unit_for_slot(s), token, chat_id),) if w]
-
     remove_file_if_exists(f"{KA_DIR}/want/{s}")
+    _stop_active_slot_swap(s)
+    acct, tier, spec_short, port = _resolve_down_slot_meta(s, prof, all_accts)
+    uw = _stop_systemd_unit(sniper_unit_for_slot(s), token, chat_id)
+    warnings = [uw] if uw else []
+
     inflight_before = _has_fresh_create_inflight(s)
     bound_rt = load_bound_runtime(s)
-    ok_prot, protected = collect_protected_runtimes(exclude_slot=s)
     mcp_bin = _resolve_repo_tool(MCP_ACCT, "bin/mcp_acct.sh")
-    rt_ok, deleted, failed = True, [], []
-
     if bound_rt:
-        deleted, failed = _release_bound_slot_runtime(acct, s, bound_rt, ok_prot, protected, mcp_bin, token, chat_id)
-        if not failed:
-            for sub in ("bound", "dead"):
-                remove_file_if_exists(f"{KA_DIR}/{sub}/{s}")
-            _clear_slot_transient_state(s, include_inflight=True)
-            mark_slot_task_stopped(s)
-            _clean_unused_slot_port(s, port, prof, all_accts)
+        rt_ok = True
+        deleted, failed = _finalize_bound_slot_down(acct, s, bound_rt, port, prof, all_accts, mcp_bin, token, chat_id)
     else:
-        remove_file_if_exists(f"{KA_DIR}/dead/{s}")
-        mark_slot_task_stopped(s)
-        _clean_unused_slot_port(s, port, prof, all_accts)
-        if inflight_before:
-            rt_ok, deleted, failed, extra_w = _resweep_unbound_slot_inflight(acct, s, prof, ok_prot, protected, mcp_bin, token, chat_id)
-            warnings.extend(extra_w)
-        else:
-            _clear_slot_transient_state(s, include_inflight=True)
+        rt_ok, deleted, failed, extra_w = _finalize_unbound_slot_down(
+            acct, s, inflight_before, port, prof, all_accts, mcp_bin, token, chat_id
+        )
+        warnings.extend(extra_w)
 
-    if failed:
-        warnings.append("以下实例释放失败：" + "; ".join(failed))
-    rt_desc = "实例查询失败" if not rt_ok else "部分释放失败" if failed else (", ".join(deleted) if deleted else "已撤单/无独占实例")
+    msg, rt_desc = _format_slot_down_reply(s, tier, spec_short, rt_ok, deleted, failed, warnings)
     append_profile_log(prof, f"ACTION=down_slot slot={s} gpu={spec_short} released={rt_desc}", token=token, chat_id=chat_id, slot=s)
-    msg = f"⏹ <b>已关停槽位</b> <code>{esc(s)}</code>（{esc(tier)} · {esc(spec_short)} → {esc(rt_desc)}），其他槽位不受影响。"
-    if warnings:
-        msg += "\n⚠️ 注意：\n" + "\n".join(f"• {esc(w)}" for w in warnings)
     return msg, rt_desc, warnings
 
 
@@ -4097,75 +4473,79 @@ def _sweep_one_account_down(
     return True, deleted, failed, ""
 
 
-def execute_all_down(
-    profile: dict | None = None,
-    token: str = "",
-    chat_id: str = "",
-    target_accounts: list[str] | None = None,
-) -> tuple[str, str, list[str]]:
-    prof = profile if profile is not None else get_active_profile()[1]
+def _resolve_all_down_accounts(prof: dict) -> tuple[bool, str, dict[str, dict]]:
     has_cfg = os.path.isfile(_resolve_ka_file(None, PROFILES_FILE, "profiles.json"))
     raw_pacct = str(prof.get("account") or "").strip()
     p_acct = raw_pacct if has_cfg else (raw_pacct or "default")
-    all_accts = _safe_load_accounts(prof) if has_cfg else {
+    if has_cfg:
+        return True, p_acct, _safe_load_accounts(prof)
+    sl = str(prof.get("slot") or "default-slot-01")
+    fallback = {
         p_acct: {
-            "id": p_acct, "tier": get_account_tier(prof),
-            "slot_prefix": re.sub(r"-[0-9]{2}$", "", str(prof.get("slot") or "default-slot-01")) or "default-slot",
-            "slot": str(prof.get("slot") or "default-slot-01"),
+            "id": p_acct,
+            "tier": get_account_tier(prof),
+            "slot_prefix": re.sub(r"-[0-9]{2}$", "", sl) or "default-slot",
+            "slot": sl,
             "quota_project": str(prof.get("quota_project") or ""),
             "token_file": str(prof.get("token_file") or ""),
         }
     }
-    if has_cfg and not all_accts:
-        warnings = [w for w in (_stop_systemd_unit(str(prof.get("sniper_service") or "").strip(), token, chat_id),) if w]
-        for sub in ("want", "state/tasks"):
-            sdir = f"{KA_DIR}/{sub}"
-            for fn in sorted(os.listdir(sdir)) if os.path.isdir(sdir) else ():
-                sl = fn[:-5] if (sub == "state/tasks" and fn.endswith(".json")) else fn
-                if SAFE_ID_RE.match(sl):
-                    uw = _stop_systemd_unit(sniper_unit_for_slot(sl), token, chat_id)
-                    if uw:
-                        warnings.append(uw)
-                    remove_file_if_exists(f"{KA_DIR}/want/{sl}")
-                    mark_slot_task_stopped(sl)
+    return False, p_acct, fallback
+
+
+def _stop_unconfigured_local_slots(sdir: str, is_tasks: bool, token: str, chat_id: str) -> list[str]:
+    if not os.path.isdir(sdir):
+        return []
+    warnings: list[str] = []
+    for fn in sorted(os.listdir(sdir)):
+        sl = fn[:-5] if (is_tasks and fn.endswith(".json")) else fn
+        if not SAFE_ID_RE.match(sl):
+            continue
+        uw = _stop_systemd_unit(sniper_unit_for_slot(sl), token, chat_id)
+        if uw:
+            warnings.append(uw)
+        remove_file_if_exists(f"{KA_DIR}/want/{sl}")
+        _stop_active_slot_swap(sl)
+        mark_slot_task_stopped(sl)
+    return warnings
+
+
+def _execute_unconfigured_local_all_down(prof: dict, token: str, chat_id: str) -> tuple[str, str, list[str]]:
+    uw0 = _stop_systemd_unit(str(prof.get("sniper_service") or "").strip(), token, chat_id)
+    warnings = [uw0] if uw0 else []
+    warnings.extend(_stop_unconfigured_local_slots(f"{KA_DIR}/want", False, token, chat_id))
+    warnings.extend(_stop_unconfigured_local_slots(f"{KA_DIR}/state/tasks", True, token, chat_id))
+    for pt in load_pool_settings()[1]:
+        cleanup_relay_port(pt)
+    msg = "🛑 <b>已一键关机</b>：已清理本地抢卡任务与隧道端口（尚未在 <code>profiles.json</code> 配置 Colab 账号）。"
+    if warnings:
+        msg += "\n⚠️ 注意：\n" + "\n".join(f"• {esc(w)}" for w in warnings)
+    return msg, "无活跃实例", warnings
+
+
+def _cleanup_all_down_ports(
+    full_global_sweep: bool, owned_ports: set[int], prof: dict, all_accts: dict[str, dict]
+) -> None:
+    if full_global_sweep:
         for pt in load_pool_settings()[1]:
             cleanup_relay_port(pt)
-        msg = "🛑 <b>已一键关机</b>：已清理本地抢卡任务与隧道端口（尚未在 <code>profiles.json</code> 配置 Colab 账号）。"
-        if warnings:
-            msg += "\n⚠️ 注意：\n" + "\n".join(f"• {esc(w)}" for w in warnings)
-        return msg, "无活跃实例", warnings
-    sweep_accts = [a for a in (target_accounts or list(all_accts.keys())) if a in all_accts] or ([p_acct] if p_acct else [])
-    slots_by_acct = _collect_down_slots_by_account(prof, all_accts, sweep_accts, has_cfg)
-    owned_ports = _collect_owned_ports_for_accounts(sweep_accts, slots_by_acct, prof, all_accts)
-    warnings = _stop_units_for_all_down(prof, all_accts, slots_by_acct, sweep_accts, has_cfg, target_accounts is None, token, chat_id)
+        return
+    for pt in owned_ports:
+        _clean_unused_slot_port("", pt, prof, all_accts)
 
-    inflight_by_acct: dict[str, list[str]] = {}
-    for a in sweep_accts:
-        for s in slots_by_acct[a]:
-            remove_file_if_exists(f"{KA_DIR}/want/{s}")
-        inflight_by_acct[a] = [s for s in slots_by_acct[a] if _has_fresh_create_inflight(s)]
 
-    mcp_bin = _resolve_repo_tool(MCP_ACCT, "bin/mcp_acct.sh")
-    deleted, failed, any_q_fail = [], [], False
-    for a in sweep_accts:
-        rok, d_list, f_list, q_err = _sweep_one_account_down(a, slots_by_acct[a], inflight_by_acct[a], prof, mcp_bin, token, chat_id)
-        if not rok:
-            any_q_fail = True
-            warnings.append(q_err)
-        deleted.extend(d_list)
-        failed.extend(f_list)
-
-    if not any_q_fail and not failed:
-        if target_accounts is None and has_cfg:
-            for pt in load_pool_settings()[1]:
-                cleanup_relay_port(pt)
-        else:
-            for pt in owned_ports:
-                _clean_unused_slot_port("", pt, prof, all_accts)
+def _format_all_down_reply(
+    p_acct: str, prof: dict, any_q_fail: bool, deleted: list[str], failed: list[str],
+    warnings: list[str], token: str, chat_id: str,
+) -> tuple[str, str, list[str]]:
     if failed:
         warnings.append("以下实例释放失败：" + "; ".join(failed))
-
-    rt_desc = "实例查询失败" if any_q_fail else "部分释放失败" if failed else (", ".join(deleted) if deleted else "无活跃实例")
+    if any_q_fail:
+        rt_desc = "实例查询失败"
+    elif failed:
+        rt_desc = "部分释放失败"
+    else:
+        rt_desc = ", ".join(deleted) if deleted else "无活跃实例"
     acct_usage = get_cu_usage(p_acct, token, chat_id)
     bal_str = f"{acct_usage['balance']} CU" if acct_usage.get("ok") else f"查询失败 ({acct_usage.get('error', '')})"
     gpu = str(prof.get("spec_short") or prof.get("gpu") or "L4")
@@ -4174,6 +4554,66 @@ def execute_all_down(
     if warnings:
         msg += "\n⚠️ 注意：\n" + "\n".join(f"• {esc(w)}" for w in warnings)
     return msg, rt_desc, warnings
+
+
+def _stop_swaps_and_snapshot_inflight(
+    sweep_accts: list[str], slots_by_acct: dict[str, list[str]]
+) -> dict[str, list[str]]:
+    inflight_by_acct: dict[str, list[str]] = {}
+    for a in sweep_accts:
+        for s in slots_by_acct[a]:
+            remove_file_if_exists(f"{KA_DIR}/want/{s}")
+            _stop_active_slot_swap(s)
+        inflight_by_acct[a] = [s for s in slots_by_acct[a] if _has_fresh_create_inflight(s)]
+    return inflight_by_acct
+
+
+def _sweep_accounts_for_all_down(
+    sweep_accts: list[str],
+    slots_by_acct: dict[str, list[str]],
+    inflight_by_acct: dict[str, list[str]],
+    prof: dict,
+    warnings: list[str],
+    token: str,
+    chat_id: str,
+) -> tuple[list[str], list[str], bool]:
+    mcp_bin = _resolve_repo_tool(MCP_ACCT, "bin/mcp_acct.sh")
+    deleted: list[str] = []
+    failed: list[str] = []
+    any_q_fail = False
+    for a in sweep_accts:
+        rok, d_list, f_list, q_err = _sweep_one_account_down(
+            a, slots_by_acct[a], inflight_by_acct[a], prof, mcp_bin, token, chat_id
+        )
+        if not rok:
+            any_q_fail = True
+            warnings.append(q_err)
+        deleted.extend(d_list)
+        failed.extend(f_list)
+    return deleted, failed, any_q_fail
+
+
+def execute_all_down(
+    profile: dict | None = None,
+    token: str = "",
+    chat_id: str = "",
+    target_accounts: list[str] | None = None,
+) -> tuple[str, str, list[str]]:
+    prof = profile if profile is not None else get_active_profile()[1]
+    has_cfg, p_acct, all_accts = _resolve_all_down_accounts(prof)
+    if has_cfg and not all_accts:
+        return _execute_unconfigured_local_all_down(prof, token, chat_id)
+    sweep_accts = [a for a in (target_accounts or list(all_accts.keys())) if a in all_accts] or ([p_acct] if p_acct else [])
+    slots_by_acct = _collect_down_slots_by_account(prof, all_accts, sweep_accts, has_cfg)
+    warnings = _stop_units_for_all_down(prof, all_accts, slots_by_acct, sweep_accts, has_cfg, target_accounts is None, token, chat_id)
+    inflight_by_acct = _stop_swaps_and_snapshot_inflight(sweep_accts, slots_by_acct)
+    owned_ports = _collect_owned_ports_for_accounts(sweep_accts, slots_by_acct, prof, all_accts)
+    deleted, failed, any_q_fail = _sweep_accounts_for_all_down(
+        sweep_accts, slots_by_acct, inflight_by_acct, prof, warnings, token, chat_id
+    )
+    if not any_q_fail and not failed:
+        _cleanup_all_down_ports(target_accounts is None and has_cfg, owned_ports, prof, all_accts)
+    return _format_all_down_reply(p_acct, prof, any_q_fail, deleted, failed, warnings, token, chat_id)
 
 
 def execute_down(profile: dict, token: str, chat_id: str) -> tuple[str, str, list[str]]:
@@ -4258,6 +4698,7 @@ def handle_help(profile: dict) -> str:
         "<code>/hw</code> — 并发查看全部在线槽位硬件占用\n"
         "<code>/logs</code> — 查看多槽位归并运行记录与时间线\n"
         "<code>/spec [卡型]</code> — 查看或切换默认硬件卡型（兼容 <code>/specs</code>）\n"
+        "<code>/switch [槽位] [模型]</code> — 不退卡原机热切在线槽位模型\n"
         "<code>/account [账号]</code> — 切换默认 Colab 账号\n"
         "<code>/help</code> — 查看指令说明\n\n"
         f"📌 <b>当前默认</b>：{esc(short_name)}（{esc(tier)} · {esc(gpu)}"
@@ -4438,25 +4879,257 @@ def _handle_down_command(arg: str, profile: dict, token: str, chat_id: str) -> N
     send_message(token, chat_id, msg, with_keyboard=True)
 
 
+def _is_slot_switch_lock_busy(slot: str) -> bool:
+    lock_p = f"{KA_DIR}/state/{slot}/switch.lock"
+    os.makedirs(os.path.dirname(lock_p), exist_ok=True)
+    with open(lock_p, "a+", encoding="utf-8") as lf:
+        try:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EACCES):
+                return True
+            raise
+        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    return False
+
+
+def _resolve_bound_slot_for_swap(raw_slot: str, bound_slots: list[dict]) -> dict | None:
+    cand = str(raw_slot or "").strip()
+    norm = normalize_slot_id(cand)
+    for sinfo in bound_slots:
+        if sinfo["slot"] in (cand, norm):
+            return sinfo
+    return None
+
+
+def dispatch_slot_hot_swap(
+    slot: str,
+    target_profile_id: str,
+    profile: dict | None = None,
+    token: str = "",
+    chat_id: str = "",
+) -> dict[str, object]:
+    prof = profile if profile is not None else get_active_profile()[1]
+    _, all_profiles = load_profiles_config()
+    t_pid = str(target_profile_id or "").strip()
+    if t_pid not in all_profiles:
+        return {"ok": False, "msg": f"❌ 未找到模型配置：<code>{esc(t_pid)}</code>", "toast": "❌ 未找到目标模型"}
+
+    sinfo = _resolve_bound_slot_for_swap(slot, get_swappable_bound_slots(prof))
+    if sinfo is None:
+        return {"ok": False, "msg": f"⚠️ 槽位 <code>{esc(slot)}</code> 当前未绑卡在线，无法原机换模。", "toast": "⚠️ 槽位未绑卡在线"}
+
+    eff_slot = str(sinfo["slot"])
+    target_prof = all_profiles[t_pid]
+    if not profile_supports_spec_deploy(target_prof, str(sinfo["spec_id"])):
+        return {
+            "ok": False,
+            "msg": f"❌ 模型 <b>{esc(get_model_short_name(target_prof))}</b> 未配置启动脚本或不兼容当前槽位卡型 <b>{esc(sinfo['spec_short'])}</b>。",
+            "toast": "❌ 模型与当前卡型不兼容",
+        }
+    if _is_slot_switch_lock_busy(eff_slot):
+        return {
+            "ok": False,
+            "msg": f"⏳ 槽位 <code>{esc(eff_slot)}</code> 已有在途原机换模任务，请等待其完成。",
+            "toast": f"⏳ [{eff_slot}] 正在换模中",
+        }
+
+    hot_swap_py = _resolve_repo_tool(HOT_SWAP_SCRIPT, "scripts/hot_swap.py")
+    cmd = [
+        sys.executable,
+        hot_swap_py,
+        "--slot",
+        eff_slot,
+        "--profile",
+        t_pid,
+        "--ka-dir",
+        KA_DIR,
+        "--notify-tg",
+        "--force",
+    ]
+    proc = subprocess.Popen(
+        cmd,
+        start_new_session=True,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        close_fds=True,
+    )
+    threading.Thread(target=proc.wait, name=f"reap-swap-{proc.pid}", daemon=True).start()
+    tgt_name = get_model_short_name(target_prof)
+    log(f"dispatched background hot_swap pid={proc.pid} slot={eff_slot} target={t_pid}", token, chat_id)
+    return {
+        "ok": True,
+        "slot": eff_slot,
+        "profile_id": t_pid,
+        "pid": proc.pid,
+        "msg": (
+            f"🔄 已在后台启动 <code>{esc(eff_slot)}</code> 原机换模 → <b>{esc(tgt_name)}</b>\n"
+            "• 阶段 1：后台预拉取新模型（当前服务不断流）\n"
+            "• 阶段 2：原机切流并探活（失败自动回滚，绝不退卡）"
+        ),
+        "toast": f"🔄 [{eff_slot}] 热切 → {tgt_name}",
+    }
+
+
+def _build_swap_entry_card(profile: dict) -> tuple[str, dict, str]:
+    bound_slots = get_swappable_bound_slots(profile)
+    if len(bound_slots) != 1:
+        toast = "🔄 请选择要换模的在线槽位" if bound_slots else "⚪ 当前无已绑卡在线槽位"
+        return build_swap_slots_text(bound_slots), build_swap_slots_markup(bound_slots), toast
+    sinfo = bound_slots[0]
+    _, all_p = load_profiles_config()
+    compat = get_compatible_deploy_profiles(str(sinfo["spec_id"]), all_p)
+    txt = build_swap_profiles_text(sinfo, compat)
+    mk = build_swap_profiles_markup(
+        str(sinfo["slot"]),
+        compat,
+        current_profile_id=str(sinfo.get("profile_id") or ""),
+        current_deploy_mode=str(sinfo.get("deploy_mode") or "deploy"),
+        multi_slot=False,
+    )
+    return txt, mk, f"🔄 请为 {sinfo['slot']} 选择目标模型"
+
+
+def _handle_switch_command(arg: str, profile: dict, token: str, chat_id: str) -> None:
+    tokens = arg.split()
+    if not tokens:
+        txt, mk, _ = _build_swap_entry_card(profile)
+        send_message(token, chat_id, txt, reply_markup=mk)
+        return
+    if len(tokens) == 1:
+        bound_slots = get_swappable_bound_slots(profile)
+        if not bound_slots:
+            send_message(token, chat_id, "⚪ 当前无已绑卡在线槽位，请先通过 /up 抢到卡后再执行 /switch。", with_keyboard=True)
+            return
+        if len(bound_slots) > 1:
+            txt = (
+                f"ℹ️ 当前有 <b>{len(bound_slots)}</b> 个在线槽位，请指定槽位："
+                f"<code>/switch &lt;slot&gt; {esc(tokens[0])}</code>，或点击下方菜单选择："
+            )
+            send_message(token, chat_id, txt, reply_markup=build_swap_slots_markup(bound_slots))
+            return
+        res = dispatch_slot_hot_swap(str(bound_slots[0]["slot"]), tokens[0], profile=profile, token=token, chat_id=chat_id)
+        send_message(token, chat_id, str(res["msg"]), with_keyboard=True)
+        return
+    res = dispatch_slot_hot_swap(tokens[0], tokens[1], profile=profile, token=token, chat_id=chat_id)
+    send_message(token, chat_id, str(res["msg"]), with_keyboard=True)
+
+
+def _render_slot_swap_profile_picker(
+    sinfo: dict, multi_slot: bool, msg_id: object, cb_id: str, token: str, chat_id: str
+) -> None:
+    _, all_p = load_profiles_config()
+    compat = get_compatible_deploy_profiles(str(sinfo["spec_id"]), all_p)
+    answer_callback_query(None, token, chat_id, cb_id, text=f"🔄 请为 {sinfo['slot']} 选择目标模型")
+    _edit_or_send(
+        msg_id,
+        token,
+        chat_id,
+        build_swap_profiles_text(sinfo, compat),
+        build_swap_profiles_markup(
+            str(sinfo["slot"]),
+            compat,
+            current_profile_id=str(sinfo.get("profile_id") or ""),
+            current_deploy_mode=str(sinfo.get("deploy_mode") or "deploy"),
+            multi_slot=multi_slot,
+        ),
+    )
+
+
+def _handle_swap_callback(action: str, msg_id: object, cb_id: str, token: str, chat_id: str) -> None:
+    _, profile, _ = get_active_profile()
+    if action == "sw_menu":
+        txt, mk, toast = _build_swap_entry_card(profile)
+        answer_callback_query(None, token, chat_id, cb_id, text=toast)
+        _edit_or_send(msg_id, token, chat_id, txt, mk)
+        return
+    bound_slots = get_swappable_bound_slots(profile)
+    if action == "sw_slots":
+        answer_callback_query(None, token, chat_id, cb_id, text="🔄 请选择目标在线槽位")
+        _edit_or_send(msg_id, token, chat_id, build_swap_slots_text(bound_slots), build_swap_slots_markup(bound_slots))
+        return
+    if action.startswith("sw_slot:"):
+        sinfo = _resolve_bound_slot_for_swap(action.split(":", 1)[1].strip(), bound_slots)
+        if sinfo is None:
+            answer_callback_query(None, token, chat_id, cb_id, text="⚠️ 该槽位已离线或释放", show_alert=True)
+            _refresh_panel_msg(msg_id, token, chat_id, profile)
+            return
+        _render_slot_swap_profile_picker(sinfo, len(bound_slots) > 1, msg_id, cb_id, token, chat_id)
+        return
+    _, all_p = load_profiles_config()
+    sinfo, t_pid = resolve_swap_callback_token(action.split(":", 1)[1].strip(), bound_slots, all_p)
+    if sinfo is None or not t_pid:
+        answer_callback_query(None, token, chat_id, cb_id, text="⚠️ 槽位或模型状态已变更，请重新选择", show_alert=True)
+        _refresh_panel_msg(msg_id, token, chat_id, profile)
+        return
+    res = dispatch_slot_hot_swap(str(sinfo["slot"]), t_pid, profile=profile, token=token, chat_id=chat_id)
+    answer_callback_query(None, token, chat_id, cb_id, text=str(res["toast"]), show_alert=not bool(res.get("ok")))
+    _refresh_panel_msg(msg_id, token, chat_id, profile, note=str(res["toast"]))
+
+
+def _handle_model_command(arg: str, token: str, chat_id: str) -> None:
+    if not arg:
+        cid, _, all_p = get_active_profile()
+        send_message(token, chat_id, build_profiles_text(all_p, cid), reply_markup=build_profiles_markup(all_p, cid))
+        return
+    try:
+        np = set_active_profile(arg)
+        send_panel_card(token, chat_id, np, note=f"已切换模型为 {np.get('name', arg)}")
+    except KeyError:
+        send_message(token, chat_id, f"❌ 未找到模型：<code>{esc(arg)}</code>", with_keyboard=True)
+
+
+def _handle_bottom_keyboard_button(stripped: str, profile: dict, token: str, chat_id: str) -> bool:
+    if stripped == "🎛️ 控制台":
+        send_panel_card(token, chat_id, profile)
+        return True
+    if stripped == "🔄 查状态":
+        send_message(token, chat_id, handle_status(profile, token, chat_id), with_keyboard=True)
+        return True
+    if stripped == "🚀 一键开机":
+        msg, _ = start_sniper_for_profile(profile, token, chat_id)
+        send_message(token, chat_id, msg, with_keyboard=True)
+        return True
+    if stripped == "🛑 一键关机":
+        slots = discover_slot_states(profile)
+        send_message(token, chat_id, build_down_menu_text(slots), reply_markup=build_down_menu_markup(slots))
+        return True
+    return False
+
+
+def _dispatch_slash_command(cmd: str, arg: str, profile: dict, token: str, chat_id: str) -> None:
+    simple_routes = {
+        "/panel": lambda: send_panel_card(token, chat_id, profile),
+        "/start": lambda: push_welcome_and_panel(token, chat_id),
+        "/up": lambda: send_message(token, chat_id, start_sniper_for_profile(profile, token, chat_id)[0], with_keyboard=True),
+        "/race": lambda: _handle_race_command(arg, profile, token, chat_id),
+        "/down": lambda: _handle_down_command(arg, profile, token, chat_id),
+        "/status": lambda: send_message(token, chat_id, handle_status(profile, token, chat_id), with_keyboard=True),
+        "/hw": lambda: send_message(
+            token, chat_id, build_hw_text(profile, fetch_all_hw_stats(profile, token=token, chat_id=chat_id), token, chat_id), reply_markup=build_hw_markup()
+        ),
+        "/logs": lambda: send_message(token, chat_id, handle_logs(profile, token, chat_id), reply_markup=build_logs_markup()),
+        "/spec": lambda: _handle_spec_command(arg, profile, token, chat_id),
+        "/specs": lambda: _handle_spec_command(arg, profile, token, chat_id),
+        "/switch": lambda: _handle_switch_command(arg, profile, token, chat_id),
+        "/account": lambda: _handle_account_command(arg, profile, token, chat_id),
+        "/model": lambda: _handle_model_command(arg, token, chat_id),
+        "/help": lambda: send_message(token, chat_id, handle_help(profile), with_keyboard=True),
+    }
+    handler = simple_routes.get(cmd)
+    if handler is not None:
+        handler()
+    else:
+        send_message(token, chat_id, "❓ 未知指令，请发送 /help 查看可用指令。", with_keyboard=True)
+
+
 def handle_text_action(text: str, token: str, chat_id: str) -> None:
     stripped = text.strip()
     if not stripped:
         return
     _, profile, _ = get_active_profile()
-
-    if stripped == "🎛️ 控制台":
-        send_panel_card(token, chat_id, profile)
-        return
-    if stripped == "🔄 查状态":
-        send_message(token, chat_id, handle_status(profile, token, chat_id), with_keyboard=True)
-        return
-    if stripped == "🚀 一键开机":
-        msg, _ = start_sniper_for_profile(profile, token, chat_id)
-        send_message(token, chat_id, msg, with_keyboard=True)
-        return
-    if stripped == "🛑 一键关机":
-        slots = discover_slot_states(profile)
-        send_message(token, chat_id, build_down_menu_text(slots), reply_markup=build_down_menu_markup(slots))
+    if _handle_bottom_keyboard_button(stripped, profile, token, chat_id):
         return
     if not stripped.startswith("/"):
         return
@@ -4465,43 +5138,7 @@ def handle_text_action(text: str, token: str, chat_id: str) -> None:
     cmd = parts[0].split("@", 1)[0].lower()
     arg = parts[1].strip() if len(parts) > 1 else ""
     log(f"received authorized command: {cmd}", token, chat_id)
-
-    if cmd == "/panel":
-        send_panel_card(token, chat_id, profile)
-    elif cmd == "/start":
-        push_welcome_and_panel(token, chat_id)
-    elif cmd == "/up":
-        msg, _ = start_sniper_for_profile(profile, token, chat_id)
-        send_message(token, chat_id, msg, with_keyboard=True)
-    elif cmd == "/race":
-        _handle_race_command(arg, profile, token, chat_id)
-    elif cmd == "/down":
-        _handle_down_command(arg, profile, token, chat_id)
-    elif cmd == "/status":
-        send_message(token, chat_id, handle_status(profile, token, chat_id), with_keyboard=True)
-    elif cmd == "/hw":
-        stats = fetch_all_hw_stats(profile, token=token, chat_id=chat_id)
-        send_message(token, chat_id, build_hw_text(profile, stats, token, chat_id), reply_markup=build_hw_markup())
-    elif cmd == "/logs":
-        send_message(token, chat_id, handle_logs(profile, token, chat_id), reply_markup=build_logs_markup())
-    elif cmd in ("/spec", "/specs"):
-        _handle_spec_command(arg, profile, token, chat_id)
-    elif cmd == "/account":
-        _handle_account_command(arg, profile, token, chat_id)
-    elif cmd == "/model":
-        if not arg:
-            cid, _, all_p = get_active_profile()
-            send_message(token, chat_id, build_profiles_text(all_p, cid), reply_markup=build_profiles_markup(all_p, cid))
-        else:
-            try:
-                np = set_active_profile(arg)
-                send_panel_card(token, chat_id, np, note=f"已切换模型为 {np.get('name', arg)}")
-            except KeyError:
-                send_message(token, chat_id, f"❌ 未找到模型：<code>{esc(arg)}</code>", with_keyboard=True)
-    elif cmd == "/help":
-        send_message(token, chat_id, handle_help(profile), with_keyboard=True)
-    else:
-        send_message(token, chat_id, "❓ 未知指令，请发送 /help 查看可用指令。", with_keyboard=True)
+    _dispatch_slash_command(cmd, arg, profile, token, chat_id)
 
 
 def _edit_or_send(msg_id: object, token: str, chat_id: str, text: str, markup: dict | None = None) -> None:
@@ -4659,79 +5296,79 @@ def _handle_down_callback(action: str, msg_id: object, cb_id: str, token: str, c
         _refresh_panel_msg(msg_id, token, chat_id, profile, note=note)
 
 
-def handle_callback_action(cb: dict, token: str, chat_id: str) -> None:
-    cb_id = str(cb.get("id") or "")
-    cb_msg = cb.get("message") or {}
-    msg_id = cb_msg.get("message_id")
-    raw_data = str(cb.get("data") or "").strip()
-    action = raw_data[3:] if raw_data.startswith("cb:") else raw_data
+def _handle_refresh_callback(msg_id: object, cb_id: str, token: str, chat_id: str) -> None:
+    _, profile, _ = get_active_profile()
+    _, cat = load_hardware_catalog()
+    for aid in _safe_load_accounts(profile):
+        if _read_cached_runtime_specs(aid, cat) is None:
+            refresh_account_runtime_specs(aid, cat)
+    _refresh_panel_msg(msg_id, token, chat_id, profile)
+    answer_callback_query(None, token, chat_id, cb_id, text="✅ 状态与余额已刷新")
 
-    log(f"received authorized callback: {action}", token, chat_id)
 
-    if action == "refresh":
-        _, profile, _ = get_active_profile()
-        _, cat = load_hardware_catalog()
-        for aid in _safe_load_accounts(profile):
-            if _read_cached_runtime_specs(aid, cat) is None:
-                refresh_account_runtime_specs(aid, cat)
-        _refresh_panel_msg(msg_id, token, chat_id, profile)
-        answer_callback_query(None, token, chat_id, cb_id, text="✅ 状态与余额已刷新")
-        return
+def _handle_up_callback(msg_id: object, cb_id: str, token: str, chat_id: str) -> None:
+    _, profile, _ = get_active_profile()
+    _, toast = start_sniper_for_profile(profile, token, chat_id)
+    answer_callback_query(None, token, chat_id, cb_id, text=toast)
+    _refresh_panel_msg(msg_id, token, chat_id, profile, note=toast)
 
-    if action == "up":
-        _, profile, _ = get_active_profile()
-        _, toast = start_sniper_for_profile(profile, token, chat_id)
-        answer_callback_query(None, token, chat_id, cb_id, text=toast)
-        _refresh_panel_msg(msg_id, token, chat_id, profile, note=toast)
-        return
 
-    if action in ("launch_menu", "ln_race_menu", "ln_dual_l4") or action.startswith(("ln_race:", "ln_acct:", "ln_sp:", "ln_go:")):
-        _handle_launch_callback(action, msg_id, cb_id, token, chat_id)
-        return
-
-    if action in ("down_menu", "down_ask", "down_all_ask", "down_confirm", "down_all_ok") or action.startswith(("down_slot_ask:", "down_slot_ok:")):
-        _handle_down_callback(action, msg_id, cb_id, token, chat_id)
-        return
-
-    if action == "specs" or action.startswith("spec:"):
-        _handle_spec_callback(action, msg_id, cb_id, token, chat_id)
-        return
-
+def _handle_hw_or_logs_callback(action: str, msg_id: object, cb_id: str, token: str, chat_id: str) -> None:
+    _, profile, _ = get_active_profile()
     if action == "hw":
-        _, profile, _ = get_active_profile()
         answer_callback_query(None, token, chat_id, cb_id, text="📊 正在并发采集在线槽位硬件占用...")
         stats = fetch_all_hw_stats(profile, token=token, chat_id=chat_id)
         _edit_or_send(msg_id, token, chat_id, build_hw_text(profile, stats, token, chat_id), build_hw_markup())
         return
+    _edit_or_send(msg_id, token, chat_id, handle_logs(profile, token, chat_id), build_logs_markup())
+    answer_callback_query(None, token, chat_id, cb_id, text="📜 已更新运行记录")
 
-    if action == "logs":
-        _, profile, _ = get_active_profile()
-        _edit_or_send(msg_id, token, chat_id, handle_logs(profile, token, chat_id), build_logs_markup())
-        answer_callback_query(None, token, chat_id, cb_id, text="📜 已更新运行记录")
-        return
 
+def _handle_profile_callback(action: str, msg_id: object, cb_id: str, token: str, chat_id: str) -> None:
     if action == "profiles":
         current_id, _, all_profiles = get_active_profile()
         _edit_or_send(msg_id, token, chat_id, build_profiles_text(all_profiles, current_id), build_profiles_markup(all_profiles, current_id))
         answer_callback_query(None, token, chat_id, cb_id, text="🧩 请选择要切换的模型")
         return
+    target_id = action.split(":", 1)[1].strip()
+    try:
+        new_profile = set_active_profile(target_id)
+    except KeyError:
+        answer_callback_query(None, token, chat_id, cb_id, text=f"❌ 未找到模型：{target_id}", show_alert=True)
+        return
+    toast = f"✅ 已切换至 {new_profile.get('name', target_id)}"
+    answer_callback_query(None, token, chat_id, cb_id, text=toast)
+    _refresh_panel_msg(msg_id, token, chat_id, new_profile, note=toast)
 
-    if action.startswith("use:"):
-        target_id = action.split(":", 1)[1].strip()
-        try:
-            new_profile = set_active_profile(target_id)
-        except KeyError:
-            answer_callback_query(None, token, chat_id, cb_id, text=f"❌ 未找到模型：{target_id}", show_alert=True)
+
+_CALLBACK_EXACT_GROUPS = (
+    ({"launch_menu", "ln_race_menu", "ln_dual_l4"}, ("ln_race:", "ln_acct:", "ln_sp:", "ln_go:"), _handle_launch_callback),
+    ({"down_menu", "down_ask", "down_all_ask", "down_confirm", "down_all_ok"}, ("down_slot_ask:", "down_slot_ok:"), _handle_down_callback),
+    ({"specs"}, ("spec:",), _handle_spec_callback),
+    ({"sw_menu", "sw_slots"}, ("sw_slot:", "sw_go:"), _handle_swap_callback),
+    ({"profiles"}, ("use:",), _handle_profile_callback),
+    ({"accounts"}, ("acct:", "acct_down:", "acct_up:"), _handle_account_callback),
+    ({"hw", "logs"}, (), _handle_hw_or_logs_callback),
+)
+
+
+def handle_callback_action(cb: dict, token: str, chat_id: str) -> None:
+    cb_id = str(cb.get("id") or "")
+    msg_id = (cb.get("message") or {}).get("message_id")
+    raw_data = str(cb.get("data") or "").strip()
+    action = raw_data[3:] if raw_data.startswith("cb:") else raw_data
+    log(f"received authorized callback: {action}", token, chat_id)
+
+    if action == "refresh":
+        _handle_refresh_callback(msg_id, cb_id, token, chat_id)
+        return
+    if action == "up":
+        _handle_up_callback(msg_id, cb_id, token, chat_id)
+        return
+    for exact_set, prefixes, handler in _CALLBACK_EXACT_GROUPS:
+        if action in exact_set or (prefixes and action.startswith(prefixes)):
+            handler(action, msg_id, cb_id, token, chat_id)
             return
-        toast = f"✅ 已切换至 {new_profile.get('name', target_id)}"
-        answer_callback_query(None, token, chat_id, cb_id, text=toast)
-        _refresh_panel_msg(msg_id, token, chat_id, new_profile, note=toast)
-        return
-
-    if action == "accounts" or action.startswith(("acct:", "acct_down:", "acct_up:")):
-        _handle_account_callback(action, msg_id, cb_id, token, chat_id)
-        return
-
     answer_callback_query(None, token, chat_id, cb_id, text="❓ 未知按钮操作")
 
 
