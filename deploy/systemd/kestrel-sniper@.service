@@ -7,7 +7,7 @@ Type=simple
 @KESTREL_USER_DIRECTIVE@
 WorkingDirectory=@KESTREL_HOME_PATH@
 Environment="KESTREL_HOME=@KESTREL_HOME_ENV@"
-EnvironmentFile=-@KESTREL_HOME_PATH@/.env
+EnvironmentFile=-@KESTREL_HOME_ENVFILE@/.env
 Environment="KESTREL_SYSTEMD_SCOPE=@KESTREL_SYSTEMD_SCOPE@"
 ExecStart=/bin/bash -- "@KESTREL_HOME_EXEC_ARG@/scripts/snipe.sh" --slot %i
 KillMode=process
