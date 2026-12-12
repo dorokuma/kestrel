@@ -1962,6 +1962,8 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.stat(os.path.join(spaced_ka, "profiles.json")).st_mode), 0o600)
             for unit_name in ("kestrel-keepalive.service", "kestrel-bot.service", "kestrel-sniper@.service"):
                 u_txt = pathlib.Path(units_dir, unit_name).read_text(encoding="utf-8")
+                self.assertIn(f"WorkingDirectory={spaced_ka}\n", u_txt)
+                self.assertIn(f"EnvironmentFile=-{spaced_ka}/.env\n", u_txt)
                 self.assertIn(f'Environment="KESTREL_HOME={spaced_ka}"', u_txt)
                 self.assertIn(f'"{spaced_ka}/', u_txt)
                 self.assertNotIn("@KESTREL_", u_txt)
@@ -1974,6 +1976,175 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                 timeout=15,
             )
             self.assertEqual(once_proc.returncode, 0, once_proc.stderr or once_proc.stdout)
+
+    @staticmethod
+    def _stage_minimal_install_tree(dst_ka: str) -> None:
+        import shutil
+
+        os.makedirs(dst_ka, exist_ok=True)
+        for item in ("install.sh", "keepalive.sh", ".env.example", "profiles.example.json", "requirements.txt"):
+            shutil.copy2(os.path.join(_REPO_ROOT, item), os.path.join(dst_ka, item))
+        for sub in ("bin", "scripts", "deploy"):
+            shutil.copytree(os.path.join(_REPO_ROOT, sub), os.path.join(dst_ka, sub))
+
+    def _verify_rendered_units_with_systemd_analyze(self, sd_bin: str, units_dir: str) -> None:
+        import subprocess as sp
+
+        unit_names = ("kestrel-keepalive.service", "kestrel-bot.service", "kestrel-sniper@.service")
+        paths = [os.path.join(units_dir, u) for u in unit_names]
+        help_txt = sp.run([sd_bin, "--help"], capture_output=True, text=True, timeout=10).stdout
+        cmd = [sd_bin]
+        for opt, flag in (("--man", "--man=no"), ("--generators", "--generators=no"), ("--recursive-errors", "--recursive-errors=no")):
+            if opt in help_txt:
+                cmd.append(flag)
+        if "--instance" in help_txt:
+            cmd.extend(["--instance=pro-slot-01", "verify", *paths])
+        else:
+            cmd.extend(["verify", paths[0], paths[1], f"{paths[2]}:kestrel-sniper@pro-slot-01.service"])
+        res = sp.run(cmd, capture_output=True, text=True, timeout=20)
+        self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+        markers = (units_dir, "kestrel-keepalive", "kestrel-bot", "kestrel-sniper")
+        own_diags = [ln for ln in f"{res.stdout}\n{res.stderr}".splitlines() if any(m in ln for m in markers)]
+        self.assertEqual(own_diags, [])
+
+    @staticmethod
+    def _libc_glob_paths(pattern: str) -> list[str] | None:
+        import ctypes
+
+        try:
+            libc = ctypes.CDLL("libc.so.6")
+        except OSError:
+            return None
+        if not hasattr(libc, "glob") or not hasattr(libc, "globfree"):
+            return None
+
+        class _GlobT(ctypes.Structure):
+            _fields_ = [
+                ("gl_pathc", ctypes.c_size_t),
+                ("gl_pathv", ctypes.POINTER(ctypes.c_char_p)),
+                ("gl_offs", ctypes.c_size_t),
+                ("_pad", ctypes.c_void_p * 16),
+            ]
+
+        g = _GlobT()
+        libc.glob.argtypes = [ctypes.c_char_p, ctypes.c_int, ctypes.c_void_p, ctypes.POINTER(_GlobT)]
+        libc.glob.restype = ctypes.c_int
+        libc.globfree.argtypes = [ctypes.POINTER(_GlobT)]
+        libc.globfree.restype = None
+        rc = libc.glob(pattern.encode("utf-8"), 0, None, ctypes.byref(g))
+        try:
+            return [g.gl_pathv[i].decode("utf-8") for i in range(g.gl_pathc)] if rc == 0 else []
+        finally:
+            libc.globfree(ctypes.byref(g))
+
+    def _assert_rendered_torture_units(self, u_dir: str, torture_ka: str, scope: str, cur_user: str) -> None:
+        import re
+        import stat
+
+        unit_names = ("kestrel-keepalive.service", "kestrel-bot.service", "kestrel-sniper@.service")
+        exp_path = torture_ka.replace("%", "%%")
+        exp_envf = re.sub(r"([\\*?\[])", r"\\\1", torture_ka).replace("%", "%%")
+        exp_env = torture_ka.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+        exp_arg = exp_env.replace("$", "$$")
+        for uname in unit_names:
+            up = os.path.join(u_dir, uname)
+            self.assertEqual(stat.S_IMODE(os.stat(up).st_mode), 0o644)
+            txt = pathlib.Path(up).read_text(encoding="utf-8")
+            self.assertIn(f"WorkingDirectory={exp_path}\n", txt)
+            self.assertIn(f"EnvironmentFile=-{exp_envf}/.env\n", txt)
+            self.assertIn(f'Environment="KESTREL_HOME={exp_env}"\n', txt)
+            self.assertNotIn("@KESTREL_", txt)
+            self.assertEqual(f"User={cur_user}\n" in txt, scope == "system")
+        bot_txt = pathlib.Path(u_dir, unit_names[1]).read_text(encoding="utf-8")
+        envf_pat = next(ln[len("EnvironmentFile=-") :] for ln in bot_txt.splitlines() if ln.startswith("EnvironmentFile=-")).replace("%%", "%")
+        glob_hits = self._libc_glob_paths(envf_pat)
+        if glob_hits is not None:
+            self.assertEqual(glob_hits, [os.path.join(torture_ka, ".env")])
+        if scope == "user":
+            self.assertIn(f'"{exp_arg}/.venv/bin/python"', bot_txt)
+        self.assertIn(f'"{exp_arg}/keepalive.sh"', pathlib.Path(u_dir, unit_names[0]).read_text(encoding="utf-8"))
+        self.assertIn(f'"{exp_arg}/scripts/tg_bot.py"', bot_txt)
+        self.assertIn(f'"{exp_arg}/scripts/snipe.sh" --slot %i', pathlib.Path(u_dir, unit_names[2]).read_text(encoding="utf-8"))
+
+    def _assert_install_sh_rejects_inputs(self, torture_ka: str, base_tmp: str, user_units: str) -> None:
+        import subprocess as sp
+
+        for idx, bad_ka in enumerate((os.path.join(base_tmp, "bad\ninject", "ka"), os.path.join(base_tmp, "bad_trail\\"))):
+            self._stage_minimal_install_tree(bad_ka)
+            bad_units = os.path.join(base_tmp, f"bad_units_{idx}")
+            bad_proc = sp.run(
+                ["bash", os.path.join(bad_ka, "install.sh"), "--no-venv", "--skip-pip", "--systemd-user", "--systemd-dir", bad_units],
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(bad_proc.returncode, 2, bad_proc.stderr or bad_proc.stdout)
+            self.assertIn("ERROR:", bad_proc.stderr)
+            self.assertFalse(os.path.exists(os.path.join(bad_units, "kestrel-bot.service")))
+        for bad_user in ("alíce", ""):
+            u_proc = sp.run(
+                ["bash", os.path.join(torture_ka, "install.sh"), "--no-venv", "--skip-pip", "--systemd-user", "--systemd-dir", user_units, "--service-user", bad_user],
+                env=dict(os.environ, LC_ALL="en_US.UTF-8"),
+                capture_output=True,
+                text=True,
+                timeout=20,
+            )
+            self.assertEqual(u_proc.returncode, 2, u_proc.stderr or u_proc.stdout)
+            self.assertIn("ERROR:", u_proc.stderr)
+
+    def test_systemd_unit_special_char_escaping_umask_0077_analyze_verify_and_guard(self) -> None:
+        import pwd
+        import shutil
+        import subprocess as sp
+
+        try:
+            raw_user = pwd.getpwuid(os.geteuid()).pw_name
+        except KeyError:
+            raw_user = "root"
+        cur_user = "root" if raw_user in ("nobody", "nfsnobody") else raw_user
+        sd_bin = shutil.which("systemd-analyze")
+
+        with tempfile.TemporaryDirectory() as base_tmp:
+            torture_ka = os.path.join(base_tmp, 'ka space "dq" \\bs [1] %i %z $dollar')
+            for decoy_leaf in ('ka space "dq" \\bs 1 %i %z $dollar', 'ka space "dq" bs 1 %i %z $dollar'):
+                decoy_ka = os.path.join(base_tmp, decoy_leaf)
+                os.makedirs(decoy_ka, exist_ok=True)
+                pathlib.Path(decoy_ka, ".env").write_text("DECOY=1\n", encoding="utf-8")
+            self._stage_minimal_install_tree(torture_ka)
+            os.makedirs(os.path.join(torture_ka, ".venv", "bin"), exist_ok=True)
+            os.symlink(sys.executable, os.path.join(torture_ka, ".venv", "bin", "python"))
+            sys_units = os.path.join(base_tmp, "sys_units")
+            user_units = os.path.join(base_tmp, "user_units")
+            pk_dir = os.path.join(base_tmp, "polkit_d")
+
+            for scope, u_dir, extra_args in (
+                ("system", sys_units, ["--no-venv", "--systemd", "--service-user", cur_user, "--polkit-dir", pk_dir]),
+                ("user", user_units, ["--systemd-user"]),
+            ):
+                proc = sp.run(
+                    [
+                        "bash",
+                        "-c",
+                        'umask 0077; exec bash "$1" "${@:2}"',
+                        "_",
+                        os.path.join(torture_ka, "install.sh"),
+                        "--skip-pip",
+                        "--systemd-dir",
+                        u_dir,
+                        *extra_args,
+                    ],
+                    env=dict(os.environ, KESTREL_ASSUME_UID="0", KESTREL_ASSUME_USER=cur_user),
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                )
+                self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
+                self.assertEqual([n for n in os.listdir(u_dir) if n.startswith(".kestrel-unit-")], [])
+                if sd_bin:
+                    self._verify_rendered_units_with_systemd_analyze(sd_bin, u_dir)
+                self._assert_rendered_torture_units(u_dir, torture_ka, scope, cur_user)
+
+            self._assert_install_sh_rejects_inputs(torture_ka, base_tmp, user_units)
 
     def test_non_systemd_local_pid_fallback_and_specs_command_alias(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

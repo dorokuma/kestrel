@@ -5,11 +5,11 @@ Description=Kestrel Google Colab MCP Keepalive & CU Balance Guard
 [Service]
 Type=simple
 @KESTREL_USER_DIRECTIVE@
-WorkingDirectory="@KESTREL_HOME@"
-Environment="KESTREL_HOME=@KESTREL_HOME@"
-EnvironmentFile=-"@KESTREL_HOME@/.env"
+WorkingDirectory=@KESTREL_HOME_PATH@
+Environment="KESTREL_HOME=@KESTREL_HOME_ENV@"
+EnvironmentFile=-@KESTREL_HOME_ENVFILE@/.env
 Environment="KESTREL_SYSTEMD_SCOPE=@KESTREL_SYSTEMD_SCOPE@"
-ExecStart="@KESTREL_HOME@/keepalive.sh"
+ExecStart=/bin/bash -- "@KESTREL_HOME_EXEC_ARG@/keepalive.sh"
 Restart=always
 RestartSec=10
 
