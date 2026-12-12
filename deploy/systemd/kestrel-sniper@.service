@@ -5,11 +5,11 @@ Description=Kestrel Google Colab Runtime Sniper (%i)
 [Service]
 Type=simple
 @KESTREL_USER_DIRECTIVE@
-WorkingDirectory="@KESTREL_HOME@"
-Environment="KESTREL_HOME=@KESTREL_HOME@"
-EnvironmentFile=-"@KESTREL_HOME@/.env"
+WorkingDirectory=@KESTREL_HOME_PATH@
+Environment="KESTREL_HOME=@KESTREL_HOME_ENV@"
+EnvironmentFile=-@KESTREL_HOME_PATH@/.env
 Environment="KESTREL_SYSTEMD_SCOPE=@KESTREL_SYSTEMD_SCOPE@"
-ExecStart="@KESTREL_HOME@/scripts/snipe.sh" --slot %i
+ExecStart=/bin/bash -- "@KESTREL_HOME_EXEC_ARG@/scripts/snipe.sh" --slot %i
 KillMode=process
 Restart=on-failure
 RestartSec=15

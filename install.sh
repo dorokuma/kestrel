@@ -2,7 +2,12 @@
 # Bootstrap Kestrel virtualenv, local configuration files, and optional systemd units.
 set -euo pipefail
 
-KA="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+_ka_nl=$'\n'
+_ka_dir="$(dirname -- "${BASH_SOURCE[0]}" && printf x)"
+_ka_dir="${_ka_dir%"${_ka_nl}x"}"
+KA="$(cd -- "$_ka_dir" && pwd && printf x)"
+KA="${KA%"${_ka_nl}x"}"
+unset _ka_nl _ka_dir
 INSTALL_SYSTEMD=0
 INSTALL_SYSTEMD_USER=0
 SYSTEMD_DIR=""
@@ -99,13 +104,37 @@ if sys.version_info < (3, 12):
 PY
 
 if [ "$NO_VENV" -eq 0 ]; then
-  if [ ! -x "$KA/.venv/bin/python" ]; then
-    echo "Creating virtual environment at $KA/.venv ..."
-    "$PY_CMD" -m venv "$KA/.venv"
-  fi
   TARGET_PY="$KA/.venv/bin/python"
 else
   TARGET_PY="$(command -v "$PY_CMD")"
+fi
+
+if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
+  TARGET_PY="$("$PY_CMD" - "$KA" "$TARGET_PY" <<'PY'
+import os, sys
+
+ka, py_raw = sys.argv[1], sys.argv[2]
+py_bin = os.path.abspath(py_raw) if py_raw else ""
+
+for label, val in (("KESTREL_HOME", ka), ("TARGET_PY", py_bin)):
+    if not val or not val.startswith("/"):
+        sys.stderr.write(f"ERROR: {label} must be an absolute path starting with '/': {val!r}\n")
+        sys.exit(2)
+    if any(ord(c) < 32 or ord(c) == 127 for c in val):
+        sys.stderr.write(f"ERROR: {label} contains forbidden ASCII control characters: {val!r}\n")
+        sys.exit(2)
+    if val[-1].isspace() or val.endswith("\\"):
+        sys.stderr.write(f"ERROR: {label} must not end with whitespace or a trailing backslash: {val!r}\n")
+        sys.exit(2)
+
+sys.stdout.write(py_bin)
+PY
+)"
+fi
+
+if [ "$NO_VENV" -eq 0 ] && [ ! -x "$KA/.venv/bin/python" ]; then
+  echo "Creating virtual environment at $KA/.venv ..."
+  "$PY_CMD" -m venv "$KA/.venv"
 fi
 
 if [ "$SKIP_PIP" -eq 0 ]; then
@@ -181,8 +210,34 @@ if [ "$INSTALL_SYSTEMD" -eq 1 ]; then
   mkdir -p "$SYSTEMD_DIR"
   for unit in kestrel-keepalive.service kestrel-bot.service kestrel-sniper@.service; do
     "$PY_CMD" - "$KA/deploy/systemd/$unit" "$SYSTEMD_DIR/$unit" "$KA" "$TARGET_PY" "$SYSTEMD_SCOPE" "$SVC_USER" <<'PY'
-import pathlib, sys
-src, dst, ka, py_bin, scope, svc_user = sys.argv[1:7]
+import os, pathlib, sys, tempfile
+
+src, dst, ka, py_raw, scope, svc_user = sys.argv[1:7]
+py_bin = os.path.abspath(py_raw) if py_raw else ""
+for label, val in (("KESTREL_HOME", ka), ("TARGET_PY", py_bin)):
+    if not val or not val.startswith("/"):
+        sys.stderr.write(f"ERROR: {label} must be an absolute path starting with '/': {val!r}\n")
+        sys.exit(2)
+    if any(ord(c) < 32 or ord(c) == 127 for c in val):
+        sys.stderr.write(f"ERROR: {label} contains forbidden ASCII control characters: {val!r}\n")
+        sys.exit(2)
+    if val[-1].isspace() or val.endswith("\\"):
+        sys.stderr.write(f"ERROR: {label} must not end with whitespace or a trailing backslash: {val!r}\n")
+        sys.exit(2)
+
+
+def _esc_path(val: str) -> str:
+    return val.replace("%", "%%")
+
+
+def _esc_dq(val: str) -> str:
+    return val.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")
+
+
+def _esc_exec_arg(val: str) -> str:
+    return _esc_dq(val).replace("$", "$$")
+
+
 text = pathlib.Path(src).read_text(encoding="utf-8")
 if scope == "user":
     text = text.replace("@KESTREL_UNIT_DEPS@\n", "").replace("@KESTREL_UNIT_DEPS@", "")
@@ -193,12 +248,28 @@ else:
     text = text.replace("@KESTREL_USER_DIRECTIVE@", f"User={svc_user}")
     wanted_by = "multi-user.target"
 text = (
-    text.replace("@KESTREL_HOME@", ka)
-    .replace("@KESTREL_PYTHON@", py_bin)
+    text.replace("@KESTREL_HOME_PATH@", _esc_path(ka))
+    .replace("@KESTREL_HOME_ENV@", _esc_dq(ka))
+    .replace("@KESTREL_HOME_EXEC@", _esc_dq(ka))
+    .replace("@KESTREL_PYTHON_EXEC@", _esc_dq(py_bin))
+    .replace("@KESTREL_HOME_EXEC_ARG@", _esc_exec_arg(ka))
+    .replace("@KESTREL_PYTHON_EXEC_ARG@", _esc_exec_arg(py_bin))
     .replace("@KESTREL_SYSTEMD_SCOPE@", scope)
     .replace("@KESTREL_WANTED_BY@", wanted_by)
 )
-pathlib.Path(dst).write_text(text, encoding="utf-8")
+dst_p = pathlib.Path(dst)
+fd, tmp = tempfile.mkstemp(prefix=".kestrel-unit-", suffix=".tmp", dir=str(dst_p.parent))
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as wf:
+        wf.write(text)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, dst)
+finally:
+    if os.path.exists(tmp):
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 PY
     if [ "$SYSTEMD_SCOPE" = "user" ]; then
       echo "Rendered $SYSTEMD_DIR/$unit (scope=user)"

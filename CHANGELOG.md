@@ -4,6 +4,11 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.4] - 2026-12-12
+
+### Fixed
+- Fixed `systemd` unit syntax, specifier/quote/dollar escaping, `umask 0077` file permissions, and path-injection validation across `deploy/systemd/*.service` and `install.sh`: removed invalid outer double quotes from `WorkingDirectory=` and `EnvironmentFile=-`, split unit path substitutions into context-specific `@KESTREL_HOME_PATH@`, `@KESTREL_HOME_ENV@`, `@KESTREL_HOME_EXEC_ARG@`, and `@KESTREL_PYTHON_EXEC_ARG@` placeholders with FHS `/bin/bash` and `/bin/sh -c 'exec "$$1" "$$2"'` entrypoints so `systemd-analyze verify` and runtime `execve` succeed even when installation or `.venv` paths contain spaces, quotes, backslashes, `%` specifiers, or `$` tokens, enforced atomic `0644` `.service` writes, and rejected ASCII control characters, trailing whitespace, and trailing backslashes with exit code `2`.
+
 ## [0.2.3] - 2026-12-11
 
 ### Fixed
