@@ -464,6 +464,9 @@ IN_CREATE_RPC=0
 LIST_TMP=""
 CREATE_TMP=""
 INFLIGHT_TMP=""
+DEPLOY_PROF_TMP=""
+DEPLOY_COMPAT_TMP=""
+REBOUND_SAME_RUNTIME=0
 
 log() {
   local line
@@ -533,6 +536,8 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
         data.pop("runtime_name", None)
     if t_err:
         data["last_error"] = t_err
+    elif t_status in ("online", "starting", "deploying"):
+        data.pop("last_error", None)
     fd, tmp = tempfile.mkstemp(prefix=f".{t_slot}.", dir=tasks_dir)
     try:
         os.fchmod(fd, 0o600)
@@ -552,6 +557,8 @@ _cleanup_sniper_ephemeral() {
   [ -n "${LIST_TMP:-}" ] && rm -f "$LIST_TMP"
   [ -n "${CREATE_TMP:-}" ] && rm -f "$CREATE_TMP"
   [ -n "${INFLIGHT_TMP:-}" ] && rm -f "$INFLIGHT_TMP"
+  [ -n "${DEPLOY_PROF_TMP:-}" ] && rm -f "$DEPLOY_PROF_TMP"
+  [ -n "${DEPLOY_COMPAT_TMP:-}" ] && rm -f "$DEPLOY_COMPAT_TMP"
   rm -f "$KA/state/$SLOT/.sniper.pid.$$"
   local _spid_f="$KA/state/$SLOT/sniper.pid"
   if [ -f "$_spid_f" ]; then
@@ -702,7 +709,7 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
     pre_port = int(my_td.get("local_port") or 0) if isinstance(my_td, dict) else 0
     my_st = str(my_td.get("status") or "").strip() if isinstance(my_td, dict) else ""
     chosen = 0
-    if pre_port > 0 and my_st in ("sniping", "deploying", "online") and pre_port not in claimed and (own_bound or pre_port not in listen or bool(race_id)):
+    if pre_port > 0 and my_st in ("sniping", "deploying", "online", "deploy_failed") and pre_port not in claimed and (own_bound or pre_port not in listen or bool(race_id)):
         chosen = pre_port
     else:
         cands = ([cur_p] if cur_p > 0 else []) + [p for p in pool if p != cur_p]
@@ -747,10 +754,56 @@ PY
   fi
 }
 
+probe_local_http_health() {
+  local p="${1:-0}" max_t="${2:-3}"
+  [ "$p" -gt 0 ] 2>/dev/null || return 1
+  curl -fsS --max-time "$max_t" -o /dev/null "http://127.0.0.1:${p}/health" 2>/dev/null
+}
+
+is_local_tunnel_http_responsive() {
+  local p="${1:-0}" max_t="${2:-2}" _code=""
+  [ "$p" -gt 0 ] 2>/dev/null || return 1
+  _code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time "$max_t" "http://127.0.0.1:${p}/health" 2>/dev/null || echo "000")
+  case "$_code" in
+    [2-5][0-9][0-9]) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+cleanup_stale_host_relay_port() {
+  local p="${1:-0}" hs_dir="$DEFAULT_KA/scripts"
+  [ "$p" -gt 0 ] 2>/dev/null || return 0
+  [ -f "$KA/scripts/hot_swap.py" ] && hs_dir="$KA/scripts"
+  "$VENV_PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); import hot_swap; hot_swap._cleanup_host_relay_port(sys.argv[2], sys.argv[3], int(sys.argv[4]))' "$hs_dir" "$KA" "$SLOT" "$p" >/dev/null 2>&1 || true
+}
+
+read_prev_task_status() {
+  local tf="$KA/state/tasks/$SLOT.json"
+  [ -f "$tf" ] || return 0
+  "$VENV_PY" - "$tf" <<'PY' 2>/dev/null || true
+import json, pathlib, sys
+try:
+    d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}
+    if isinstance(d, dict):
+        print(str(d.get("status") or "").strip())
+except Exception:
+    pass
+PY
+}
+
+should_force_rebound_tunnel_heal() {
+  [ "${REBOUND_SAME_RUNTIME:-0}" -eq 1 ] || return 1
+  [ "${PREV_TASK_STATUS:-}" = "deploy_failed" ] && return 0
+  if [ "${LOCAL_PORT:-0}" -gt 0 ] 2>/dev/null && [ "${KESTREL_SKIP_LOCAL_HEALTH:-0}" != "1" ]; then
+    is_local_tunnel_http_responsive "$LOCAL_PORT" 2 || return 0
+  fi
+  return 1
+}
+
 guard_race_shared_port_ready() {
   [ -n "$RACE_ID" ] || return 0
   [ "${LOCAL_PORT:-0}" -gt 0 ] 2>/dev/null || return 0
-  curl -sf --max-time 3 "http://127.0.0.1:${LOCAL_PORT}/health" 2>/dev/null | grep -q '"ok"' || return 0
+  probe_local_http_health "$LOCAL_PORT" 3 || return 0
   local win_slot=""
   [ -f "$KA/state/races/${RACE_ID}.winner" ] && win_slot=$(tr -d '[:space:]' < "$KA/state/races/${RACE_ID}.winner" 2>/dev/null || true)
   if [ "$win_slot" != "$SLOT" ] || [ ! -s "$KA/bound/$SLOT" ]; then
@@ -766,7 +819,7 @@ guard_existing_service() {
   if [ "$DEPLOY_MODE" = "deploy" ] && [ "${LOCAL_PORT:-0}" -gt 0 ]; then
     guard_race_shared_port_ready
     if [ -s "$KA/bound/$SLOT" ] && [ "${CREATED_BY_SELF:-0}" -eq 0 ] && ! is_port_claimed_by_other_slot "$LOCAL_PORT"; then
-      if curl -sf --max-time 3 "http://127.0.0.1:${LOCAL_PORT}/health" 2>/dev/null | grep -q '"ok"'; then
+      if probe_local_http_health "$LOCAL_PORT" 3; then
         log "已检测到 127.0.0.1:${LOCAL_PORT}/health 正常，跳过重复抢机/部署"
         update_task_json "$SLOT" "online"
         exit 0
@@ -1040,6 +1093,7 @@ RPY
   fi
 }
 
+PREV_TASK_STATUS=$(read_prev_task_status)
 check_race_lost_or_stop
 allocate_or_confirm_deploy_port
 guard_existing_service
@@ -1083,6 +1137,12 @@ PY
 }
 
 arm_slot_keepalive() {
+  local _prev_bound="" _cur_sess=""
+  [ -f "$KA/bound/$SLOT" ] && _prev_bound=$(tr -d '[:space:]' < "$KA/bound/$SLOT" 2>/dev/null || true)
+  REBOUND_SAME_RUNTIME=0
+  if [ -n "$_prev_bound" ] && [ "$_prev_bound" = "$RUNTIME_NAME" ]; then
+    REBOUND_SAME_RUNTIME=1
+  fi
   if ! try_claim_bound_runtime "$RUNTIME_NAME"; then
     rm -f "$INFLIGHT_FILE"
     log "WARN: runtime ${RUNTIME_NAME} already claimed by another slot; retrying snipe loop"
@@ -1094,11 +1154,20 @@ arm_slot_keepalive() {
     "$KA/state/$SLOT/auth-state" \
     "$KA/state/$SLOT/exec-alert" \
     "$KA/state/$SLOT/exec-fails" \
-    "$KA/state/$SLOT/mcp_session" \
+    "$KA/state/$SLOT/tunnel-heal.cooldown" \
     "$KA/state/$SLOT/connection.json" \
     "$KA/state/$SLOT/stop-pending" \
     "$KA/state/$SLOT/identity-alert" \
     "$KA/state/$SLOT/unknown-alert"
+  if [ "$REBOUND_SAME_RUNTIME" -eq 0 ]; then
+    rm -f "$KA/state/$SLOT/tunnel-fails"
+  fi
+  if [ -f "$KA/state/$SLOT/mcp_session" ]; then
+    _cur_sess=$(tr -d '[:space:]' < "$KA/state/$SLOT/mcp_session" 2>/dev/null || true)
+    if [ "$REBOUND_SAME_RUNTIME" -eq 0 ] || [[ "$_cur_sess" != "${RUNTIME_NAME}/sessions/"* ]]; then
+      rm -f "$KA/state/$SLOT/mcp_session"
+    fi
+  fi
   touch "$KA/want/$SLOT"
   return 0
 }
@@ -1548,8 +1617,9 @@ except Exception:
           if is_protected_by_other_slot "$RUNTIME_NAME"; then
             _del_ok=1
           else
+            _DEL_ARGS=$("$VENV_PY" -c 'import json, sys; print(json.dumps({"name": sys.argv[1]}))' "$RUNTIME_NAME")
             for _try in 1 2; do
-              if timeout 30 "$MCP_ACCT" "$ACCT" delete_runtime "{\"name\":\"${RUNTIME_NAME}\"}" >/dev/null 2>&1; then
+              if timeout 30 "$MCP_ACCT" "$ACCT" delete_runtime "$_DEL_ARGS" >/dev/null 2>&1; then
                 log "redundant runtime ${RUNTIME_NAME} deleted (attempt=${_try})"
                 _del_ok=1
                 break
@@ -1597,20 +1667,28 @@ done
 log "keepalive armed: bound/${SLOT}=${RUNTIME_NAME}, want/${SLOT} created, dead/auth-stopped cleared"
 
 if [ "$DEPLOY_MODE" = "keepalive_only" ] || [ "$SUPPORTS_DEPLOY" = "0" ]; then
+  rm -f "$KA/state/$SLOT/tunnel-fails"
   update_task_json "$SLOT" "online" "$RUNTIME_NAME"
   log "keepalive-only runtime ready (${SPEC_LABEL}); skipping model deploy"
-  notify_tg "✅ [${SLOT}] 抢到 Colab ${SPEC_LABEL}（${ACCT} · ${TIER} · 纯保活），已接入心跳保活：${RUNTIME_NAME}"
+  if [ "$REBOUND_SAME_RUNTIME" -eq 0 ]; then
+    notify_tg "✅ [${SLOT}] 抢到 Colab ${SPEC_LABEL}（${ACCT} · ${TIER} · 纯保活），已接入心跳保活：${RUNTIME_NAME}"
+  fi
   exit 0
 fi
 
 update_task_json "$SLOT" "deploying" "$RUNTIME_NAME"
-notify_tg "✅ [${SLOT}] 抢到 Colab ${SPEC_LABEL}（${ACCT} · ${TIER}$(format_deploy_port_suffix)），已接入保活并开始自动部署：${RUNTIME_NAME}"
+if [ "$REBOUND_SAME_RUNTIME" -eq 0 ]; then
+  notify_tg "✅ [${SLOT}] 抢到 Colab ${SPEC_LABEL}（${ACCT} · ${TIER}$(format_deploy_port_suffix)），已接入保活并开始自动部署：${RUNTIME_NAME}"
+fi
 
 check_race_lost_or_stop
 log "starting auto-deploy on ${RUNTIME_NAME} (account=${ACCT}, slot=${SLOT}, spec=${SPEC_LABEL}, port=${LOCAL_PORT})"
-mapfile -t _DEPLOY_ENV_JSON < <("$VENV_PY" - "$KA" "$PROFILE_ID" "$SPEC_ID" <<'PY' 2>/dev/null || true
+DEPLOY_PROF_TMP=$(mktemp /tmp/snipe_pjson.XXXXXX)
+DEPLOY_COMPAT_TMP=$(mktemp /tmp/snipe_cjson.XXXXXX)
+DEPLOY_ENV_RC=0
+"$VENV_PY" - "$KA" "$PROFILE_ID" "$SPEC_ID" "$DEPLOY_PROF_TMP" "$DEPLOY_COMPAT_TMP" <<'PY' || DEPLOY_ENV_RC=$?
 import json, pathlib, sys
-ka, pid, sid = sys.argv[1:4]
+ka, pid, sid, prof_out, compat_out = sys.argv[1:6]
 p = pathlib.Path(ka, "profiles.json")
 raw = json.loads(p.read_text(encoding="utf-8")) if p.is_file() else {}
 profs = raw.get("profiles") if isinstance(raw.get("profiles"), dict) else {}
@@ -1626,38 +1704,94 @@ for k, v in profs.items():
         d = dict(v)
         d["id"] = str(k).strip()
         compat[d["id"]] = d
-print(json.dumps(cur, ensure_ascii=False))
-print(json.dumps(compat, ensure_ascii=False))
+pathlib.Path(prof_out).write_text(json.dumps(cur, ensure_ascii=False), encoding="utf-8")
+pathlib.Path(compat_out).write_text(json.dumps(compat, ensure_ascii=False), encoding="utf-8")
 PY
-)
-export KESTREL_PROFILE_ID="$PROFILE_ID"
-export KESTREL_SPEC_ID="$SPEC_ID"
-export KESTREL_DEPLOY_PHASE="full"
-export KESTREL_PROFILE_JSON="${_DEPLOY_ENV_JSON[0]:-{}}"
-export KESTREL_COMPATIBLE_PROFILES_JSON="${_DEPLOY_ENV_JSON[1]:-{}}"
-_EXTRA_DEPLOY_ARGS=()
-if grep -q "KESTREL_SUPPORTS_DEPLOY_PHASES" "$DEPLOY_PY" 2>/dev/null; then
-  _EXTRA_DEPLOY_ARGS=(--profile "$PROFILE_ID" --phase full)
-fi
-"$VENV_PY" "$DEPLOY_PY" "$RUNTIME_NAME" --account "$ACCT" --slot "$SLOT" --spec-label "$SPEC_LABEL" --local-port "$LOCAL_PORT" --log-file "$LOG" "${_EXTRA_DEPLOY_ARGS[@]}" &
-CHILD_PID=$!
+mkdir -p "$KA/state/$SLOT"
+exec 8>"$KA/state/$SLOT/switch.lock"
+flock -x 8
+
 DEPLOY_RC=0
-wait "$CHILD_PID" || DEPLOY_RC=$?
-CHILD_PID=""
+DEPLOY_ERR_TAG=""
+if [ "$DEPLOY_ENV_RC" -ne 0 ]; then
+  DEPLOY_RC="$DEPLOY_ENV_RC"
+  DEPLOY_ERR_TAG="deploy_env_json_failed:rc=${DEPLOY_ENV_RC}"
+  rm -f "$DEPLOY_PROF_TMP" "$DEPLOY_COMPAT_TMP"
+  DEPLOY_PROF_TMP=""
+  DEPLOY_COMPAT_TMP=""
+else
+  export KESTREL_PROFILE_ID="$PROFILE_ID"
+  export KESTREL_SPEC_ID="$SPEC_ID"
+  export KESTREL_DEPLOY_PHASE="full"
+  export KESTREL_PROFILE_JSON
+  export KESTREL_COMPATIBLE_PROFILES_JSON
+  KESTREL_PROFILE_JSON=$(cat "$DEPLOY_PROF_TMP")
+  KESTREL_COMPATIBLE_PROFILES_JSON=$(cat "$DEPLOY_COMPAT_TMP")
+  rm -f "$DEPLOY_PROF_TMP" "$DEPLOY_COMPAT_TMP"
+  DEPLOY_PROF_TMP=""
+  DEPLOY_COMPAT_TMP=""
+  _FORCE_REBOUND_HEAL=0
+  if should_force_rebound_tunnel_heal; then
+    _FORCE_REBOUND_HEAL=1
+    cleanup_stale_host_relay_port "$LOCAL_PORT"
+  fi
+  _EXTRA_DEPLOY_ARGS=()
+  if grep -q "KESTREL_SUPPORTS_DEPLOY_PHASES" "$DEPLOY_PY" 2>/dev/null; then
+    _EXTRA_DEPLOY_ARGS=(--profile "$PROFILE_ID" --phase full)
+    if [ "$_FORCE_REBOUND_HEAL" -eq 1 ]; then
+      _EXTRA_DEPLOY_ARGS+=(--force)
+    fi
+  elif [ "$_FORCE_REBOUND_HEAL" -eq 1 ] && grep -q -- "--force" "$DEPLOY_PY" 2>/dev/null; then
+    _EXTRA_DEPLOY_ARGS+=(--force)
+  fi
+  "$VENV_PY" "$DEPLOY_PY" "$RUNTIME_NAME" --account "$ACCT" --slot "$SLOT" --spec-label "$SPEC_LABEL" --local-port "$LOCAL_PORT" --log-file "$LOG" "${_EXTRA_DEPLOY_ARGS[@]}" 8>&- &
+  CHILD_PID=$!
+  wait "$CHILD_PID" || DEPLOY_RC=$?
+  CHILD_PID=""
+fi
+
+if [ "$DEPLOY_RC" -eq 0 ] && [ "${LOCAL_PORT:-0}" -gt 0 ] 2>/dev/null && [ "${KESTREL_SKIP_LOCAL_HEALTH:-0}" != "1" ]; then
+  _hw_sec="${KESTREL_SNIPE_HEALTH_WAIT_SEC:-20}"
+  _hw_dead_ms=$(( $(date +%s%3N) + _hw_sec * 1000 ))
+  _hw_ok=0
+  while true; do
+    if probe_local_http_health "$LOCAL_PORT" 3; then
+      _hw_ok=1
+      break
+    fi
+    [ "$(date +%s%3N)" -ge "$_hw_dead_ms" ] && break
+    interruptible_sleep 0.5
+  done
+  if [ "$_hw_ok" -ne 1 ]; then
+    DEPLOY_RC=69
+    DEPLOY_ERR_TAG="local_health_unreachable:${LOCAL_PORT}"
+    log "ERROR: deploy script exited 0 but local tunnel 127.0.0.1:${LOCAL_PORT}/health failed within ${_hw_sec}s"
+  fi
+fi
+
 if [ "$DEPLOY_RC" -eq 0 ]; then
+  rm -f "$KA/state/$SLOT/tunnel-fails"
   if [ -f "$KA/want/$SLOT" ]; then
     update_task_json "$SLOT" "online" "$RUNTIME_NAME"
   fi
+  exec 8>&-
   log "deployment completed and verified; sniper exiting cleanly (keepalive held by ${KEEPALIVE_UNIT})"
   exit 0
 else
   if [ -f "$KA/want/$SLOT" ]; then
-    update_task_json "$SLOT" "deploy_failed" "$RUNTIME_NAME" "rc=${DEPLOY_RC}"
-    log "ERROR: deployment script failed (rc=${DEPLOY_RC})"
+    update_task_json "$SLOT" "deploy_failed" "$RUNTIME_NAME" "${DEPLOY_ERR_TAG:-rc=${DEPLOY_RC}}"
+    exec 8>&-
+    log "ERROR: deployment failed (${DEPLOY_ERR_TAG:-rc=${DEPLOY_RC}})"
     LAST_ERR=$(tail -n 5 "$LOG" 2>/dev/null || true)
     LAST_ERR=$(sanitize_one_line "$LAST_ERR" 220)
-    notify_tg "❌ [${SLOT}] ${PROFILE_ID} (${TIER} · ${SPEC_LABEL}$(format_deploy_port_suffix)) 自动部署失败 (rc=${DEPLOY_RC})：${LAST_ERR:-see $(basename "$LOG")}"
+    notify_tg "❌ [${SLOT}] ${PROFILE_ID} (${TIER} · ${SPEC_LABEL}$(format_deploy_port_suffix)) 自动部署失败 (${DEPLOY_ERR_TAG:-rc=${DEPLOY_RC}})：${LAST_ERR:-see $(basename "$LOG")}"
+    _fail_cd="${KESTREL_DEPLOY_FAIL_COOLDOWN_SEC:-45}"
+    if awk "BEGIN{exit !(${_fail_cd:-0} > 0)}" 2>/dev/null; then
+      log "cooling down ${_fail_cd}s before sniper exit to prevent restart storm"
+      interruptible_sleep "$_fail_cd"
+    fi
   else
+    exec 8>&-
     log "deployment exited after want/${SLOT} cleared (rc=${DEPLOY_RC})"
   fi
   exit "$DEPLOY_RC"

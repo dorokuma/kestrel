@@ -120,19 +120,18 @@
       "compatible_specs": ["l4", "g4", "a100", "a100-hm", "h100"],
       "desc": "Run examples/post_boot_hook.py over Colab MCP after GPU allocation"
     },
-    "llama-swap-coder": {
-      "name": "Qwen Coder (llama-swap)",
+    "llama-direct-coder": {
+      "name": "Qwen Coder (llama-server direct)",
       "short_name": "Qwen-Coder",
       "gpu": "L4",
       "shape": "SHAPE_STANDARD",
       "local_port": 18090,
-      "deploy_script": "examples/llama_swap_hook.py",
+      "deploy_script": "examples/llama_server_hook.py",
       "compatible_specs": ["l4", "g4", "a100", "a100-hm", "h100"],
-      "desc": "Queued zero-error GGUF serving via llama-swap on :18080",
-      "llama_swap": {
+      "desc": "Direct native llama-server GGUF serving on :18080 with resumable weight pull and auto-healing reverse tunnel",
+      "llama_server": {
         "model_id": "qwen-coder-gguf",
-        "cmd": "/content/llama-bin/llama-server --host 127.0.0.1 --port ${PORT} -m /content/models/qwen-coder.gguf -ngl 99 -fa on",
-        "aliases": ["coder"],
+        "cmd": "/content/llama-bin/llama-server --host 127.0.0.1 --port ${PORT} --alias qwen-coder-gguf -m /content/models/qwen-coder.gguf -ngl 99 -fa on",
         "min_free_gb": 16,
         "weights": [
           {
@@ -142,24 +141,45 @@
         ]
       }
     },
-    "llama-swap-reasoning": {
-      "name": "DeepSeek R1 Distill (llama-swap)",
+    "llama-direct-reasoning": {
+      "name": "DeepSeek R1 Distill (llama-server direct)",
       "short_name": "R1-Distill",
       "gpu": "L4",
       "shape": "SHAPE_STANDARD",
       "local_port": 18090,
-      "deploy_script": "examples/llama_swap_hook.py",
+      "deploy_script": "examples/llama_server_hook.py",
       "compatible_specs": ["l4", "g4", "a100", "a100-hm", "h100"],
-      "desc": "Hot-swappable reasoning profile sharing the llama-swap router",
-      "llama_swap": {
+      "desc": "In-place hot-swappable reasoning profile using native llama-server on :18080",
+      "llama_server": {
         "model_id": "r1-distill-gguf",
-        "cmd": "/content/llama-bin/llama-server --host 127.0.0.1 --port ${PORT} -m /content/models/r1-distill.gguf -ngl 99 -fa on",
-        "aliases": ["reasoning"],
+        "cmd": "/content/llama-bin/llama-server --host 127.0.0.1 --port ${PORT} --alias r1-distill-gguf -m /content/models/r1-distill.gguf -ngl 99 -fa on",
         "min_free_gb": 16,
         "weights": [
           {
             "url": "https://huggingface.co/example-org/example-reasoning-gguf/resolve/main/model.gguf",
             "path": "/content/models/r1-distill.gguf"
+          }
+        ]
+      }
+    },
+    "llama-swap-coder": {
+      "name": "Qwen Coder (llama-swap)",
+      "short_name": "Qwen-Swap",
+      "gpu": "L4",
+      "shape": "SHAPE_STANDARD",
+      "local_port": 18090,
+      "deploy_script": "examples/llama_swap_hook.py",
+      "compatible_specs": ["l4", "g4", "a100", "a100-hm", "h100"],
+      "desc": "Optional llama-swap router hook with FIFO request queuing on :18080",
+      "llama_swap": {
+        "model_id": "qwen-coder-gguf",
+        "cmd": "/content/llama-bin/llama-server --host 127.0.0.1 --port ${PORT} -m /content/models/qwen-coder.gguf -ngl 99 -fa on",
+        "aliases": ["coder"],
+        "min_free_gb": 16,
+        "weights": [
+          {
+            "url": "https://huggingface.co/example-org/example-coder-gguf/resolve/main/model.gguf",
+            "path": "/content/models/qwen-coder.gguf"
           }
         ]
       }
