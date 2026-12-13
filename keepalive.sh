@@ -599,49 +599,38 @@ classify_probe_error(){
   return 1
 }
 
-check_slot_tunnel_watchdog(){
+resolve_slot_tunnel_target(){
   local t_json="$KA/state/tasks/$M.json"
-  [ -f "$t_json" ] || return 0
-  [ -f "$M_STATE/switch.pid" ] || [ -f "$M_STATE/switch_state.json" ] && return 0
-  local meta _tw_port _tw_prof
-  meta=$(python3 - "$t_json" <<'PY' 2>/dev/null || true
+  [ -f "$t_json" ] || return 1
+  if [ -f "$M_STATE/switch.pid" ] || [ -f "$M_STATE/switch_state.json" ]; then
+    return 1
+  fi
+  "${MCP_PY:-python3}" - "$t_json" <<'PY' 2>/dev/null
 import json, pathlib, sys
 try:
     d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}
 except Exception:
-    sys.exit(0)
+    sys.exit(1)
 if isinstance(d, dict) and d.get("status") in ("online", "deploy_failed") and d.get("deploy_mode") == "deploy":
     pt = int(d.get("local_port") or 0)
     pf = str(d.get("profile_id") or "").strip()
     if pt > 0 and pf:
         print(f"{pt} {pf}")
+        sys.exit(0)
+sys.exit(1)
 PY
-  )
-  [ -n "$meta" ] || return 0
-  read -r _tw_port _tw_prof <<< "$meta"
-  [ -n "$_tw_port" ] && [ -n "$_tw_prof" ] || return 0
-  local p_to="${KESTREL_TUNNEL_PROBE_TIMEOUT_SEC:-3}" _tw_code
-  _tw_code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time "$p_to" "http://127.0.0.1:${_tw_port}/health" 2>/dev/null || echo "000")
-  if [ "$_tw_code" = "200" ] || [ "$_tw_code" = "503" ]; then
-    rm -f "$M_STATE/tunnel-fails"
-    return 0
-  fi
+}
+
+trigger_slot_tunnel_self_heal(){
+  local _tw_port="$1" _tw_prof="$2"
   local tf_p="$M_STATE/tunnel-fails" cd_p="$M_STATE/tunnel-heal.cooldown"
-  local need="${KESTREL_TUNNEL_FAIL_THRESHOLD:-2}" cd_sec="${KESTREL_TUNNEL_HEAL_COOLDOWN_SEC:-180}"
-  local cur_tf=0
-  [ -f "$tf_p" ] && cur_tf=$(tr -dc '0-9' < "$tf_p" 2>/dev/null || echo 0)
-  [ -z "$cur_tf" ] && cur_tf=0
-  cur_tf=$(( cur_tf + 1 ))
-  printf '%s\n' "$cur_tf" > "$tf_p"
-  chmod 600 "$tf_p" 2>/dev/null || true
-  log "[$M] local tunnel health failed (${cur_tf}/${need}) on 127.0.0.1:${_tw_port}/health while remote runtime is alive"
-  [ "$cur_tf" -ge "$need" ] || return 0
-  local now_ts last_cd=0
+  local cd_sec="${KESTREL_TUNNEL_HEAL_COOLDOWN_SEC:-180}" now_ts last_cd=0
   now_ts=$(date +%s)
-  [ -f "$cd_p" ] && last_cd=$(tr -dc '0-9' < "$cd_p" 2>/dev/null || echo 0)
-  [ -z "$last_cd" ] && last_cd=0
-  if [ "$cd_sec" -gt 0 ] 2>/dev/null && [ $(( now_ts - last_cd )) -lt "$cd_sec" ]; then
-    log "[$M] tunnel self-heal in cooldown ($(( now_ts - last_cd ))s < ${cd_sec}s); deferring"
+  if [ -f "$cd_p" ]; then
+    last_cd=$(tr -dc '0-9' < "$cd_p" 2>/dev/null || echo 0)
+  fi
+  if [ "${cd_sec:-0}" -gt 0 ] 2>/dev/null && [ $(( now_ts - ${last_cd:-0} )) -lt "$cd_sec" ]; then
+    log "[$M] tunnel self-heal in cooldown ($(( now_ts - ${last_cd:-0} ))s < ${cd_sec}s); deferring"
     return 0
   fi
   local hs_py="$KA/scripts/hot_swap.py"
@@ -652,6 +641,30 @@ PY
   rm -f "$tf_p"
   log "[$M] triggering background tunnel/service self-heal via hot_swap.py --force (profile=${_tw_prof}, port=${_tw_port})"
   ( exec 9>&-; "$MCP_PY" "$hs_py" --slot "$M" --profile "$_tw_prof" --ka-dir "$KA" --force --notify-tg </dev/null >/dev/null 2>&1 ) &
+}
+
+check_slot_tunnel_watchdog(){
+  local meta="" _tw_port="" _tw_prof=""
+  meta=$(resolve_slot_tunnel_target) || return 0
+  read -r _tw_port _tw_prof <<< "$meta"
+  [ -n "$_tw_port" ] && [ -n "$_tw_prof" ] || return 0
+  local p_to="${KESTREL_TUNNEL_PROBE_TIMEOUT_SEC:-3}" _tw_code
+  _tw_code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time "$p_to" "http://127.0.0.1:${_tw_port}/health" 2>/dev/null || echo "000")
+  if [ "$_tw_code" = "200" ] || [ "$_tw_code" = "503" ]; then
+    rm -f "$M_STATE/tunnel-fails"
+    return 0
+  fi
+  local tf_p="$M_STATE/tunnel-fails" need="${KESTREL_TUNNEL_FAIL_THRESHOLD:-2}" cur_tf=0
+  if [ -f "$tf_p" ]; then
+    cur_tf=$(tr -dc '0-9' < "$tf_p" 2>/dev/null || echo 0)
+  fi
+  cur_tf=$(( ${cur_tf:-0} + 1 ))
+  printf '%s\n' "$cur_tf" > "$tf_p"
+  chmod 600 "$tf_p" 2>/dev/null || true
+  log "[$M] local tunnel health failed (${cur_tf}/${need}) on 127.0.0.1:${_tw_port}/health while remote runtime is alive"
+  if [ "$cur_tf" -ge "$need" ]; then
+    trigger_slot_tunnel_self_heal "$_tw_port" "$_tw_prof"
+  fi
 }
 
 probe_exec(){

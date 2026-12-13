@@ -1071,11 +1071,26 @@ def _cleanup_cross_hook_transition(
         _cleanup_host_relay_port(plan.ka_dir, plan.slot, from_port)
 
 
-def _ensure_clean_target_relay_port(plan: SwapPlan, port: int, prof: dict) -> bool:
+def _is_local_tunnel_responsive(port: int, timeout: float = 1.5) -> bool:
+    if port <= 0:
+        return False
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{port}/health", method="GET")
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            code = int(resp.status)
+            return 200 <= code < 600
+    except urllib.error.HTTPError as exc:
+        code = int(exc.code)
+        exc.close()
+        return 200 <= code < 600
+    except Exception:
+        return False
+
+
+def _ensure_clean_target_relay_port(plan: SwapPlan, port: int, prev_port: int = 0) -> bool:
     if port <= 0:
         return plan.force
-    hp = _resolve_health_probe_path(prof)
-    if plan.force or not _probe_local_endpoint_200(f"http://127.0.0.1:{port}{hp}", timeout=1.5):
+    if plan.force or prev_port != port or not _is_local_tunnel_responsive(port, timeout=1.5):
         _cleanup_host_relay_port(plan.ka_dir, plan.slot, port)
         return True
     return False
@@ -1091,7 +1106,7 @@ def _rollback_to_deploy_profile(plan: SwapPlan, prev_name: str, tgt_name: str, t
         plan.prev_raw_script,
         plan.prev_local_port,
     )
-    force_rb = _ensure_clean_target_relay_port(plan, plan.prev_local_port, plan.prev_profile)
+    force_rb = _ensure_clean_target_relay_port(plan, plan.prev_local_port, target_port)
     rb_rc = _invoke_hook_phase(
         plan,
         plan.prev_script_path,
@@ -1351,6 +1366,8 @@ def _commit_cutover_success(plan: SwapPlan, target_port: int, prev_name: str, tg
     )
     if not committed:
         return EXIT_SLOT_ABORTED
+    with contextlib.suppress(OSError):
+        os.unlink(os.path.join(plan.ka_dir, "state", plan.slot, "tunnel-fails"))
     _append_slot_log(
         plan, f"ACTION=switch slot={plan.slot} from={plan.prev_profile_id or 'keepalive-only'} to={plan.target_profile_id} port={target_port}"
     )
@@ -1402,7 +1419,7 @@ def _run_swap_phases_locked(plan: SwapPlan, pid_path: str, cutover_tracker: dict
             plan.target_raw_script,
             target_port,
         )
-    force_cut = _ensure_clean_target_relay_port(plan, target_port, plan.target_profile)
+    force_cut = _ensure_clean_target_relay_port(plan, target_port, plan.prev_local_port)
     cut_rc = _invoke_hook_phase(
         plan,
         plan.target_script_path,

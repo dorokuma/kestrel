@@ -92,26 +92,24 @@ def is_rate_limit_error_text(text: str, tool_name: str = "") -> bool:
     return has_freq or bool(_HTTP_429_HEAD_RE.match(raw) or _HTTP_429_HEAD_RE.match(lead))
 
 
+def _matches_head_or_lead(pattern: re.Pattern[str], raw: str, lead: str) -> bool:
+    return bool(pattern.match(raw) or pattern.match(lead))
+
+
 def is_reattachable_error_text(text: str, tool_name: str = "") -> bool:
     raw = str(text or "").strip()
     if not raw:
         return False
     lead = _extract_error_lead(raw)
-    if _PERMANENT_NON_RATE_PREFIX_RE.match(raw) or _PERMANENT_NON_RATE_PREFIX_RE.match(lead):
+    if _matches_head_or_lead(_PERMANENT_NON_RATE_PREFIX_RE, raw, lead):
         return False
     if is_rate_limit_error_text(raw, tool_name=tool_name):
         return True
-    if _HTTP_429_HEAD_RE.match(raw) or _HTTP_429_HEAD_RE.match(lead):
-        return False
-    if _RESOURCE_EXHAUSTED_PREFIX_RE.match(raw) or _RESOURCE_EXHAUSTED_PREFIX_RE.match(lead):
+    if _matches_head_or_lead(_HTTP_429_HEAD_RE, raw, lead) or _matches_head_or_lead(_RESOURCE_EXHAUSTED_PREFIX_RE, raw, lead):
         return False
     if _TRANSIENT_HTTP_RE.match(raw) or "no json-rpc result in sse response stream" in raw.lower():
         return True
-    return bool(
-        _DEADLINE_RE.search(raw)
-        or _TRANSIENT_UNAVAILABLE_RE.search(raw)
-        or _TRANSIENT_UNAVAILABLE_RE.search(lead)
-    )
+    return bool(_DEADLINE_RE.search(raw) or _TRANSIENT_UNAVAILABLE_RE.search(raw) or _TRANSIENT_UNAVAILABLE_RE.search(lead))
 
 
 def _parse_retry_after_seconds(raw_hdr: object) -> float | None:

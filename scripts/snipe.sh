@@ -709,7 +709,7 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
     pre_port = int(my_td.get("local_port") or 0) if isinstance(my_td, dict) else 0
     my_st = str(my_td.get("status") or "").strip() if isinstance(my_td, dict) else ""
     chosen = 0
-    if pre_port > 0 and my_st in ("sniping", "deploying", "online") and pre_port not in claimed and (own_bound or pre_port not in listen or bool(race_id)):
+    if pre_port > 0 and my_st in ("sniping", "deploying", "online", "deploy_failed") and pre_port not in claimed and (own_bound or pre_port not in listen or bool(race_id)):
         chosen = pre_port
     else:
         cands = ([cur_p] if cur_p > 0 else []) + [p for p in pool if p != cur_p]
@@ -758,6 +758,46 @@ probe_local_http_health() {
   local p="${1:-0}" max_t="${2:-3}"
   [ "$p" -gt 0 ] 2>/dev/null || return 1
   curl -fsS --max-time "$max_t" -o /dev/null "http://127.0.0.1:${p}/health" 2>/dev/null
+}
+
+is_local_tunnel_http_responsive() {
+  local p="${1:-0}" max_t="${2:-2}" _code=""
+  [ "$p" -gt 0 ] 2>/dev/null || return 1
+  _code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time "$max_t" "http://127.0.0.1:${p}/health" 2>/dev/null || echo "000")
+  case "$_code" in
+    [2-5][0-9][0-9]) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+cleanup_stale_host_relay_port() {
+  local p="${1:-0}" hs_dir="$DEFAULT_KA/scripts"
+  [ "$p" -gt 0 ] 2>/dev/null || return 0
+  [ -f "$KA/scripts/hot_swap.py" ] && hs_dir="$KA/scripts"
+  "$VENV_PY" -c 'import sys; sys.path.insert(0, sys.argv[1]); import hot_swap; hot_swap._cleanup_host_relay_port(sys.argv[2], sys.argv[3], int(sys.argv[4]))' "$hs_dir" "$KA" "$SLOT" "$p" >/dev/null 2>&1 || true
+}
+
+read_prev_task_status() {
+  local tf="$KA/state/tasks/$SLOT.json"
+  [ -f "$tf" ] || return 0
+  "$VENV_PY" - "$tf" <<'PY' 2>/dev/null || true
+import json, pathlib, sys
+try:
+    d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}
+    if isinstance(d, dict):
+        print(str(d.get("status") or "").strip())
+except Exception:
+    pass
+PY
+}
+
+should_force_rebound_tunnel_heal() {
+  [ "${REBOUND_SAME_RUNTIME:-0}" -eq 1 ] || return 1
+  [ "${PREV_TASK_STATUS:-}" = "deploy_failed" ] && return 0
+  if [ "${LOCAL_PORT:-0}" -gt 0 ] 2>/dev/null && [ "${KESTREL_SKIP_LOCAL_HEALTH:-0}" != "1" ]; then
+    is_local_tunnel_http_responsive "$LOCAL_PORT" 2 || return 0
+  fi
+  return 1
 }
 
 guard_race_shared_port_ready() {
@@ -1053,6 +1093,7 @@ RPY
   fi
 }
 
+PREV_TASK_STATUS=$(read_prev_task_status)
 check_race_lost_or_stop
 allocate_or_confirm_deploy_port
 guard_existing_service
@@ -1113,12 +1154,14 @@ arm_slot_keepalive() {
     "$KA/state/$SLOT/auth-state" \
     "$KA/state/$SLOT/exec-alert" \
     "$KA/state/$SLOT/exec-fails" \
-    "$KA/state/$SLOT/tunnel-fails" \
     "$KA/state/$SLOT/tunnel-heal.cooldown" \
     "$KA/state/$SLOT/connection.json" \
     "$KA/state/$SLOT/stop-pending" \
     "$KA/state/$SLOT/identity-alert" \
     "$KA/state/$SLOT/unknown-alert"
+  if [ "$REBOUND_SAME_RUNTIME" -eq 0 ]; then
+    rm -f "$KA/state/$SLOT/tunnel-fails"
+  fi
   if [ -f "$KA/state/$SLOT/mcp_session" ]; then
     _cur_sess=$(tr -d '[:space:]' < "$KA/state/$SLOT/mcp_session" 2>/dev/null || true)
     if [ "$REBOUND_SAME_RUNTIME" -eq 0 ] || [[ "$_cur_sess" != "${RUNTIME_NAME}/sessions/"* ]]; then
@@ -1624,6 +1667,7 @@ done
 log "keepalive armed: bound/${SLOT}=${RUNTIME_NAME}, want/${SLOT} created, dead/auth-stopped cleared"
 
 if [ "$DEPLOY_MODE" = "keepalive_only" ] || [ "$SUPPORTS_DEPLOY" = "0" ]; then
+  rm -f "$KA/state/$SLOT/tunnel-fails"
   update_task_json "$SLOT" "online" "$RUNTIME_NAME"
   log "keepalive-only runtime ready (${SPEC_LABEL}); skipping model deploy"
   if [ "$REBOUND_SAME_RUNTIME" -eq 0 ]; then
@@ -1686,9 +1730,19 @@ else
   rm -f "$DEPLOY_PROF_TMP" "$DEPLOY_COMPAT_TMP"
   DEPLOY_PROF_TMP=""
   DEPLOY_COMPAT_TMP=""
+  _FORCE_REBOUND_HEAL=0
+  if should_force_rebound_tunnel_heal; then
+    _FORCE_REBOUND_HEAL=1
+    cleanup_stale_host_relay_port "$LOCAL_PORT"
+  fi
   _EXTRA_DEPLOY_ARGS=()
   if grep -q "KESTREL_SUPPORTS_DEPLOY_PHASES" "$DEPLOY_PY" 2>/dev/null; then
     _EXTRA_DEPLOY_ARGS=(--profile "$PROFILE_ID" --phase full)
+    if [ "$_FORCE_REBOUND_HEAL" -eq 1 ]; then
+      _EXTRA_DEPLOY_ARGS+=(--force)
+    fi
+  elif [ "$_FORCE_REBOUND_HEAL" -eq 1 ] && grep -q -- "--force" "$DEPLOY_PY" 2>/dev/null; then
+    _EXTRA_DEPLOY_ARGS+=(--force)
   fi
   "$VENV_PY" "$DEPLOY_PY" "$RUNTIME_NAME" --account "$ACCT" --slot "$SLOT" --spec-label "$SPEC_LABEL" --local-port "$LOCAL_PORT" --log-file "$LOG" "${_EXTRA_DEPLOY_ARGS[@]}" 8>&- &
   CHILD_PID=$!
@@ -1716,6 +1770,7 @@ if [ "$DEPLOY_RC" -eq 0 ] && [ "${LOCAL_PORT:-0}" -gt 0 ] 2>/dev/null && [ "${KE
 fi
 
 if [ "$DEPLOY_RC" -eq 0 ]; then
+  rm -f "$KA/state/$SLOT/tunnel-fails"
   if [ -f "$KA/want/$SLOT" ]; then
     update_task_json "$SLOT" "online" "$RUNTIME_NAME"
   fi

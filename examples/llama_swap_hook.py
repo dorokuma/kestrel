@@ -816,13 +816,16 @@ def _on_term(_signum, _frame):
 for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(_sig, _on_term)
 
+_sh_hdr = 'trap \'trap "" TERM INT HUP; kill -TERM -$$ 2>/dev/null || true; exit 143\' TERM INT HUP'
+_wrapped_t_cmd = _sh_hdr + "\n(\n" + t_cmd + "\n) &\n_k_tp=$!\n_k_rc=0\nwait $_k_tp || _k_rc=$?\nexit $_k_rc\n"
+
 first_run = True
 while not stop_flag:
     t0 = time.monotonic()
     err_fd = os.open(err_p, os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if first_run else os.O_APPEND), 0o600)
     try:
         cur_child = subprocess.Popen(
-            ["/bin/sh", "-c", t_cmd],
+            ["/bin/sh", "-c", _wrapped_t_cmd],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=err_fd,
@@ -2943,15 +2946,19 @@ def _wait_config_reload_barrier(
     raise RuntimeError("timed out waiting for llama-swap config reload")
 
 
+def _are_swap_profiles_cleared(root_url: str) -> bool:
+    st, body = _http_call(f"{root_url}/api/profiles", method="GET", timeout=2.0)
+    if st == 404:
+        return True
+    if st != 200:
+        return False
+    ok, got_pids, _, _ = _parse_api_profiles_state(body)
+    return bool(ok and not got_pids)
+
+
 def _is_single_model_reload_ready(root_url: str, eff_model_id: str, had_prev_profiles: bool) -> bool:
     if had_prev_profiles:
-        st, body = _http_call(f"{root_url}/api/profiles", method="GET", timeout=2.0)
-        if st == 404:
-            return True
-        if st == 200:
-            ok, got_pids, _, _ = _parse_api_profiles_state(body)
-            return bool(ok and not got_pids)
-        return False
+        return _are_swap_profiles_cleared(root_url)
     st_m, body_m = _http_call(f"{root_url}/v1/models", method="GET", timeout=2.0)
     if st_m != 200:
         return True
@@ -3199,6 +3206,21 @@ def _extract_swap_env_map(raw_env: object) -> dict[str, str]:
     return out
 
 
+def _normalize_prepull_steps(
+    prepull_steps: list[tuple[str, str]] | None, eff_mid: str, prepull_cmd: str
+) -> list[list[str]]:
+    if prepull_steps:
+        return [[m, c] for m, c in prepull_steps if c]
+    return [[eff_mid, prepull_cmd]] if prepull_cmd else []
+
+
+def _resolve_prepull_hf_token(env_clean: dict[str, str]) -> str:
+    tok = env_clean.get("HF_TOKEN")
+    if not tok:
+        tok = os.environ.get("HF_TOKEN")
+    return str(tok or "").strip()
+
+
 def _build_remote_prepull_start_code(
     slot: str,
     weights: list[dict],
@@ -3212,17 +3234,17 @@ def _build_remote_prepull_start_code(
     prepull_steps: list[tuple[str, str]] | None = None,
     env_map: dict[str, str] | None = None,
 ) -> str:
-    safe_slot = sanitize_colab_session_id(slot or "slot")
-    rid = re.sub(r"[^a-z0-9]+", "", str(run_id or uuid.uuid4().hex[:12]).lower())[:16] or "run0"
-    remote_work_dir = str(swap_root or work_dir or REMOTE_SWAP_ROOT).strip() or REMOTE_SWAP_ROOT
-    eff_mid = str(model_id or "").strip()
-    steps = list(prepull_steps) if prepull_steps else ([(eff_mid, prepull_cmd)] if prepull_cmd else [])
-    clean_steps = [[m, c] for m, c in steps if c]
+    safe_slot = sanitize_colab_session_id(slot if slot else "slot")
+    raw_rid = run_id if run_id else uuid.uuid4().hex[:12]
+    rid = re.sub(r"[^a-z0-9]+", "", str(raw_rid).lower())[:16] or "run0"
+    remote_work_dir = str(swap_root or work_dir).strip() or REMOTE_SWAP_ROOT
+    eff_mid = str(model_id).strip() if model_id else ""
+    clean_steps = _normalize_prepull_steps(prepull_steps, eff_mid, prepull_cmd)
     plan_sha = hashlib.sha256(
         json.dumps({"weights": weights, "steps": clean_steps}, sort_keys=True, ensure_ascii=False).encode("utf-8")
     ).hexdigest()[:24]
-    env_clean = dict(env_map or {})
-    hf_tok = str(env_clean.get("HF_TOKEN") or os.environ.get("HF_TOKEN") or "").strip()
+    env_clean = dict(env_map) if env_map else {}
+    hf_tok = _resolve_prepull_hf_token(env_clean)
     payload = {
         "slot": safe_slot,
         "model_id": eff_mid,
@@ -3534,6 +3556,20 @@ def _prepare_swap_yaml_and_manifest(
         return "", "", specs_manifest
 
 
+def _resolve_legacy_direct_dir(active_prof: dict) -> str:
+    raw_sw = active_prof.get("llama_swap")
+    sw_d = raw_sw if isinstance(raw_sw, dict) else {}
+    val = sw_d.get("legacy_direct_dir") or active_prof.get("legacy_direct_dir")
+    return str(val or "/content/kestrel-direct").strip() or "/content/kestrel-direct"
+
+
+def _resolve_hook_session_id(slot: str) -> str:
+    env_sid = os.environ.get("KESTREL_MCP_SESSION_ID")
+    if env_sid:
+        return env_sid
+    return f"swap-{slot}" if slot else "kestrel-hook"
+
+
 def main(argv: list[str] | None = None) -> int:
     ns = build_cli_parser().parse_args(argv)
     active_pid, active_prof, compat_map = _resolve_active_and_compat_profiles(ns.profile, ns.spec_label)
@@ -3550,9 +3586,7 @@ def main(argv: list[str] | None = None) -> int:
     mcp = _load_colab_mcp_client(token_file, quota_project)
     session = ""
     try:
-        runtime = str(ns.runtime).strip()
-        raw_sid = os.environ.get("KESTREL_MCP_SESSION_ID") or (f"swap-{ns.slot}" if ns.slot else "kestrel-hook")
-        session = ensure_hook_session(mcp, runtime, session_id=raw_sid)
+        session = ensure_hook_session(mcp, str(ns.runtime).strip(), session_id=_resolve_hook_session_id(ns.slot))
 
         _emit_log(
             f"STAGE=starting phase={phase} profile={active_pid} model={active_mid or '-'} account={eff_acct}/{tier} slot={ns.slot or '-'} port={ns.local_port}",
@@ -3566,9 +3600,6 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
 
         _emit_log(f"STAGE=start_llama_server phase={phase} profile={active_pid} model={active_mid or '-'}", ns.log_file)
-        raw_sw = active_prof.get("llama_swap")
-        sw_d = raw_sw if isinstance(raw_sw, dict) else {}
-        legacy_direct_d = str(sw_d.get("legacy_direct_dir") or active_prof.get("legacy_direct_dir") or "/content/kestrel-direct").strip() or "/content/kestrel-direct"
         cut_code = _build_remote_cutover_code(
             yaml_text,
             active_pid,
@@ -3577,7 +3608,7 @@ def main(argv: list[str] | None = None) -> int:
             tunnel_cmd,
             specs_manifest=specs_manifest,
             force=bool(ns.force),
-            legacy_direct_dir=legacy_direct_d,
+            legacy_direct_dir=_resolve_legacy_direct_dir(active_prof),
         )
         out = _mcp_exec_checked(mcp, session, cut_code)
         _emit_log(f"STAGE=ready {out.strip()}", ns.log_file)

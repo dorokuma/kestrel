@@ -6114,6 +6114,31 @@ def _run_v025_mcp_quota_and_watchdog_suite(tc: unittest.TestCase) -> None:
         tc.assertEqual((td_after["status"], td_after["last_error"]), ("deploy_failed", f"local_health_unreachable:{dead_port}"))
         tc.assertTrue(os.path.isfile(sess_f))
 
+        # Rebinding same runtime from deploy_failed preserves tunnel-fails across arm_slot_keepalive, passes --force, and clears tunnel-fails on online
+        tf_slot = os.path.join(tmp, "state", "pro-slot-01", "tunnel-fails")
+        pathlib.Path(tf_slot).write_text("1\n", encoding="utf-8")
+        rebound_dump = os.path.join(tmp, "rebound_args.json")
+        pathlib.Path(noop_hook).write_text(
+            f"#!{sys.executable}\n"
+            "# KESTREL_SUPPORTS_DEPLOY_PHASES = 1\n"
+            "import json, os, pathlib, sys\n"
+            f"pathlib.Path({rebound_dump!r}).write_text(json.dumps({{'argv': sys.argv[1:], 'tf_alive': os.path.isfile({tf_slot!r})}}))\n",
+            encoding="utf-8",
+        )
+        os.chmod(noop_hook, 0o755)
+        sn_rebound = sp.run(
+            ["bash", os.path.join(tmp, "scripts", "snipe.sh"), "--slot", "pro-slot-01"],
+            env=dict(snipe_env, KESTREL_SKIP_LOCAL_HEALTH="1"),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        tc.assertEqual(sn_rebound.returncode, 0, sn_rebound.stderr + "\n" + sn_rebound.stdout)
+        rb_info = json.loads(pathlib.Path(rebound_dump).read_text(encoding="utf-8"))
+        tc.assertTrue(rb_info["tf_alive"])
+        tc.assertIn("--force", rb_info["argv"])
+        tc.assertFalse(os.path.exists(tf_slot))
+
 
 def _v025_assert_tunnel_supervisor_fast_sigterm_and_dl_guards(tc: unittest.TestCase) -> None:
     import hashlib
@@ -6156,6 +6181,46 @@ def _v025_assert_tunnel_supervisor_fast_sigterm_and_dl_guards(tc: unittest.TestC
             if sup.poll() is None:
                 sup.kill()
                 sup.wait()
+
+        # 1b) Direct SIGKILL of supervisor still cascade-terminates compound '& wait' grandchildren via PDEATHSIG + /bin/sh trap
+        gc_kill_f = os.path.join(tmp, "grandchild_sigkill.pid")
+        t_cmd_kill = f"{sys.executable} -c \"import os, pathlib, time; pathlib.Path({gc_kill_f!r}).write_text(str(os.getpid())); time.sleep(30)\" & wait"
+        sup_k = sp.Popen(
+            [sys.executable, "-c", llama_server_hook._TUNNEL_SUPERVISOR_CODE],
+            env=dict(os.environ, KESTREL_TUNNEL_CMD=t_cmd_kill, KESTREL_TUNNEL_ERR=err_f),
+        )
+        try:
+            for _ in range(40):
+                if os.path.isfile(gc_kill_f):
+                    break
+                time.sleep(0.03)
+            tc.assertTrue(os.path.isfile(gc_kill_f))
+            gc_kpid = int(pathlib.Path(gc_kill_f).read_text(encoding="utf-8").strip())
+            sup_k.send_signal(signal.SIGKILL)
+            sup_k.wait(timeout=1.5)
+            for _ in range(30):
+                try:
+                    os.kill(gc_kpid, 0)
+                    time.sleep(0.02)
+                except ProcessLookupError:
+                    break
+            with tc.assertRaises(ProcessLookupError):
+                os.kill(gc_kpid, 0)
+        finally:
+            if sup_k.poll() is None:
+                sup_k.kill()
+                sup_k.wait()
+
+        cut_ns: dict[str, object] = {}
+        cut_defs = (
+            "import os\ndef _is_preserved_server_pid("
+            + llama_server_hook._REMOTE_DIRECT_CUTOVER_BODY.split("\ndef retire_legacy_llama_swap(", 1)[0].split("\ndef _is_preserved_server_pid(", 1)[1]
+        )
+        exec(cut_defs, cut_ns)
+        pres_fn = cut_ns["_is_preserved_server_pid"]  # type: ignore[assignment]
+        my_pg = os.getpgrp()
+        tc.assertTrue(pres_fn(os.getpid(), 999991, my_pg))  # type: ignore[operator]
+        tc.assertFalse(pres_fn(os.getpid(), 999991, 999992))  # type: ignore[operator]
 
         # 2) HF_TOKEN domain allowlist + HTTP 416 instant promotion + strict 206 Content-Range check
         ns: dict[str, object] = {}
@@ -6218,6 +6283,7 @@ def _v025_assert_tunnel_supervisor_fast_sigterm_and_dl_guards(tc: unittest.TestC
 
 def _run_v025_tg_bot_and_download_security_suite(tc: unittest.TestCase) -> None:
     import http.server
+    import socket
     import threading
     import scripts.hot_swap as hot_swap
 
@@ -6353,6 +6419,35 @@ def _run_v025_tg_bot_and_download_security_suite(tc: unittest.TestCase) -> None:
         force=False,
     )
     tc.assertFalse(hot_swap._is_noop_same_profile(fake_plan))
+
+    class _404HealthHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: object) -> None:
+            return
+
+        def do_GET(self) -> None:
+            self.send_response(404)
+            self.end_headers()
+
+    h404_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _404HealthHandler)
+    p404 = int(h404_srv.server_address[1])
+    threading.Thread(target=h404_srv.serve_forever, daemon=True).start()
+    tc.addCleanup(h404_srv.server_close)
+    tc.addCleanup(h404_srv.shutdown)
+
+    tc.assertTrue(hot_swap._is_local_tunnel_responsive(p404))
+    relay_plan = mock.MagicMock(ka_dir="/tmp/ka-unused", slot="pro-slot-01", force=False)
+    with mock.patch.object(hot_swap, "_cleanup_host_relay_port") as m_clean_relay:
+        tc.assertFalse(hot_swap._ensure_clean_target_relay_port(relay_plan, p404, p404))
+        m_clean_relay.assert_not_called()
+        tc.assertTrue(hot_swap._ensure_clean_target_relay_port(relay_plan, p404, 0))
+        m_clean_relay.assert_called_once_with("/tmp/ka-unused", "pro-slot-01", p404)
+        m_clean_relay.reset_mock()
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_dead:
+            s_dead.bind(("127.0.0.1", 0))
+            p_dead = int(s_dead.getsockname()[1])
+        tc.assertFalse(hot_swap._is_local_tunnel_responsive(p_dead, timeout=0.3))
+        tc.assertTrue(hot_swap._ensure_clean_target_relay_port(relay_plan, p_dead, p_dead))
+        m_clean_relay.assert_called_once_with("/tmp/ka-unused", "pro-slot-01", p_dead)
 
 
 if __name__ == "__main__":

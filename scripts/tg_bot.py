@@ -3353,7 +3353,7 @@ def _classify_bound_slot_state(
     health_ok = check_health(port, timeout=1.5)[0]
     if health_ok:
         return "online", True
-    if (unit_busy or t_status == "deploying") and not (t_status == "online" and not unit_busy):
+    if unit_busy or t_status == "deploying":
         return "deploying", False
     return "tunnel_down", False
 

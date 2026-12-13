@@ -101,13 +101,16 @@ def _on_term(_signum, _frame):
 for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(_sig, _on_term)
 
+_sh_hdr = 'trap \'trap "" TERM INT HUP; kill -TERM -$$ 2>/dev/null || true; exit 143\' TERM INT HUP'
+_wrapped_t_cmd = _sh_hdr + "\n(\n" + t_cmd + "\n) &\n_k_tp=$!\n_k_rc=0\nwait $_k_tp || _k_rc=$?\nexit $_k_rc\n"
+
 first_run = True
 while not stop_flag:
     t0 = time.monotonic()
     err_fd = os.open(err_p, os.O_WRONLY | os.O_CREAT | (os.O_TRUNC if first_run else os.O_APPEND), 0o600)
     try:
         cur_child = subprocess.Popen(
-            ["/bin/sh", "-c", t_cmd],
+            ["/bin/sh", "-c", _wrapped_t_cmd],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=err_fd,
@@ -1138,12 +1141,30 @@ def clear_stray_listen_port(port_num):
 vram_grace_s = max(0.2, float(os.environ.get("KESTREL_VRAM_RELEASE_GRACE_SEC") or 8.0))
 
 
+def _is_preserved_server_pid(pid, preserve_spid, preserve_pgid):
+    if preserve_spid <= 0:
+        return False
+    if pid == preserve_spid:
+        return True
+    try:
+        pgid = os.getpgid(pid)
+    except OSError:
+        return False
+    return pgid == preserve_spid or (preserve_pgid > 0 and pgid == preserve_pgid)
+
+
 def retire_legacy_llama_swap(target_legacy_d, preserve_spid=0):
+    preserve_pgid = 0
+    if preserve_spid > 0:
+        try:
+            preserve_pgid = os.getpgid(preserve_spid)
+        except OSError:
+            preserve_pgid = preserve_spid
     if target_legacy_d and os.path.isdir(target_legacy_d):
         for fn in ("llama-swap.pid",):
             fp = os.path.join(target_legacy_d, fn)
             lpid, lst = parse_pid_record(fp)
-            if lpid > 1 and lpid != preserve_spid:
+            if lpid > 1 and not _is_preserved_server_pid(lpid, preserve_spid, preserve_pgid):
                 terminate_pid_group(lpid, lst, wait_term=3.0)
             try:
                 os.unlink(fp)
@@ -1167,7 +1188,7 @@ def retire_legacy_llama_swap(target_legacy_d, preserve_spid=0):
         if not entry.isdigit():
             continue
         pid = int(entry)
-        if pid <= 1 or pid == my_pid or pid == preserve_spid or not is_live_pid(pid):
+        if pid <= 1 or pid == my_pid or _is_preserved_server_pid(pid, preserve_spid, preserve_pgid) or not is_live_pid(pid):
             continue
         try:
             cmd_b = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
