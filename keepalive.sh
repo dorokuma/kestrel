@@ -299,6 +299,10 @@ EXEC_ALERT_NEED=${KESTREL_EXEC_ALERT_THRESHOLD:-${KA_EXEC_ALERT_NEED:-3}}
 EXEC_ALERT_WINDOW=${KESTREL_EXEC_ALERT_WINDOW:-${KA_UNKNOWN_WINDOW:-900}}
 LOG_MAX_BYTES=${KA_LOG_MAX:-5242880}
 CU_MIN=${KESTREL_CU_MIN:-${KA_CU_MIN:-5}}
+if [[ ! "$CU_MIN" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  printf '%s\n' "keepalive: invalid CU_MIN value '${CU_MIN}' (KESTREL_CU_MIN/KA_CU_MIN); falling back to safe default 5" >&2
+  CU_MIN=5
+fi
 if [ -z "${TG_NOTIFY:-}" ]; then
   if [ -x "${KA_TG_NOTIFY:-}" ]; then
     TG_NOTIFY="$KA_TG_NOTIFY"
@@ -461,12 +465,12 @@ do_stop_machine(){
     target_rt=$(read_bound_runtime)
   fi
   if [ -n "${KA_STOP_CMD:-}" ]; then
-    MCP_RUNTIME="$target_rt" timeout 120 bash -c "$KA_STOP_CMD" >> "$LOG" 2>&1
-    return $?
+    MCP_RUNTIME="$target_rt" timeout 120 bash -c "$KA_STOP_CMD" 2>&1 | sanitize_log_stream >> "$LOG"
+    return "${PIPESTATUS[0]}"
   fi
   [ -n "$target_rt" ] || return 1
-  MCP_RUNTIME="$target_rt" mcp_stop_this_vm "protective-stop:$M" >> "$LOG" 2>&1
-  return $?
+  MCP_RUNTIME="$target_rt" mcp_stop_this_vm "protective-stop:$M" 2>&1 | sanitize_log_stream >> "$LOG"
+  return "${PIPESTATUS[0]}"
 }
 gate_stop_identity(){
   local reason="$1" exp_rt="${2:-}" irc=0
@@ -506,7 +510,51 @@ protective_stop_machine(){
   fi
   if do_stop_machine "$stop_bound"; then
     if declare -p FAILS 2>/dev/null | grep -q 'declare -A'; then FAILS[$M]=0; fi
-    rm -f "$M_WANT" "$M_BOUND" "$M_STOP_PENDING" "$M_IDENTITY_ALERT" "${M_EXEC_ALERT:-$M_STATE/exec-alert}" "${M_EXEC_FAILS:-$M_STATE/exec-fails}" "$M_STATE/tunnel-fails" "$M_STATE/tunnel-heal.cooldown" "$M_STATE/mcp_session" "$M_STATE/connection.json"
+    local _clean_rc=0
+    "${MCP_PY:-python3}" - "$KA" "$M" "$stop_bound" <<'PY' || _clean_rc=$?
+import fcntl, os, sys
+ka, slot, stop_bound = sys.argv[1], sys.argv[2], sys.argv[3]
+b_dir = os.path.join(ka, "bound")
+lock_p = os.path.join(ka, "state", "bound_claim.lock")
+os.makedirs(os.path.dirname(lock_p), exist_ok=True)
+with open(lock_p, "a+", encoding="utf-8") as lf:
+    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    b_path = os.path.join(b_dir, slot)
+    cur = ""
+    try:
+        with open(b_path, "r", encoding="utf-8") as bf:
+            cur = bf.read().strip()
+    except OSError:
+        cur = ""
+    if stop_bound and cur and cur != stop_bound:
+        # Binding replaced concurrently (re-armed): protect the new binding.
+        try:
+            os.unlink(os.path.join(ka, "state", slot, "stop-pending"))
+        except OSError:
+            pass
+        sys.exit(3)
+    for p in (
+        os.path.join(ka, "want", slot),
+        b_path,
+        os.path.join(ka, "state", slot, "stop-pending"),
+        os.path.join(ka, "state", slot, "identity-alert"),
+        os.path.join(ka, "state", slot, "exec-alert"),
+        os.path.join(ka, "state", slot, "exec-fails"),
+        os.path.join(ka, "state", slot, "tunnel-fails"),
+        os.path.join(ka, "state", slot, "tunnel-heal.cooldown"),
+        os.path.join(ka, "state", slot, "mcp_session"),
+        os.path.join(ka, "state", slot, "connection.json"),
+    ):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+sys.exit(0)
+PY
+    if [ "$_clean_rc" -eq 3 ]; then
+      log "[$M] protective stop ($reason): stop ok but bound/<slot> was replaced concurrently; skipped cleanup to protect the new binding (stop-pending cleared)"
+      return 0
+    fi
     clear_protective_stop_task
     log "[$M] protective stop ($reason): stop ok; want+bound+task cleared"
     notify_tg "🛑 Colab 保护性停机完成 [$M]（账户: $M_ACCT）：$reason，已释放 want/$M 与 bound/$M"
@@ -585,8 +633,11 @@ runtime_listed(){
   return 1
 }
 
+sanitize_log_stream(){
+  sed -E "s/hf_[A-Za-z0-9]{8,}/hf_***/g; s|1//[A-Za-z0-9_-]+|1//***|g; s/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/eyJ***/g; s/bot[0-9]+:[A-Za-z0-9_-]+/bot***/g; s/ya29\.[A-Za-z0-9._-]+/ya29.***/g; s/(token|secret|key|cookie|bearer|password|authorization)([=:\"' ]+)[^ ,\"'\}]+/\1\2***/Ig"
+}
 sanitize_exec_err(){
-  printf '%s' "$1" | tr '\r\n' '  ' | sed -E "s/[[:space:]]+/ /g; s/(token|secret|key|cookie|bearer|password|authorization)([=:\"' ]+)[^ ,\"'\}]+/\1\2***/Ig; s/ya29\.[A-Za-z0-9._-]+/ya29.***/g" | cut -c1-180
+  printf '%s' "$1" | tr '\r\n' '  ' | sed -E "s/[[:space:]]+/ /g" | sanitize_log_stream | cut -c1-180
 }
 
 classify_probe_error(){
@@ -599,12 +650,61 @@ classify_probe_error(){
   return 1
 }
 
+_slot_swap_pid_is_ours(){
+  # $1 = pid. True only when /proc/<pid>/cmdline really shows this slot's
+  # hot_swap.py; never trust kill -0 alone (a reused PID -- sleep, init, ...
+  # -- would otherwise look like a live swap and block self-heal forever).
+  local p="$1" cl=""
+  [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null || return 1
+  cl=$(tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null) || return 1
+  [[ "$cl" == *hot_swap.py* ]] || return 1
+  [[ "$cl" == *"--slot $M "* || "$cl" == *"--slot $M" ]] || return 1
+  return 0
+}
+_slot_swap_pid_alive(){
+  local pf="$M_STATE/switch.pid" p=""
+  [ -f "$pf" ] || return 1
+  p=$(tr -dc '0-9' < "$pf" 2>/dev/null || true)
+  [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null && kill -0 "$p" 2>/dev/null && _slot_swap_pid_is_ours "$p"
+}
+_slot_swap_lock_busy(){
+  local lk="$M_STATE/switch.lock"
+  [ -f "$lk" ] || return 1
+  if ( exec 9<"$lk"; flock -n 9 ) 2>/dev/null; then return 1; else return 0; fi
+}
+_slot_swap_active(){
+  _slot_swap_pid_alive && return 0
+  _slot_swap_lock_busy && return 0
+  return 1
+}
+_clear_stale_swap_markers(){
+  local pf="$M_STATE/switch.pid" sf="$M_STATE/switch_state.json" lk="$M_STATE/switch.lock"
+  [ -f "$pf" ] || [ -f "$sf" ] || return 0
+  # Zombie cleanup runs under the exclusive switch.lock (no TOCTOU): re-read
+  # switch.pid inside the lock and verify via /proc that it is really this
+  # slot's hot_swap.py before removing markers. A busy lock means a hot-swap
+  # owns the slot -- leave everything untouched.
+  (
+    exec 9>>"$lk" 2>/dev/null || exit 1
+    flock -n 9 || exit 1
+    local p=""
+    if [ -f "$pf" ]; then
+      p=$(tr -dc '0-9' < "$pf" 2>/dev/null || true)
+      if [ -n "$p" ] && [ "$p" -gt 1 ] 2>/dev/null && kill -0 "$p" 2>/dev/null && _slot_swap_pid_is_ours "$p"; then
+        exit 1
+      fi
+    fi
+    log "[$M] clearing stale hot-swap markers (dead switch.pid / free switch.lock)"
+    rm -f "$pf" "$sf"
+  ) || return 0
+}
 resolve_slot_tunnel_target(){
   local t_json="$KA/state/tasks/$M.json"
   [ -f "$t_json" ] || return 1
-  if [ -f "$M_STATE/switch.pid" ] || [ -f "$M_STATE/switch_state.json" ]; then
+  if _slot_swap_active; then
     return 1
   fi
+  _clear_stale_swap_markers
   "${MCP_PY:-python3}" - "$t_json" <<'PY' 2>/dev/null
 import json, pathlib, sys
 try:
@@ -636,11 +736,18 @@ trigger_slot_tunnel_self_heal(){
   local hs_py="$KA/scripts/hot_swap.py"
   [ -f "$hs_py" ] || hs_py="$DEFAULT_KA/scripts/hot_swap.py"
   [ -f "$hs_py" ] || return 0
+  if _slot_swap_lock_busy; then
+    log "[$M] tunnel self-heal skipped: slot switch.lock is busy (hot-swap in progress)"
+    return 0
+  fi
   printf '%s\n' "$now_ts" > "$cd_p"
   chmod 600 "$cd_p" 2>/dev/null || true
   rm -f "$tf_p"
   log "[$M] triggering background tunnel/service self-heal via hot_swap.py --force (profile=${_tw_prof}, port=${_tw_port})"
-  ( exec 9>&-; "$MCP_PY" "$hs_py" --slot "$M" --profile "$_tw_prof" --ka-dir "$KA" --force --notify-tg </dev/null >/dev/null 2>&1 ) &
+  # Double fork: the inner subshell exits immediately after spawning, so the
+  # long-running hot_swap never lingers as a zombie. The outer subshell is not
+  # our direct child's job, so there is nothing to wait on here.
+  ( exec 9>&-; "$MCP_PY" "$hs_py" --slot "$M" --profile "$_tw_prof" --ka-dir "$KA" --force --notify-tg </dev/null >/dev/null 2>&1 & )
 }
 
 check_slot_tunnel_watchdog(){
@@ -799,14 +906,14 @@ confirm_gone_step(){
     return 1
   fi
   runtime_listed "$exp_bound" >/dev/null || st=$?
-  msg=$(tail -1 "$OUT.s" 2>/dev/null | cut -c1-120)
+  msg=$(sanitize_exec_err "$(tail -1 "$OUT.s" 2>/dev/null)")
   slot_binding_unchanged "$exp_bound" || { GONE_STREAK[$M]=0; return 1; }
   if [ $st -eq 3 ]; then handle_auth "list_runtimes: $msg"; return 2; fi
   if [ $st -eq 2 ]; then note_unknown "list_runtimes transient: $msg"; return 1; fi
   if [ $st -eq 0 ]; then log "[$M] gone-check: runtime listed again"; GONE_STREAK[$M]=0; UNKNOWN_SINCE[$M]=""; return 1; fi
   st=0
   probe_exec >/dev/null || st=$?
-  msg=$(tail -1 "$OUT" 2>/dev/null | cut -c1-120)
+  msg=$(sanitize_exec_err "$(tail -1 "$OUT" 2>/dev/null)")
   slot_binding_unchanged "$exp_bound" || { GONE_STREAK[$M]=0; return 1; }
   if [ $st -eq 0 ]; then log "[$M] gone-check: probe ok (false-empty recovered)"; GONE_STREAK[$M]=0; UNKNOWN_SINCE[$M]=""; return 3; fi
   if [ $st -eq 3 ]; then handle_auth "probe: $msg"; return 2; fi
@@ -1063,10 +1170,10 @@ while true; do
     B=$(printf '%s\n' "$_U_RAW" | sed -n 's/^Current balance: *\([0-9][0-9.]*\).*/\1/p' | head -1)
     R=$(printf '%s\n' "$_U_RAW" | sed -n 's/^Usage rate: *\([0-9][0-9.]*\).*/\1/p' | head -1)
     A=$(printf '%s\n' "$_U_RAW" | sed -n 's/^Active assignments: *\([0-9][0-9]*\).*/\1/p' | head -1)
-    if [ -n "$R" ] && [ -n "$A" ] && awk "BEGIN{exit !($R == 0 && $A >= 1)}"; then
+    if [ -n "$R" ] && [ -n "$A" ] && awk -v r="$R" -v a="$A" 'BEGIN{exit !(r+0 == 0 && a+0 >= 1)}'; then
       continue
     fi
-    if [ -n "$B" ] && awk "BEGIN{exit !($B<$CU_MIN)}"; then
+    if [ -n "$B" ] && awk -v b="$B" -v m="$CU_MIN" 'BEGIN{exit !(b+0 < m+0)}'; then
       for _m in $MACHINES; do
         [ "$(acct_of "$_m")" = "$_acct" ] || continue
         machine_wanted_alive "$_m" || continue

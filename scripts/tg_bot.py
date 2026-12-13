@@ -84,6 +84,8 @@ CRED_MASK_RE = re.compile(
 BOT_URL_RE = re.compile(r"bot[0-9]+:[A-Za-z0-9_-]+")
 OAUTH_RE = re.compile(r"ya29\.[A-Za-z0-9._-]+")
 JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+HF_TOKEN_RE = re.compile(r"hf_[A-Za-z0-9]{8,}")
+GOOGLE_REFRESH_RE = re.compile(r"1//[A-Za-z0-9_-]+")
 LOG_PREFIX_RE = re.compile(
     r"^\[(?:\d{4}-\d{2}-\d{2}\s+)?(\d{2}:\d{2}:\d{2})(?:\s+[A-Z]{2,5})?\]\s*(?:\[[^\]]+\]\s*)*"
 )
@@ -454,6 +456,8 @@ def sanitize(
     s = BOT_URL_RE.sub("bot***", s)
     s = OAUTH_RE.sub("ya29.***", s)
     s = JWT_RE.sub("eyJ***", s)
+    s = HF_TOKEN_RE.sub("hf_***", s)
+    s = GOOGLE_REFRESH_RE.sub("1//***", s)
     s = CRED_MASK_RE.sub(r"\1\2***", s)
     if plain_text:
         return _truncate_plain_text(s, limit=limit)
@@ -960,6 +964,27 @@ def _ensure_compatible_spec_for_accounts(account_ids: list[str], all_accounts: d
     return fb_sid, new_scfg, f"默认卡型 {old_lbl} 超出当前账号可见范围，已自动切回 {new_lbl}"
 
 
+def _deploy_script_within_allowed_roots(real_cand: str) -> bool:
+    roots = {os.path.realpath(KA_DIR), os.path.realpath(_REPO_ROOT)}
+    return any(real_cand == r or real_cand.startswith(r.rstrip(os.sep) + os.sep) for r in roots if r)
+
+
+def _deploy_script_path_allowed(raw_script: str) -> bool:
+    """Strict deploy_script validation: resolved path must stay inside
+    realpath(KA_DIR) or realpath(repo root) and be a regular file when present."""
+    s = str(raw_script or "").strip()
+    if not s or any(c in s for c in "\n\r\0"):
+        return False
+    cands = [s] if os.path.isabs(s) else [os.path.join(KA_DIR, s), os.path.join(_REPO_ROOT, s)]
+    for cand in cands:
+        real_cand = os.path.realpath(cand)
+        if not _deploy_script_within_allowed_roots(real_cand):
+            return False
+        if os.path.exists(real_cand) and not os.path.isfile(real_cand):
+            return False
+    return True
+
+
 def profile_supports_spec_deploy(profile: dict | None, spec_id: str, profiles_path: str | None = None) -> bool:
     if not isinstance(profile, dict):
         return False
@@ -974,6 +999,13 @@ def profile_supports_spec_deploy(profile: dict | None, spec_id: str, profiles_pa
     d_script = str(p_src.get("deploy_script") or "").strip()
     if not d_script:
         return False
+    # Reject existing escapes now (symlink or absolute path pointing outside the
+    # allowed roots); not-yet-existing paths stay lenient here and are strictly
+    # blocked at launch time by _resolve_profile_deploy_script / snipe.sh.
+    for _cand in ([d_script] if os.path.isabs(d_script) else [os.path.join(KA_DIR, d_script), os.path.join(_REPO_ROOT, d_script)]):
+        _real = os.path.realpath(_cand)
+        if os.path.exists(_real) and not _deploy_script_within_allowed_roots(_real):
+            return False
     raw_cs = p_src.get("compatible_specs")
     if isinstance(raw_cs, (list, tuple, set)):
         comp = [str(x).strip().lower() for x in raw_cs if str(x).strip()]
@@ -4617,6 +4649,8 @@ def _resolve_profile_deploy_script(prof: dict) -> str:
     if "deploy_script" not in prof and prof.get("id"):
         with contextlib.suppress(Exception):
             d_script = str((load_profiles_config()[1].get(str(prof["id"])) or {}).get("deploy_script") or "").strip()
+    if d_script and not _deploy_script_path_allowed(d_script):
+        return ""
     return d_script
 
 
@@ -5427,7 +5461,9 @@ def _collect_active_swap_targets(slot: str, pid_f: str) -> tuple[list[int], subp
 def _wait_and_kill_swap_targets(slot: str, targets: list[int], tracked_proc: subprocess.Popen | None) -> None:
     for pid in targets:
         _signal_process_tree(pid, signal.SIGTERM)
-    deadline = time.monotonic() + 3.0
+    # /down grace: hot_swap.py needs time to observe SIGTERM, skip the remote
+    # rollback (skip-swap-rollback marker below) and clean up local state.
+    deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline and any(_is_swap_target_alive(slot, p, tracked_proc) for p in targets):
         time.sleep(0.05)
     for pid in targets:
@@ -5449,9 +5485,20 @@ def _retire_tracked_swap_proc(slot: str, tracked_proc: subprocess.Popen | None) 
 def _stop_active_slot_swap(slot: str) -> bool:
     pid_f = f"{KA_DIR}/state/{slot}/switch.pid"
     st_f = f"{KA_DIR}/state/{slot}/switch_state.json"
+    skip_flag = f"{KA_DIR}/state/{slot}/skip-swap-rollback"
     targets, tracked_proc = _collect_active_swap_targets(slot, pid_f)
     if targets:
+        # Ask hot_swap.py to skip the remote rollback on SIGTERM so /down does
+        # not kill it half-way through a restore; it exits fast after local
+        # cleanup. hot_swap.py clears any stale marker when a new swap starts.
+        with contextlib.suppress(OSError):
+            os.makedirs(os.path.dirname(skip_flag), exist_ok=True)
+            open(skip_flag, "a").close()
         _wait_and_kill_swap_targets(slot, targets, tracked_proc)
+        # The target swap process has exited; drop the skip marker so a later
+        # fresh swap never inherits it.
+        with contextlib.suppress(OSError):
+            os.unlink(skip_flag)
     _retire_tracked_swap_proc(slot, tracked_proc)
     remove_file_if_exists(pid_f)
     remove_file_if_exists(st_f)
@@ -6086,17 +6133,48 @@ def _is_slot_switch_lock_busy(slot: str) -> bool:
     return False
 
 
-def _register_and_reap_swap_proc(slot: str, proc: subprocess.Popen) -> None:
+EXIT_LOCK_BUSY = 73
+
+
+def _register_and_reap_swap_proc(
+    slot: str,
+    proc: subprocess.Popen,
+    token: str = "",
+    chat_id: str = "",
+) -> None:
     with _ACTIVE_SWAP_PROCS_LOCK:
         _ACTIVE_SWAP_PROCS[slot] = proc
+    swap_log = f"{KA_DIR}/logs/hot_swap_{slot}.log"
 
     def _reap() -> None:
+        err_text = ""
+        rc: int | None = None
         try:
-            proc.wait()
+            if proc.stderr is not None:
+                with contextlib.suppress(Exception):
+                    err_text = (proc.stderr.read() or b"").decode("utf-8", errors="replace")
         finally:
+            with contextlib.suppress(Exception):
+                rc = proc.wait()
             with _ACTIVE_SWAP_PROCS_LOCK:
                 if _ACTIVE_SWAP_PROCS.get(slot) is proc:
                     _ACTIVE_SWAP_PROCS.pop(slot, None)
+        if err_text.strip():
+            try:
+                os.makedirs(os.path.dirname(swap_log), exist_ok=True)
+                with open(swap_log, "a", encoding="utf-8") as lf:
+                    lf.write(sanitize(err_text, token, chat_id, limit=4000, plain_text=True).rstrip() + "\n")
+            except OSError:
+                pass
+        if rc == EXIT_LOCK_BUSY:
+            log(f"hot_swap for slot={slot} exited {EXIT_LOCK_BUSY} (slot lock busy); notifying user", token, chat_id)
+            if token and chat_id:
+                with contextlib.suppress(Exception):
+                    send_message(
+                        token,
+                        chat_id,
+                        f"⚠️ 槽位 <code>{esc(slot)}</code> 原机换模未启动：槽位锁忙（EXIT_LOCK_BUSY={EXIT_LOCK_BUSY}），请等待在途任务完成后再重试。",
+                    )
 
     threading.Thread(target=_reap, name=f"reap-swap-{proc.pid}", daemon=True).start()
 
@@ -6162,10 +6240,10 @@ def dispatch_slot_hot_swap(
         start_new_session=True,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
         close_fds=True,
     )
-    _register_and_reap_swap_proc(eff_slot, proc)
+    _register_and_reap_swap_proc(eff_slot, proc, token, chat_id)
     tgt_name = get_model_short_name(target_prof)
     log(f"dispatched background hot_swap pid={proc.pid} slot={eff_slot} target={t_pid}", token, chat_id)
     return {
@@ -6814,20 +6892,59 @@ def drain_backlog(session: requests.Session, token: str, chat_id: str) -> int | 
     return offset
 
 
-def is_authorized_message(msg: object, auth_chat_id: str) -> bool:
+def _tg_allowed_user_ids() -> set[str]:
+    raw = os.environ.get("TG_ALLOWED_USER_IDS", "").strip()
+    ids: set[str] = set()
+    for part in raw.split(","):
+        p = part.strip()
+        if p.isdigit():
+            ids.add(p)
+    return ids
+
+
+def _is_group_chat(chat: dict) -> bool:
+    ctype = str(chat.get("type") or "").strip().lower()
+    if ctype in ("group", "supergroup", "channel"):
+        return True
+    try:
+        return int(str(chat.get("id", "")).strip()) < 0
+    except ValueError:
+        return ctype != "private"
+
+
+def is_authorized_message(msg: object, auth_chat_id: str, *, actor: object = None) -> bool:
     if not isinstance(msg, dict):
         return False
     chat = msg.get("chat")
     if not isinstance(chat, dict):
         return False
     chat_id_str = str(chat.get("id", "")).strip()
-    return bool(chat_id_str and chat_id_str == auth_chat_id)
+    if not chat_id_str:
+        return False
+    # The chat must always match TG_CHAT_ID first: a whitelisted user may never
+    # trigger control from some other group chat.
+    if chat_id_str != auth_chat_id:
+        return False
+    sender = actor if isinstance(actor, dict) else msg.get("from")
+    allowed_ids = _tg_allowed_user_ids()
+    if allowed_ids:
+        # Explicit sender whitelist configured: sender.id must be listed.
+        fid = str(sender.get("id", "")).strip() if isinstance(sender, dict) else ""
+        return fid in allowed_ids
+    if _is_group_chat(chat):
+        # Fail closed: group/supergroup/channel chats are rejected unless an
+        # explicit TG_ALLOWED_USER_IDS whitelist is configured.
+        return False
+    # Private chat without a whitelist stays backward compatible.
+    return True
 
 
 def is_authorized_callback(cb: object, auth_chat_id: str) -> bool:
     if not isinstance(cb, dict):
         return False
-    return is_authorized_message(cb.get("message"), auth_chat_id)
+    # cb["from"] is the clicking user; cb["message"]["from"] is the bot itself,
+    # so the actor must be taken from the callback query, never from the message.
+    return is_authorized_message(cb.get("message"), auth_chat_id, actor=cb.get("from"))
 
 
 def _build_cli_parser() -> argparse.ArgumentParser:

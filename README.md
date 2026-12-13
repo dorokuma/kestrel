@@ -96,6 +96,8 @@ Run `bin/kestrel-login` once per configured account ID. Each account stores its 
 ./bin/kestrel-login primary_pro
 ```
 
+Access tokens are used in memory only; when OAuth refreshes, `colab_token.py` writes the rotated credentials back to that `0600` `token.json` atomically under an exclusive file lock so concurrent processes share one session, and it never prints credentials to stdout, logs, or notifications.
+
 ### 4. Start Kestrel
 
 For rootless `systemd --user` sessions (recommended, no `sudo` needed):
@@ -177,7 +179,7 @@ Once a slot is bound, you can switch models in place from the panel (`🔄 原�
 - `scripts/snipe.sh`: Single-slot, multi-account race, and multi-card sniper engine.
 - `scripts/hot_swap.py`: In-place model hot-swap orchestrator with per-slot lock and automatic rollback.
 - `scripts/tg_bot.py`: Authorized Telegram console and late-allocation cleanup worker.
-- `bin/`: Streamable HTTP `colab_mcp.py`, in-memory `colab_token.py`, per-account `colab_keyring.py`, `mcp_lib.sh`, `mcp_acct.sh`, `kestrel-login`, and `tg_notify.sh`.
+- `bin/`: Streamable HTTP `colab_mcp.py`, lock-guarded `colab_token.py` (atomic `0600` token refresh under per-token file lock), per-account `colab_keyring.py`, `mcp_lib.sh`, `mcp_acct.sh`, `kestrel-login`, and `tg_notify.sh`.
 - `examples/`: Reference `llama_server_hook.py` (direct `llama-server`), `llama_swap_hook.py`, and `post_boot_hook.py` workload hooks over Colab MCP.
 
 Run the full syntax, documentation, packaging, and unit test checks locally:

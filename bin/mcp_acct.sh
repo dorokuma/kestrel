@@ -97,6 +97,17 @@ fi
 export COLAB_CLI_TOKEN="${_CRED_ARR[0]}"
 export COLAB_QUOTA_PROJECT="${_CRED_ARR[1]}"
 
+# Account-level shared 429 backoff state (colab_mcp.py honors this file under
+# flock). Only auto-exported when KA_DIR state is writable and the caller has
+# not explicitly set KESTREL_QUOTA_BACKOFF_FILE.
+if [ -z "${KESTREL_QUOTA_BACKOFF_FILE:-}" ]; then
+  _QBF_DIR="$KA/state/quota-backoff"
+  if mkdir -p "$_QBF_DIR" 2>/dev/null && [ -w "$_QBF_DIR" ]; then
+    chmod 700 "$_QBF_DIR" 2>/dev/null || true
+    export KESTREL_QUOTA_BACKOFF_FILE="$_QBF_DIR/${ACCT}.json"
+  fi
+fi
+
 MCP_SCRIPT="$SCRIPT_DIR/colab_mcp.py"
 if [ -f "$KA/bin/colab_mcp.py" ]; then
   MCP_SCRIPT="$KA/bin/colab_mcp.py"

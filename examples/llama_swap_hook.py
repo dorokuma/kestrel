@@ -270,10 +270,23 @@ def _awrite_text(dst: str, content: str, mode: int = 0o600) -> None:
     parent = os.path.dirname(os.path.abspath(dst))
     os.makedirs(parent, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".krunner.", dir=parent)
-    os.fchmod(fd, mode)
-    with os.fdopen(fd, "w", encoding="utf-8") as wf:
-        wf.write(content)
-    os.replace(tmp, dst)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as wf:
+            fd = -1  # fdopen took ownership; never double-close in except
+            wf.write(content)
+        os.replace(tmp, dst)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _mount_candidates(raw_mp_token: str) -> list[str]:
@@ -1369,10 +1382,23 @@ def _awrite(dst, txt):
     parent = os.path.dirname(os.path.abspath(dst))
     os.makedirs(parent, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".prepull.", dir=parent)
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as wf:
-        wf.write(txt)
-    os.replace(tmp, dst)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as wf:
+            fd = -1  # fdopen took ownership; never double-close in except
+            wf.write(txt)
+        os.replace(tmp, dst)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _proc_stat_info(pid):
@@ -1610,6 +1636,7 @@ else:
 """
 
 _REMOTE_CUTOVER_BODY = r"""
+import hashlib
 import json
 import os
 import pathlib
@@ -2036,6 +2063,7 @@ def clear_stray_listen_port(listen_addr):
 def download_llama_swap_binary(dl_url, swap_bin, root_dir):
     tgz_part = os.path.join(root_dir, f".llama-swap.{os.getpid()}.tgz.part")
     tmp_bin = f"{swap_bin}.{os.getpid()}.part"
+    want_sha = str(P.get("llama_swap_sha256") or os.environ.get("LLAMA_SWAP_SHA256") or "").strip().lower()
     try:
         got_b = 0
         exp_b = 0
@@ -2067,6 +2095,16 @@ def download_llama_swap_binary(dl_url, swap_bin, root_dir):
                     shutil.copyfileobj(src, bf)
         if not os.path.isfile(tmp_bin) or os.path.getsize(tmp_bin) <= 0:
             raise RuntimeError("extracted llama-swap binary is empty")
+        if want_sha:
+            h = hashlib.sha256()
+            with open(tmp_bin, "rb") as bf:
+                while True:
+                    chunk = bf.read(256 * 1024)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+            if h.hexdigest().lower() != want_sha:
+                raise RuntimeError("llama-swap binary sha256 mismatch; refusing to install (LLAMA_SWAP_SHA256)")
         os.chmod(tmp_bin, 0o755)
         os.replace(tmp_bin, swap_bin)
     finally:
@@ -2653,10 +2691,23 @@ def _atomic_write_text(path: str, content: str, mode: int = 0o600) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".swapcfg.", dir=parent)
-    os.fchmod(fd, mode)
-    with os.fdopen(fd, "w", encoding="utf-8") as wf:
-        wf.write(content)
-    os.replace(tmp, path)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as wf:
+            fd = -1  # fdopen took ownership; never double-close in except
+            wf.write(content)
+        os.replace(tmp, path)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _sync_file_if_changed(path: str, content: str, mode: int = 0o600) -> bool:
@@ -3451,6 +3502,7 @@ def _build_remote_cutover_code(
             "tunnel_cmd": tunnel_cmd,
             "download_url": download_url or _resolve_llama_swap_download_url(),
             "specs_json": specs_json,
+            "llama_swap_sha256": os.environ.get("LLAMA_SWAP_SHA256", "").strip(),
         },
         ensure_ascii=False,
     )

@@ -230,10 +230,23 @@ def _awrite_text(dst, txt):
     parent = os.path.dirname(os.path.abspath(dst))
     os.makedirs(parent, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".prepull.", dir=parent)
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as wf:
-        wf.write(txt)
-    os.replace(tmp, dst)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as wf:
+            fd = -1  # fdopen took ownership; never double-close in except
+            wf.write(txt)
+        os.replace(tmp, dst)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _awrite_json(dst, payload):
@@ -653,10 +666,23 @@ def _awrite(dst, txt):
     parent = os.path.dirname(os.path.abspath(dst))
     os.makedirs(parent, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".prepull.", dir=parent)
-    os.fchmod(fd, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as wf:
-        wf.write(txt)
-    os.replace(tmp, dst)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as wf:
+            fd = -1  # fdopen took ownership; never double-close in except
+            wf.write(txt)
+        os.replace(tmp, dst)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _proc_stat_info(pid):
