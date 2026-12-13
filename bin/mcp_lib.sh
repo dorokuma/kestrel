@@ -44,16 +44,13 @@ mcp_log() {
 _mcp_is_transient_err_file() {
   local ef="$1"
   [ -f "$ef" ] || return 1
-  if grep -qE "^(ERROR: )?(FAILED_PRECONDITION|INVALID_ARGUMENT|PERMISSION_DENIED|NOT_FOUND|ALREADY_EXISTS|UNAUTHENTICATED|RESOURCE_EXHAUSTED):" "$ef" 2>/dev/null; then
-    return 1
-  fi
-  if grep -qE "HTTP (502|503|504)|DEADLINE_EXCEEDED" "$ef" 2>/dev/null; then
-    return 0
-  fi
-  "$MCP_PY" - "$ef" <<'PY' 2>/dev/null
+  "$MCP_PY" - "$ef" "$_MCP_LIB_ROOT/bin" <<'PY' 2>/dev/null
 import pathlib, re, sys
-txt = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
-sys.exit(0 if re.search(r"(?<!GPU_)(?<!TPU_)\bUNAVAILABLE\b", txt) else 1)
+raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").strip()
+raw = re.sub(r"^(?:ERROR|ToolError):\s*", "", raw)
+sys.path.insert(0, sys.argv[2])
+from colab_mcp import is_reattachable_error_text
+sys.exit(0 if any(is_reattachable_error_text(re.sub(r"^(?:ERROR|ToolError):\s*", "", ln.strip())) for ln in ([raw] + raw.splitlines()) if ln.strip()) else 1)
 PY
 }
 

@@ -4,6 +4,19 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.5] - 2026-12-12
+
+### Added
+- Native direct `llama-server` workload hook (`examples/llama_server_hook.py`, `KESTREL_SUPPORTS_DEPLOY_PHASES = 1`) serving directly on remote `127.0.0.1:18080` without an intermediate proxy process: reads `profile["llama_server"]` (with `profile["llama_swap"]` fallback), reuses live `plan_sha256` detached download workers with `45s` remote long-polling (`KESTREL_PREPULL_LONGPOLL_SEC`), short-circuits `min_free_gb` free-disk rejection when `<path>.sha256` cache stamps already verify (while still enforcing `realpath` non-`tmpfs`/`ramfs` mount safety), resumes interrupted transfers via deterministic `<path>.part` HTTP `Range` (`206`) requests with `HF_TOKEN` bearer auth and 64 MiB `POSIX_FADV_DONTNEED` page-cache eviction, runs a `PR_SET_PDEATHSIG`-guarded auto-reconnecting reverse SSH tunnel supervisor honoring `--force`, takes over legacy `/content/kestrel-swap` daemons on port `:18080`, and rolls back cleanly via `active_spec.prev.json`.
+- Telegram `/redeploy [slot]` command and `🩹 原机重部署` inline panel recovery action (`rd_menu` / `rd_slot:<slot>`), plus a 2-strike local `127.0.0.1:<local_port>/health` tunnel watchdog in `keepalive.sh` that dispatches background `scripts/hot_swap.py --force` self-healing under `KESTREL_TUNNEL_HEAL_COOLDOWN_SEC` (default `180s`) without releasing bound runtimes.
+
+### Changed
+- Changed `examples/llama_swap_hook.py` to emit single-model `config.yaml` files with `includeAliasesInList: false` by default (`# kestrel-pins` header without multi-model `profiles: default`, skipping `PUT /api/profiles/active` when `profiles:` is omitted) so `GET /v1/models` exposes only the active model ID; added opt-in `expose_all_compatible_models: true` and `include_aliases_in_list: true`, plus cross-hook `/content/kestrel-direct` cleanup, `--force` tunnel supervision, deterministic `.part` HTTP `Range` resume, `HF_TOKEN` auth, `POSIX_FADV_DONTNEED` eviction, cache-first `.sha256` checks, and `45s` long-polling.
+
+### Fixed
+- Added HTTP `429` (`Retry-After`) and per-minute rate-limit `RESOURCE_EXHAUSTED` exponential backoff (`30s -> 45s -> 67.5s -> 90s` within an `1800s` budget) across `bin/colab_mcp.py`, `bin/mcp_lib.sh`, and `keepalive.sh`: preserves `requestId`/`executionId` across `call()` and `call_reattaching()` retries, keeps `state/<slot>/mcp_session` intact during rate-limit bursts while still failing fast on `GPU_UNAVAILABLE`/`TPU_UNAVAILABLE` and `FAILED_PRECONDITION:` quota denials, and treats case-insensitive `service/temporarily unavailable` and empty SSE stream disconnects as transient.
+- Hardened `scripts/snipe.sh`, `scripts/hot_swap.py`, and `scripts/tg_bot.py`: fixed `${_DEPLOY_ENV_JSON[0]:-{}}` JSON corruption via checked temp-file parsing and `json.dumps` `delete_runtime` payloads, cleared stale `last_error` fields on `"online"`/`"starting"`/`"deploying"` transitions, accepted both JSON `{"status":"ok"}` and plain `OK` HTTP `200` `/health` responses, gated post-deploy `LOCAL_PORT > 0` readiness (`KESTREL_SNIPE_HEALTH_WAIT_SEC`) into explicit `deploy_failed` (`local_health_unreachable:<port>`) with `KESTREL_DEPLOY_FAIL_COOLDOWN_SEC` backoff and same-runtime `mcp_session` preservation, skipped `"starting"`/`"loading"` entries during `/running` noop checks (`⏳ 加载中`), excluded `swap-*` sessions from `_find_hw_session`, and surfaced bound degraded slots as `🟠 部署失败（保卡中）` / `🟠 隧道失联（实例在线）` instead of false-positive `🟢 运行中`.
+
 ## [0.2.4] - 2026-12-12
 
 ### Fixed

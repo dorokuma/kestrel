@@ -22,6 +22,7 @@ kernel, so treat 300 s as the practical execute_code ceiling rather than 600 s.
 
 from __future__ import annotations
 
+import email.utils
 import itertools
 import json
 import os
@@ -38,13 +39,27 @@ ENDPOINT = (
 )
 REATTACH = ("DEADLINE_EXCEEDED", "UNAVAILABLE")
 
-_PERMANENT_CODE_PREFIX_RE = re.compile(
+_PERMANENT_NON_RATE_PREFIX_RE = re.compile(
     r"^(?:FAILED_PRECONDITION|INVALID_ARGUMENT|PERMISSION_DENIED|NOT_FOUND|"
-    r"ALREADY_EXISTS|UNAUTHENTICATED|RESOURCE_EXHAUSTED|UNIMPLEMENTED|ABORTED|OUT_OF_RANGE)\s*:"
+    r"ALREADY_EXISTS|UNAUTHENTICATED|UNIMPLEMENTED|ABORTED|OUT_OF_RANGE)\s*:"
 )
-_TRANSIENT_HTTP_RE = re.compile(r"^HTTP\s+(?:502|503|504)\b")
+_RESOURCE_EXHAUSTED_PREFIX_RE = re.compile(r"^RESOURCE_EXHAUSTED\s*:")
+_NON_RATE_QUOTA_RE = re.compile(
+    r"(?i)\b(?:GPU_UNAVAILABLE|TPU_UNAVAILABLE)\b|"
+    r"too many (?:active |concurrent )?(?:runtimes|assignments|sessions)|"
+    r"maximum .*(?:runtimes|assignments|sessions)|"
+    r"(?:runtime|concurrency|session) limit|"
+    r"already have the maximum|compute units"
+)
+_RATE_LIMIT_TEXT_RE = re.compile(
+    r"(?i)^HTTP\s+429\b|\b(?:quota exceeded|rate[- ]?limit(?:ed|exceeded)?|"
+    r"too many requests|per[- ]minute|requests per|execute code requests)\b"
+)
+_TRANSIENT_HTTP_RE = re.compile(r"^HTTP\s+(?:429|502|503|504)\b")
 _DEADLINE_RE = re.compile(r"\bDEADLINE_EXCEEDED\b")
-_TRANSIENT_UNAVAILABLE_RE = re.compile(r"(?<!GPU_)(?<!TPU_)\bUNAVAILABLE\b")
+_TRANSIENT_UNAVAILABLE_RE = re.compile(
+    r"(?<!GPU_)(?<!TPU_)\bUNAVAILABLE\b|(?i:\b(?:currently|service|temporarily)\s+unavailable\b)"
+)
 
 
 def _extract_error_lead(text: str) -> str:
@@ -60,24 +75,68 @@ def _extract_error_lead(text: str) -> str:
     return stripped
 
 
+def is_rate_limit_error_text(text: str) -> bool:
+    raw = str(text or "").strip()
+    if not raw:
+        return False
+    lead = _extract_error_lead(raw)
+    if _PERMANENT_NON_RATE_PREFIX_RE.match(raw) or _PERMANENT_NON_RATE_PREFIX_RE.match(lead):
+        return False
+    if _NON_RATE_QUOTA_RE.search(raw) or _NON_RATE_QUOTA_RE.search(lead):
+        return False
+    return bool(_RATE_LIMIT_TEXT_RE.search(raw) or _RATE_LIMIT_TEXT_RE.search(lead))
+
+
 def is_reattachable_error_text(text: str) -> bool:
     raw = str(text or "").strip()
     if not raw:
         return False
     lead = _extract_error_lead(raw)
-    if _PERMANENT_CODE_PREFIX_RE.match(raw) or _PERMANENT_CODE_PREFIX_RE.match(lead):
+    if _PERMANENT_NON_RATE_PREFIX_RE.match(raw) or _PERMANENT_NON_RATE_PREFIX_RE.match(lead):
         return False
-    if _TRANSIENT_HTTP_RE.match(raw):
+    if is_rate_limit_error_text(raw):
         return True
-    return bool(_DEADLINE_RE.search(raw) or _TRANSIENT_UNAVAILABLE_RE.search(raw))
+    if _RESOURCE_EXHAUSTED_PREFIX_RE.match(raw) or _RESOURCE_EXHAUSTED_PREFIX_RE.match(lead):
+        return False
+    if _TRANSIENT_HTTP_RE.match(raw) or "no json-rpc result in sse response stream" in raw.lower():
+        return True
+    return bool(
+        _DEADLINE_RE.search(raw)
+        or _TRANSIENT_UNAVAILABLE_RE.search(raw)
+        or _TRANSIENT_UNAVAILABLE_RE.search(lead)
+    )
+
+
+def _parse_retry_after_seconds(raw_hdr: object) -> float | None:
+    val = str(raw_hdr or "").strip()
+    if not val:
+        return None
+    try:
+        return max(0.0, float(val))
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(val)
+    except (TypeError, ValueError):
+        return None
+    return max(0.0, dt.timestamp() - time.time())
+
+
+def _quota_backoff_bounds() -> tuple[float, float, float]:
+    init_s = max(0.0, float(os.environ.get("KESTREL_MCP_429_INITIAL_DELAY_SEC", "30.0") or 30.0))
+    max_s = max(init_s, float(os.environ.get("KESTREL_MCP_429_MAX_DELAY_SEC", "90.0") or 90.0))
+    budget_s = max(0.0, float(os.environ.get("KESTREL_QUOTA_RETRY_BUDGET_SEC", "1800.0") or 1800.0))
+    return init_s, max_s, budget_s
 
 
 class ToolError(RuntimeError):
     """A tool call that came back with isError, or a JSON-RPC error."""
 
-    def __init__(self, text: str):
+    def __init__(self, text: str, retry_after: float | None = None):
         super().__init__(text)
         self.reattach = is_reattachable_error_text(text)
+        self.rate_limited = is_rate_limit_error_text(text)
+        self.retry_after = retry_after
 
 
 def _decode_utf8_response_body(resp: requests.Response) -> str:
@@ -195,19 +254,20 @@ class ColabMCP:
         )
 
     def _decode_rpc_response(self, resp: requests.Response, req_id: int) -> dict:
+        retry_after = _parse_retry_after_seconds(resp.headers.get("Retry-After"))
         if resp.status_code >= 400:
             err_body = _decode_utf8_response_body(resp)[:1000]
-            raise ToolError(f"HTTP {resp.status_code}: {err_body}")
+            raise ToolError(f"HTTP {resp.status_code}: {err_body}", retry_after=retry_after)
         ctype = str(resp.headers.get("content-type", "") or "").lower()
         if ctype.startswith("text/event-stream"):
             msg = _read_sse_terminal_message(resp, req_id)
         else:
             msg = _parse_plain_json_rpc(resp)
         if "error" in msg:
-            raise ToolError(json.dumps(msg["error"], ensure_ascii=False))
+            raise ToolError(json.dumps(msg["error"], ensure_ascii=False), retry_after=retry_after)
         return msg["result"]
 
-    def _rpc(self, method: str, params: dict | None = None) -> dict:
+    def _rpc_once(self, method: str, params: dict | None = None) -> dict:
         req_id = next(self._ids)
         body: dict[str, object] = {"jsonrpc": "2.0", "id": req_id, "method": method}
         if params is not None:
@@ -220,11 +280,36 @@ class ColabMCP:
                 return self._decode_rpc_response(resp, req_id)
         raise ToolError("HTTP 401: authentication retry exhausted")
 
+    def _run_with_quota_backoff(self, label: str, fn):
+        init_s, max_s, budget_s = _quota_backoff_bounds()
+        deadline = time.monotonic() + budget_s
+        hits = 0
+        while True:
+            try:
+                return fn()
+            except ToolError as exc:
+                rem = deadline - time.monotonic()
+                if not exc.rate_limited or budget_s <= 0.0 or rem <= 0.0:
+                    raise
+                raw_wait = exc.retry_after if exc.retry_after is not None else min(max_s, init_s * (1.5**hits))
+                sleep_s = min(rem, max(0.0, raw_wait))
+                hits += 1
+                print(
+                    f"  {label}: rate-limited ({str(exc)[:80]}) -- backoff {sleep_s:.2f}s (#{hits})",
+                    file=sys.stderr,
+                    flush=True,
+                )
+                if sleep_s > 0.0:
+                    time.sleep(sleep_s)
+
+    def _rpc(self, method: str, params: dict | None = None) -> dict:
+        return self._run_with_quota_backoff(method, lambda: self._rpc_once(method, params))
+
     def tools(self) -> list[dict]:
         return self._rpc("tools/list")["tools"]
 
-    def call(self, name: str, arguments: dict | None = None) -> dict:
-        result = self._rpc("tools/call", {"name": name, "arguments": dict(arguments or {})})
+    def _call_once(self, name: str, call_args: dict) -> dict:
+        result = self._rpc_once("tools/call", {"name": name, "arguments": call_args})
         text = "".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
         if result.get("isError"):
             raise ToolError(text or json.dumps(result, ensure_ascii=False))
@@ -234,6 +319,10 @@ class ColabMCP:
             return json.loads(text) if text else {}
         except json.JSONDecodeError:
             return {"text": text}
+
+    def call(self, name: str, arguments: dict | None = None) -> dict:
+        call_args = self._prepare_idempotent_args(name, arguments)
+        return self._run_with_quota_backoff(name, lambda: self._call_once(name, call_args))
 
     def _prepare_idempotent_args(self, name: str, arguments: dict | None) -> dict:
         call_args = dict(arguments or {})

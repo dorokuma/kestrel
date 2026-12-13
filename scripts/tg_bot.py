@@ -259,6 +259,7 @@ BOT_COMMANDS = [
     {"command": "logs", "description": "查看多槽位归并运行记录与时间线"},
     {"command": "spec", "description": "查看或切换默认目标硬件卡型"},
     {"command": "switch", "description": "不退卡原机热切在线槽位模型"},
+    {"command": "redeploy", "description": "不退卡原机重部署或自愈隧道"},
     {"command": "account", "description": "查看或切换默认 Colab 账号"},
     {"command": "help", "description": "查看指令说明"},
 ]
@@ -2802,29 +2803,45 @@ def _load_colab_mcp(
     return ColabMCP(timeout=timeout, token_file=token_file, quota_project=quota_project)
 
 
+def _is_ephemeral_hook_session_name(session_name: str) -> bool:
+    sid = session_name.rsplit("/sessions/", 1)[-1] if "/sessions/" in session_name else session_name
+    return sid.startswith("swap-") or sid == "kestrel-hook"
+
+
+def _read_cached_hw_session(runtime: str, slot: str) -> str:
+    if not slot or not SAFE_ID_RE.match(slot):
+        return ""
+    sfile = f"{KA_DIR}/state/{slot}/mcp_session"
+    if not os.path.isfile(sfile):
+        return ""
+    with contextlib.suppress(OSError):
+        cached = _read_text_file(sfile).strip()
+        if cached.startswith(f"{runtime}/sessions/") and not _is_ephemeral_hook_session_name(cached):
+            return cached
+    return ""
+
+
 def _find_hw_session(mcp, runtime: str, slot: str, allow_file_cache: bool = True) -> str:
-    """Locate this slot's session (prefer cached state/<slot>/mcp_session, then list_sessions)."""
-    if allow_file_cache and slot and SAFE_ID_RE.match(slot):
-        sfile = f"{KA_DIR}/state/{slot}/mcp_session"
-        if os.path.isfile(sfile):
-            try:
-                cached = _read_text_file(sfile).strip()
-                if cached.startswith(f"{runtime}/sessions/"):
-                    return cached
-            except OSError:
-                pass
+    """Locate this slot's session (prefer cached state/<slot>/mcp_session, excluding ephemeral swap-* sessions)."""
+    if allow_file_cache:
+        cached = _read_cached_hw_session(runtime, slot)
+        if cached:
+            return cached
     try:
         data = mcp.call("list_sessions", {"parent": runtime})
     except (Exception, SystemExit):
         return ""
-    names = [str(s.get("name") or "") for s in (data.get("sessions") or []) if isinstance(s, dict)]
-    for cand_sid in (slot, sanitize_colab_session_id(slot) if slot else "", sanitize_colab_session_id(f"hw-{slot}" if slot else "hw-probe")):
-        if cand_sid and f"{runtime}/sessions/{cand_sid}" in names:
-            return f"{runtime}/sessions/{cand_sid}"
-    for name in names:
-        if name.startswith(runtime + "/sessions/hw") or name.startswith(runtime + "/sessions/"):
-            return name
-    return ""
+    names = [
+        str(s.get("name") or "")
+        for s in (data.get("sessions") or [])
+        if isinstance(s, dict) and not _is_ephemeral_hook_session_name(str(s.get("name") or ""))
+    ]
+    cands = (slot, sanitize_colab_session_id(slot) if slot else "", sanitize_colab_session_id(f"hw-{slot}" if slot else "hw-probe"))
+    for cand_sid in cands:
+        full = f"{runtime}/sessions/{cand_sid}"
+        if cand_sid and full in names:
+            return full
+    return next((n for n in names if n.startswith(f"{runtime}/sessions/")), "")
 
 
 def _parse_hw_json(stdout: str) -> dict | None:
@@ -3114,48 +3131,73 @@ def _safe_load_raw_profiles_map() -> dict[str, dict]:
         return {}
 
 
-def _extract_running_model_token(item: object) -> str:
+def _classify_running_model_entry(item: object) -> tuple[str, str]:
     if isinstance(item, str):
-        return item.strip()
+        tok = item.strip()
+        return ("ready", tok) if tok else ("", "")
     if not isinstance(item, dict):
-        return ""
+        return "", ""
     st = str(item.get("state") or "").strip().lower()
-    if st in ("stopped", "stopping", "shutdown"):
-        return ""
-    return str(item.get("model") or item.get("name") or item.get("id") or "").strip()
+    if st in ("stopped", "stopping", "shutdown", "unloaded"):
+        return "", ""
+    mid = str(item.get("model") or item.get("name") or item.get("id") or "").strip()
+    if not mid:
+        return "", ""
+    if st in ("starting", "loading"):
+        return "loading", mid
+    return "ready", mid
 
 
-def _parse_llama_swap_running_body(body: str) -> tuple[bool, list[str]]:
+def _extract_running_model_token(item: object) -> str:
+    kind, mid = _classify_running_model_entry(item)
+    return mid if kind == "ready" else ""
+
+
+def _parse_llama_swap_running_states(body: str) -> tuple[bool, list[str], list[str]]:
     try:
         parsed = json.loads(body)
     except Exception:
-        return False, []
+        return False, [], []
     if not isinstance(parsed, dict) or not isinstance(parsed.get("running"), list):
-        return False, []
-    out: list[str] = []
+        return False, [], []
+    ready_out: list[str] = []
+    loading_out: list[str] = []
     for item in parsed["running"]:
-        mid = _extract_running_model_token(item)
-        if mid and mid not in out:
-            out.append(mid)
-    return True, out
+        kind, mid = _classify_running_model_entry(item)
+        if kind == "ready" and mid not in ready_out:
+            ready_out.append(mid)
+        elif kind == "loading" and mid not in loading_out:
+            loading_out.append(mid)
+    return True, ready_out, loading_out
 
 
-def probe_running_swap_models(port: int, timeout: float = 0.6) -> tuple[bool, list[str]]:
-    """Probe GET http://127.0.0.1:<port>/running; return (is_llama_swap_router, running_model_ids)."""
+def _parse_llama_swap_running_body(body: str) -> tuple[bool, list[str]]:
+    is_swap, ready_out, _ = _parse_llama_swap_running_states(body)
+    return is_swap, ready_out
+
+
+def probe_running_swap_details(port: int, timeout: float = 2.0) -> tuple[bool, list[str], list[str]]:
+    """Probe GET http://127.0.0.1:<port>/running; return (is_swap, ready_models, loading_models)."""
     if int(port or 0) <= 0:
-        return False, []
+        return False, [], []
     req = urllib.request.Request(f"http://127.0.0.1:{int(port)}/running", method="GET")
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             if resp.status != 200:
-                return False, []
+                return False, [], []
             body = resp.read().decode("utf-8", errors="replace")
     except urllib.error.HTTPError as exc:
         exc.close()
-        return False, []
+        return False, [], []
     except (urllib.error.URLError, OSError, ValueError):
-        return False, []
-    return _parse_llama_swap_running_body(body)
+        return False, [], []
+    return _parse_llama_swap_running_states(body)
+
+
+def probe_running_swap_models(port: int, timeout: float = 2.0) -> tuple[bool, list[str]]:
+    """Probe GET http://127.0.0.1:<port>/running; return (is_llama_swap_router, running_model_ids)."""
+    is_swap, ready_out, _ = probe_running_swap_details(port, timeout=timeout)
+    return is_swap, ready_out
 
 
 def _nested_swap_model_ids(nested: dict) -> list[str]:
@@ -3225,10 +3267,14 @@ def _resolve_slot_live_model_meta(
 ) -> dict[str, object]:
     if not _should_probe_slot_running(dep_mode, state, port, health_ok, sw_state):
         return _static_live_model_meta(prof_id, prof_short, dep_mode)
-    is_swap, running = probe_running_swap_models(port)
+    is_swap, running, loading = probe_running_swap_details(port)
     if not is_swap:
         return _static_live_model_meta(prof_id, prof_short, dep_mode)
     if not running:
+        if loading:
+            _, load_short = _match_running_model_to_profile(loading[0], profiles_map)
+            l_badge = f"⏳ 加载中:{load_short}" if load_short else "⏳ 加载中"
+            return {"is_llama_swap": True, "running_models": [], "running_profile_id": "", "running_short": "", "display_badge": l_badge}
         badge = f"默认:{prof_short} · 待命" if prof_short else "待命"
         return {"is_llama_swap": True, "running_models": [], "running_profile_id": "", "running_short": "", "display_badge": badge}
     def_entry = profiles_map.get(prof_id)
@@ -3286,20 +3332,37 @@ def _resolve_discovered_slot_account(
     }
 
 
-def _classify_bound_slot_state(dep_mode: str, port: int, t_status: str, unit_busy: bool) -> tuple[str, bool]:
+def _classify_bound_slot_state(
+    dep_mode: str, port: int, t_status: str, unit_busy: bool, sw_active: bool = False
+) -> tuple[str, bool]:
+    if sw_active:
+        hok = check_health(port, timeout=1.5)[0] if (dep_mode == "deploy" and port > 0) else False
+        return "online", hok
+    if t_status == "deploy_failed" and not unit_busy:
+        return "deploy_failed", False
     if dep_mode == "keepalive_only" or port <= 0:
         return "online", False
     health_ok = check_health(port, timeout=1.5)[0]
-    if not health_ok and (unit_busy or t_status == "deploying") and not (t_status == "online" and not unit_busy):
+    if health_ok:
+        return "online", True
+    if (unit_busy or t_status == "deploying") and not (t_status == "online" and not unit_busy):
         return "deploying", False
-    return "online", health_ok
+    return "tunnel_down", False
 
 
 def _classify_discovered_slot_state(
-    bound_rt: str, wanted: bool, dead: bool, inflight: bool, unit_busy: bool, dep_mode: str, port: int, t_status: str
+    bound_rt: str,
+    wanted: bool,
+    dead: bool,
+    inflight: bool,
+    unit_busy: bool,
+    dep_mode: str,
+    port: int,
+    t_status: str,
+    sw_active: bool = False,
 ) -> tuple[str, bool]:
     if bound_rt and wanted and not dead:
-        return _classify_bound_slot_state(dep_mode, port, t_status, unit_busy)
+        return _classify_bound_slot_state(dep_mode, port, t_status, unit_busy, sw_active=sw_active)
     if unit_busy or inflight:
         return ("deploying" if (bound_rt and t_status == "deploying") else "sniping"), False
     if dead and wanted:
@@ -3355,15 +3418,15 @@ def _build_discovered_slot_record(
     tier = str(acfg.get("tier") or ACCOUNT_TIER_MAP.get(aid, aid))
     slot_prof = profiles_map.get(str(td.get("profile_id") or "").strip()) or profile
     spec_id, spec_short, dep_mode, port = _resolve_slot_spec_and_port(slot, td, cat, slot_prof)
+    sw_state = _read_slot_switch_state(slot)
     state, health_ok = _classify_discovered_slot_state(
-        bound_rt, wanted, dead, inflight, unit_busy, dep_mode, port, str(td.get("status", ""))
+        bound_rt, wanted, dead, inflight, unit_busy, dep_mode, port, str(td.get("status", "")), sw_active=(sw_state is not None)
     )
     if not state:
         return None
     prog = parse_sniper_progress(read_tail_lines(slot_log_path(slot), 30)) if state in ("sniping", "deploying") else ""
     prof_id = str(td.get("profile_id", "")).strip()
     prof_short = _resolve_profile_short_badge(prof_id, profiles_map, dep_mode)
-    sw_state = _read_slot_switch_state(slot)
     live_meta = _resolve_slot_live_model_meta(
         prof_id, prof_short, profiles_map, dep_mode, state, port, health_ok, sw_state
     )
@@ -3413,7 +3476,10 @@ def discover_slot_states(
 
 
 def fetch_all_hw_stats(profile: dict, token: str = "", chat_id: str = "") -> dict:
-    slot_states = [s for s in discover_slot_states(profile) if s["state"] in ("online", "deploying") and s.get("runtime")]
+    slot_states = [
+        s for s in discover_slot_states(profile)
+        if s["state"] in ("online", "deploying", "deploy_failed", "tunnel_down") and s.get("runtime")
+    ]
     if not slot_states:
         single = fetch_hw_stats(profile, token=token, chat_id=chat_id)
         if single.get("ok"):
@@ -3484,19 +3550,31 @@ def collect_snapshot(profile: dict, token: str = "", chat_id: str = "") -> dict:
     }
 
 
+def _format_online_panel_title(
+    short_name: str, cnt: int, degraded_online: list[dict], degraded_bound_cnt: int
+) -> str:
+    if degraded_bound_cnt > 0:
+        return f"⚠️ <b>{esc(short_name)} · 在线 {cnt} 槽位（+{degraded_bound_cnt} 服务异常）</b>"
+    if degraded_online:
+        if cnt > 1:
+            return f"⚠️ <b>{esc(short_name)} · 在线 {cnt} 槽位（{len(degraded_online)} 心跳异常）</b>"
+        return f"⚠️ <b>{esc(short_name)} · 运行中（心跳异常）</b>"
+    return f"🟢 <b>{esc(short_name)} · 在线 {cnt} 槽位</b>" if cnt > 1 else f"🟢 <b>{esc(short_name)} · 运行中</b>"
+
+
 def _build_panel_header(
-    short_name: str, snap: dict, online_slots: list[dict], degraded_online: list[dict], busy_slots: list[dict], sniper_active: bool
+    short_name: str,
+    snap: dict,
+    online_slots: list[dict],
+    degraded_online: list[dict],
+    busy_slots: list[dict],
+    sniper_active: bool,
+    degraded_bound_cnt: int = 0,
 ) -> tuple[str, str]:
     if online_slots or snap.get("health_ok"):
-        cnt = max(len(online_slots), 1)
-        if degraded_online:
-            title = (
-                f"⚠️ <b>{esc(short_name)} · 在线 {cnt} 槽位（{len(degraded_online)} 心跳异常）</b>"
-                if cnt > 1
-                else f"⚠️ <b>{esc(short_name)} · 运行中（心跳异常）</b>"
-            )
-        else:
-            title = f"🟢 <b>{esc(short_name)} · 在线 {cnt} 槽位</b>" if cnt > 1 else f"🟢 <b>{esc(short_name)} · 运行中</b>"
+        title = _format_online_panel_title(short_name, max(len(online_slots), 1), degraded_online, degraded_bound_cnt)
+    elif degraded_bound_cnt > 0:
+        title = f"🟠 <b>{esc(short_name)} · 服务异常（{degraded_bound_cnt} 槽位保卡中）</b>"
     elif sniper_active:
         title = f"🟡 <b>{esc(short_name)} · 抢卡/部署中（{max(len(busy_slots), 1)} 槽位）</b>"
     else:
@@ -3556,6 +3634,30 @@ def _render_single_online_slot_line(s: dict, token: str, chat_id: str) -> str:
     return f"• 🟢 <code>{esc(s['slot'])}</code> {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> ({esc(p_lbl)}){m_part}{rt_part}"
 
 
+def _render_single_alert_slot_line(s: dict, token: str, chat_id: str) -> str:
+    st = str(s.get("state") or "")
+    if st in ("deploy_failed", "tunnel_down") and s.get("runtime"):
+        p_lbl = f":{s['local_port']}" if s.get("local_port", 0) > 0 else "无隧道"
+        m_part = _format_slot_model_suffix(s)
+        rt_short = shorten_runtime_id(s.get("runtime", ""))
+        rt_part = f" · <code>{esc(rt_short)}</code>" if rt_short else ""
+        reason = "🟠 部署失败（保卡中）" if st == "deploy_failed" else "🟠 隧道失联（实例在线）"
+        raw_err = sanitize(str(s.get("last_error") or ""), token, chat_id, 64, plain_text=True) if st == "deploy_failed" else ""
+        err_part = f"：<code>{esc(raw_err)}</code>" if raw_err else ""
+        return (
+            f"• 🟠 <code>{esc(s['slot'])}</code> {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> "
+            f"({esc(p_lbl)}){m_part}{rt_part} — {reason}{err_part}"
+        )
+    st_map = {
+        "quota_capped": "并发上限停抢",
+        "entitlement_error": "无卡型权限停抢",
+        "deploy_failed": "部署失败",
+        "tunnel_down": "隧道失联",
+        "dead": "实例失联",
+    }
+    return f"• ⚠️ <code>{esc(s['slot'])}</code> {esc(s['tier'])}·{esc(s['spec_short'])} — {st_map.get(st, st)}"
+
+
 def _render_busy_and_alert_slot_lines(
     busy_slots: list[dict], alert_slots: list[dict], progress_text: str, token: str, chat_id: str
 ) -> list[str]:
@@ -3569,9 +3671,8 @@ def _render_busy_and_alert_slot_lines(
             f"• 🟡 <code>{esc(s['slot'])}</code> {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> "
             f"({esc(p_lbl)}{r_tag}){m_part} — {esc(sanitize(prog, token, chat_id, 60, plain_text=True))}"
         )
-    st_map = {"quota_capped": "并发上限停抢", "entitlement_error": "无卡型权限停抢", "deploy_failed": "部署失败", "dead": "实例失联"}
     for s in alert_slots:
-        out.append(f"• ⚠️ <code>{esc(s['slot'])}</code> {esc(s['tier'])}·{esc(s['spec_short'])} — {st_map.get(s['state'], s['state'])}")
+        out.append(_render_single_alert_slot_line(s, token, chat_id))
     return out
 
 
@@ -3616,7 +3717,7 @@ def _partition_panel_slots(slot_states: list[dict]) -> tuple[list[dict], list[di
     online = [s for s in slot_states if s["state"] == "online"]
     degraded = [s for s in online if s.get("exec_alert")]
     busy = [s for s in slot_states if s["state"] in ("sniping", "deploying")]
-    alerts = [s for s in slot_states if s["state"] in ("quota_capped", "entitlement_error", "deploy_failed", "dead")]
+    alerts = [s for s in slot_states if s["state"] in ("quota_capped", "entitlement_error", "deploy_failed", "tunnel_down", "dead")]
     return online, degraded, busy, alerts
 
 
@@ -3642,7 +3743,7 @@ def _render_panel_slot_overview_body(
 ) -> list[str]:
     lines: list[str] = [_render_single_online_slot_line(s, token, chat_id) for s in online_slots]
     lines.extend(_render_busy_and_alert_slot_lines(busy_slots, alert_slots, progress_text, token, chat_id))
-    bound_rt_set = {s["runtime"] for s in (*online_slots, *busy_slots) if s.get("runtime")}
+    bound_rt_set = {s["runtime"] for s in (*online_slots, *busy_slots, *alert_slots) if s.get("runtime")}
     rts_by_acct = _resolve_panel_rts_by_acct(snap, profile, accts_map)
     cat_map = snap.get("catalog") or DEFAULT_HARDWARE_CATALOG
     lines.extend(_render_unbound_runtime_lines(rts_by_acct, accts_map, bound_rt_set, cat_map))
@@ -3662,9 +3763,18 @@ def render_panel_text(
     now_str: str | None = None,
 ) -> str:
     online_slots, degraded_online, busy_slots, alert_slots = _partition_panel_slots(snap.get("slot_states") or [])
+    degraded_bound_cnt = sum(
+        1 for s in alert_slots if s.get("state") in ("deploy_failed", "tunnel_down") and s.get("runtime")
+    )
     sniper_active = bool(busy_slots) or (snap.get("sniper_state") in SNIPER_BUSY_STATES)
     title, ka_word = _build_panel_header(
-        get_model_short_name(profile), snap, online_slots, degraded_online, busy_slots, sniper_active
+        get_model_short_name(profile),
+        snap,
+        online_slots,
+        degraded_online,
+        busy_slots,
+        sniper_active,
+        degraded_bound_cnt=degraded_bound_cnt,
     )
     accts_map = snap["accounts"] if isinstance(snap.get("accounts"), dict) else _safe_load_accounts(profile)
 
@@ -3687,17 +3797,37 @@ def render_panel_text(
     return sanitize("\n".join(lines), token, chat_id, limit=MAX_MSG_LEN)
 
 
-def build_panel_text(profile: dict, token: str = "", chat_id: str = "", note: str = "") -> str:
+def _degraded_bound_slots(slot_states: list[dict] | None) -> list[dict]:
+    return [
+        s
+        for s in (slot_states or [])
+        if isinstance(s, dict) and s.get("state") in ("deploy_failed", "tunnel_down") and s.get("runtime")
+    ]
+
+
+def build_panel_card(profile: dict, token: str = "", chat_id: str = "", note: str = "") -> tuple[str, dict]:
     snap = collect_snapshot(profile, token, chat_id)
     progress_text = ""
     if not snap["health_ok"] and snap["sniper_state"] in SNIPER_BUSY_STATES:
         progress_text = parse_sniper_progress(read_tail_lines(str(profile.get("log_file") or ""), 40))
-    return render_panel_text(profile, snap, progress_text=progress_text, token=token, chat_id=chat_id, note=note)
+    txt = render_panel_text(profile, snap, progress_text=progress_text, token=token, chat_id=chat_id, note=note)
+    return txt, build_panel_markup(profile, slot_states=snap.get("slot_states"))
 
 
-def build_panel_markup(profile: dict) -> dict:
+def build_panel_text(profile: dict, token: str = "", chat_id: str = "", note: str = "") -> str:
+    return build_panel_card(profile, token=token, chat_id=chat_id, note=note)[0]
+
+
+def build_panel_markup(profile: dict, slot_states: list[dict] | None = None) -> dict:
     tier = get_account_tier(profile)
     spec_short = str(profile.get("spec_short") or profile.get("gpu") or "L4").strip()
+    bottom_row = [{"text": "🔄 原机换模", "callback_data": "sw_menu"}]
+    deg_slots = _degraded_bound_slots(slot_states)
+    if len(deg_slots) == 1:
+        sl = str(deg_slots[0]["slot"])
+        bottom_row.append({"text": f"🩹 原机重部署 [{sl}]"[:60], "callback_data": f"rd_slot:{sl}"})
+    elif len(deg_slots) > 1:
+        bottom_row.append({"text": f"🩹 原机重部署 ({len(deg_slots)})", "callback_data": "rd_menu"})
     return {
         "inline_keyboard": [
             [
@@ -3716,9 +3846,7 @@ def build_panel_markup(profile: dict) -> dict:
                 {"text": f"👤 默认账号：{tier}", "callback_data": "accounts"},
                 {"text": "🧩 模型配置", "callback_data": "profiles"},
             ],
-            [
-                {"text": "🔄 原机换模", "callback_data": "sw_menu"},
-            ],
+            bottom_row,
         ]
     }
 
@@ -3995,7 +4123,7 @@ def build_down_menu_markup(slot_states: list[dict]) -> dict:
     rows: list[list[dict[str, str]]] = []
     for s in slot_states:
         slot = s["slot"]
-        verb = "停止" if s["state"] in ("online", "deploying", "dead") else "撤单"
+        verb = "停止" if s["state"] in ("online", "deploying", "deploy_failed", "tunnel_down", "dead") else "撤单"
         p_lbl = f" (:{s['local_port']})" if s.get("local_port", 0) > 0 else ""
         rows.append([{"text": f"⏹ {verb} [{slot}] {s['tier']}·{s['spec_short']}{p_lbl}", "callback_data": f"down_slot_ask:{slot}"}])
     cnt = len(slot_states)
@@ -5750,6 +5878,7 @@ def handle_help(profile: dict) -> str:
         "<code>/logs</code> — 查看多槽位归并运行记录与时间线\n"
         "<code>/spec [卡型]</code> — 查看或切换默认硬件卡型（兼容 <code>/specs</code>）\n"
         "<code>/switch [槽位] [模型]</code> — 不退卡原机热切在线槽位模型\n"
+        "<code>/redeploy [槽位]</code> — 不退卡原机强制重部署或自愈隧道\n"
         "<code>/account [账号]</code> — 切换默认 Colab 账号\n"
         "<code>/help</code> — 查看指令说明\n\n"
         f"📌 <b>当前默认</b>：{esc(short_name)}（{esc(tier)} · {esc(gpu)}"
@@ -5765,8 +5894,7 @@ def send_panel_card(
     session: requests.Session | None = None,
     note: str = "",
 ) -> None:
-    text = build_panel_text(profile, token=token, chat_id=chat_id, note=note)
-    markup = build_panel_markup(profile)
+    text, markup = build_panel_card(profile, token=token, chat_id=chat_id, note=note)
     send_message(token, chat_id, text, reply_markup=markup, session=session)
 
 
@@ -6160,6 +6288,106 @@ def _handle_swap_callback(action: str, msg_id: object, cb_id: str, token: str, c
     _refresh_panel_msg(msg_id, token, chat_id, profile, note=str(res["toast"]))
 
 
+def _resolve_redeploy_profile_id(
+    sinfo: dict, active_profile: dict, all_profiles: dict[str, dict]
+) -> str:
+    spec_id = str(sinfo.get("spec_id") or "")
+    for cand in (str(sinfo.get("profile_id") or "").strip(), str(active_profile.get("id") or "").strip()):
+        if cand and cand in all_profiles and profile_supports_spec_deploy(all_profiles[cand], spec_id):
+            return cand
+    compat = get_compatible_deploy_profiles(spec_id, all_profiles)
+    if len(compat) == 1:
+        return next(iter(compat))
+    return str(sinfo.get("profile_id") or "").strip()
+
+
+def dispatch_slot_redeploy(
+    slot: str,
+    profile: dict | None = None,
+    token: str = "",
+    chat_id: str = "",
+) -> dict[str, object]:
+    prof = profile if profile is not None else get_active_profile()[1]
+    _, all_profiles = load_profiles_config()
+    sinfo = _resolve_bound_slot_for_swap(slot, get_swappable_bound_slots(prof))
+    if sinfo is None:
+        return {"ok": False, "msg": f"⚠️ 槽位 <code>{esc(slot)}</code> 当前未绑卡在线，无法原机重部署。", "toast": "⚠️ 槽位未绑卡在线"}
+    eff_slot = str(sinfo["slot"])
+    t_pid = _resolve_redeploy_profile_id(sinfo, prof, all_profiles)
+    if not t_pid:
+        return {
+            "ok": False,
+            "msg": (
+                f"❌ 槽位 <code>{esc(eff_slot)}</code> 尚未关联可部署模型，请发送 "
+                f"<code>/switch {esc(eff_slot)} &lt;profile&gt;</code> 选择目标配置。"
+            ),
+            "toast": "❌ 未关联可部署模型",
+        }
+    res = dispatch_slot_hot_swap(eff_slot, t_pid, profile=prof, token=token, chat_id=chat_id, force=True)
+    if not res.get("ok"):
+        return res
+    tgt_name = get_model_short_name(all_profiles[t_pid])
+    res["msg"] = (
+        f"🩹 已在后台启动 <code>{esc(eff_slot)}</code> 原机重部署 → <b>{esc(tgt_name)}</b>\n"
+        "• 强制重拉远端服务与本地反向隧道（全程保留已绑显卡，绝不退卡）"
+    )
+    res["toast"] = f"🩹 [{eff_slot}] 原机重部署 → {tgt_name}"
+    return res
+
+
+def build_redeploy_slots_text(slots: list[dict]) -> str:
+    if not slots:
+        return "🩹 <b>原机重部署（不退卡）</b>\n\n⚪ 当前无已绑卡槽位可重部署。"
+    lines = ["🩹 <b>原机重部署 · 选择目标槽位</b>", "", "点击要强制重拉远端服务与反向隧道的槽位（保留已绑显卡与保活心跳）："]
+    for s in slots:
+        st = "部署失败" if s.get("state") == "deploy_failed" else ("隧道失联" if s.get("state") == "tunnel_down" else "在线")
+        cur = s.get("display_badge") or s.get("profile_short") or "默认"
+        lines.append(f"• <code>{esc(s['slot'])}</code> · {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> ({st} · {esc(str(cur))})")
+    return "\n".join(lines)
+
+
+def build_redeploy_slots_markup(slots: list[dict]) -> dict:
+    rows: list[list[dict[str, str]]] = []
+    for s in slots:
+        st = "部署失败" if s.get("state") == "deploy_failed" else ("隧道失联" if s.get("state") == "tunnel_down" else "重拉")
+        lbl = f"🩹 {s['slot']} ({s['tier']}·{s['spec_short']} · {st})"
+        rows.append([{"text": lbl[:60], "callback_data": f"rd_slot:{s['slot']}"}])
+    rows.append([{"text": "↩️ 返回控制台", "callback_data": "refresh"}])
+    return {"inline_keyboard": rows}
+
+
+def _handle_redeploy_command(arg: str, profile: dict, token: str, chat_id: str) -> None:
+    tokens = [t for t in arg.split() if t != "--force"]
+    if tokens:
+        res = dispatch_slot_redeploy(tokens[0], profile=profile, token=token, chat_id=chat_id)
+        send_message(token, chat_id, str(res["msg"]), with_keyboard=True)
+        return
+    bound_slots = get_swappable_bound_slots(profile)
+    cands = _degraded_bound_slots(bound_slots) or bound_slots
+    if not cands:
+        send_message(token, chat_id, "⚪ 当前无已绑卡在线槽位，请先通过 /up 抢到卡后再执行 /redeploy。", with_keyboard=True)
+        return
+    if len(cands) == 1:
+        res = dispatch_slot_redeploy(str(cands[0]["slot"]), profile=profile, token=token, chat_id=chat_id)
+        send_message(token, chat_id, str(res["msg"]), with_keyboard=True)
+        return
+    send_message(token, chat_id, build_redeploy_slots_text(cands), reply_markup=build_redeploy_slots_markup(cands))
+
+
+def _handle_redeploy_callback(action: str, msg_id: object, cb_id: str, token: str, chat_id: str) -> None:
+    _, profile, _ = get_active_profile()
+    if action == "rd_menu":
+        bound_slots = get_swappable_bound_slots(profile)
+        cands = _degraded_bound_slots(bound_slots) or bound_slots
+        answer_callback_query(None, token, chat_id, cb_id, text="🩹 请选择要原机重部署的槽位")
+        _edit_or_send(msg_id, token, chat_id, build_redeploy_slots_text(cands), build_redeploy_slots_markup(cands))
+        return
+    slot = action.split(":", 1)[1].strip()
+    res = dispatch_slot_redeploy(slot, profile=profile, token=token, chat_id=chat_id)
+    answer_callback_query(None, token, chat_id, cb_id, text=str(res["toast"]), show_alert=not bool(res.get("ok")))
+    _refresh_panel_msg(msg_id, token, chat_id, profile, note=str(res["toast"]))
+
+
 def _handle_model_command(arg: str, token: str, chat_id: str) -> None:
     if not arg:
         cid, _, all_p = get_active_profile()
@@ -6205,6 +6433,7 @@ def _dispatch_slash_command(cmd: str, arg: str, profile: dict, token: str, chat_
         "/spec": lambda: _handle_spec_command(arg, profile, token, chat_id),
         "/specs": lambda: _handle_spec_command(arg, profile, token, chat_id),
         "/switch": lambda: _handle_switch_command(arg, profile, token, chat_id),
+        "/redeploy": lambda: _handle_redeploy_command(arg, profile, token, chat_id),
         "/account": lambda: _handle_account_command(arg, profile, token, chat_id),
         "/model": lambda: _handle_model_command(arg, token, chat_id),
         "/help": lambda: send_message(token, chat_id, handle_help(profile), with_keyboard=True),
@@ -6242,8 +6471,8 @@ def _edit_or_send(msg_id: object, token: str, chat_id: str, text: str, markup: d
 
 def _refresh_panel_msg(msg_id: object, token: str, chat_id: str, profile: dict | None = None, note: str = "") -> None:
     prof = profile if profile is not None else get_active_profile()[1]
-    txt = build_panel_text(prof, token=token, chat_id=chat_id, note=note)
-    _edit_or_send(msg_id, token, chat_id, txt, build_panel_markup(prof))
+    txt, mk = build_panel_card(prof, token=token, chat_id=chat_id, note=note)
+    _edit_or_send(msg_id, token, chat_id, txt, mk)
 
 
 def _handle_spec_callback(action: str, msg_id: object, cb_id: str, token: str, chat_id: str) -> None:
@@ -6487,6 +6716,7 @@ _CALLBACK_EXACT_GROUPS = (
     ({"down_menu", "down_ask", "down_all_ask", "down_confirm", "down_all_ok"}, ("down_slot_ask:", "down_slot_ok:"), _handle_down_callback),
     ({"specs"}, ("spec:",), _handle_spec_callback),
     ({"sw_menu", "sw_slots"}, ("sw_slot:", "sw_go:"), _handle_swap_callback),
+    ({"rd_menu"}, ("rd_slot:",), _handle_redeploy_callback),
     ({"profiles"}, ("use:",), _handle_profile_callback),
     ({"accounts"}, ("acct:", "acct_down:", "acct_up:"), _handle_account_callback),
     ({"hw", "logs"}, (), _handle_hw_or_logs_callback),

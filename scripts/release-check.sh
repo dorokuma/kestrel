@@ -58,6 +58,7 @@ REQ_FILES=(
   scripts/check_docs.py
   scripts/release-check.sh
   examples/post_boot_hook.py
+  examples/llama_server_hook.py
   examples/llama_swap_hook.py
   deploy/systemd/kestrel-keepalive.service
   deploy/systemd/kestrel-bot.service
@@ -87,6 +88,7 @@ EXEC_FILES=(
   scripts/hot_swap.py
   scripts/release-check.sh
   examples/post_boot_hook.py
+  examples/llama_server_hook.py
   examples/llama_swap_hook.py
 )
 

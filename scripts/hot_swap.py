@@ -70,30 +70,36 @@ def _is_live_pid(pid, expected_st=""):
     return (not expected_st) or (rest[19] == expected_st)
 
 
-root_d = "/content/kestrel-swap"
 tracked = []
-for fn in ("tunnel.pid", "tunnel.spec"):
-    fp = os.path.join(root_d, fn)
-    if fn == "tunnel.pid" and os.path.isfile(fp):
+for root_d in ("/content/kestrel-swap", "/content/kestrel-direct"):
+    for fn in ("llama-swap.pid", "server.pid", "tunnel.pid", "tunnel.spec"):
+        fp = os.path.join(root_d, fn)
+        if fn.endswith(".pid") and os.path.isfile(fp):
+            try:
+                parts = pathlib.Path(fp).read_text(encoding="utf-8").split()
+                tpid = int(parts[0]) if parts else 0
+                tst = parts[1] if len(parts) > 1 else ""
+                if _is_live_pid(tpid, tst):
+                    tracked.append((tpid, tst, True))
+                    try:
+                        os.killpg(tpid, signal.SIGTERM)
+                    except OSError:
+                        os.kill(tpid, signal.SIGTERM)
+            except Exception:
+                pass
         try:
-            parts = pathlib.Path(fp).read_text(encoding="utf-8").split()
-            tpid = int(parts[0]) if parts else 0
-            tst = parts[1] if len(parts) > 1 else ""
-            if _is_live_pid(tpid, tst):
-                tracked.append((tpid, tst, True))
-                try:
-                    os.killpg(tpid, signal.SIGTERM)
-                except OSError:
-                    os.kill(tpid, signal.SIGTERM)
-        except Exception:
+            os.unlink(fp)
+        except OSError:
             pass
-    try:
-        os.unlink(fp)
-    except OSError:
-        pass
 
 self_pid = os.getpid()
-markers = (b"llama-swap", b"llama-server", b"KESTREL_PREPULL_WORKER", b"kestrel_model_runner.py")
+markers = (
+    b"llama-swap",
+    b"llama-server",
+    b"KESTREL_PREPULL_WORKER",
+    b"kestrel_model_runner.py",
+    b"KESTREL_TUNNEL_SUPERVISOR",
+)
 for entry in os.listdir("/proc") if os.path.isdir("/proc") else ():
     if not entry.isdigit():
         continue
@@ -472,8 +478,19 @@ def _profile_uses_no_tunnel(prof: dict) -> bool:
     return "local_port" in prof and int(prof.get("local_port") or 0) == 0
 
 
+def _is_llama_server_profile(prof: dict, raw_script: str = "") -> bool:
+    eff_sc = str(raw_script or prof.get("deploy_script") or "").strip()
+    return isinstance(prof.get("llama_server"), dict) or os.path.basename(eff_sc) == "llama_server_hook.py"
+
+
 def _is_llama_swap_profile(prof: dict, raw_script: str) -> bool:
+    if _is_llama_server_profile(prof, raw_script):
+        return False
     return isinstance(prof.get("llama_swap"), dict) or os.path.basename(str(raw_script or "").strip()) == "llama_swap_hook.py"
+
+
+def _is_managed_llm_hook_profile(prof: dict, raw_script: str) -> bool:
+    return _is_llama_server_profile(prof, raw_script) or _is_llama_swap_profile(prof, raw_script)
 
 
 def _infer_prev_mode_and_status(ka_dir: str, slot: str, task: dict, raw_port: int) -> tuple[str, bool, str]:
@@ -818,19 +835,36 @@ def _extract_primary_swap_model_id(prof: dict, sw: dict) -> str:
     return str(sw.get("model_id") or prof.get("id") or "").strip()
 
 
-def _resolve_health_probe_path(prof: dict) -> str:
-    explicit = str(prof.get("health_path") or "").strip()
-    if explicit:
-        return explicit if explicit.startswith("/") else f"/{explicit}"
-    sw = prof.get("llama_swap")
-    if isinstance(sw, dict):
-        sw_hp = str(sw.get("health_path") or "").strip()
-        if sw_hp:
-            return sw_hp if sw_hp.startswith("/") else f"/{sw_hp}"
-        mid = _extract_primary_swap_model_id(prof, sw)
-        if mid:
-            return f"/upstream/{urllib.parse.quote(mid, safe='')}/health"
+def _normalize_probe_path(raw_path: object) -> str:
+    p = str(raw_path or "").strip()
+    if not p:
+        return ""
+    return p if p.startswith("/") else f"/{p}"
+
+
+def _resolve_llama_server_probe_path(prof: dict) -> str:
+    ls = prof.get("llama_server")
+    if isinstance(ls, dict):
+        ls_hp = _normalize_probe_path(ls.get("health_path") or ls.get("check_endpoint"))
+        if ls_hp:
+            return ls_hp
     return "/health"
+
+
+def _resolve_health_probe_path(prof: dict) -> str:
+    explicit = _normalize_probe_path(prof.get("health_path"))
+    if explicit:
+        return explicit
+    if _is_llama_server_profile(prof):
+        return _resolve_llama_server_probe_path(prof)
+    sw = prof.get("llama_swap")
+    if not isinstance(sw, dict):
+        return "/health"
+    sw_hp = _normalize_probe_path(sw.get("health_path"))
+    if sw_hp:
+        return sw_hp
+    mid = _extract_primary_swap_model_id(prof, sw)
+    return f"/upstream/{urllib.parse.quote(mid, safe='')}/health" if mid else "/health"
 
 
 def _wait_local_health(port: int, prof: dict) -> bool:
@@ -1028,7 +1062,7 @@ def _cleanup_cross_hook_transition(
     to_raw_script: str,
     to_port: int,
 ) -> None:
-    if _is_llama_swap_profile(from_prof, from_raw_script) and not _is_llama_swap_profile(to_prof, to_raw_script):
+    if _is_managed_llm_hook_profile(from_prof, from_raw_script) and not _is_managed_llm_hook_profile(to_prof, to_raw_script):
         _cleanup_remote_keepalive_rollback(plan)
     if from_port > 0 and from_port != to_port:
         _cleanup_host_relay_port(plan.ka_dir, plan.slot, from_port)
@@ -1178,7 +1212,7 @@ def _extract_running_entry_id(item: object) -> str:
     if not isinstance(item, dict):
         return ""
     st = str(item.get("state") or "").strip().lower()
-    if st in ("stopped", "stopping", "shutdown"):
+    if st in ("stopped", "stopping", "shutdown", "starting", "loading", "unloaded"):
         return ""
     return str(item.get("model") or item.get("name") or item.get("id") or "").strip()
 
@@ -1198,18 +1232,37 @@ def _parse_running_models_payload(raw_body: str) -> tuple[bool, list[str]]:
     return True, models
 
 
+def _probe_local_endpoint_200(url: str, timeout: float = 2.0) -> bool:
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=timeout) as resp:
+            return int(resp.status) == 200
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return False
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+
+
 def _is_target_model_confirmed_running(plan: SwapPlan) -> bool:
-    """Confirm via GET /running that llama-swap hasn't drifted to another model via direct API call."""
-    sw = plan.target_profile.get("llama_swap")
-    if not isinstance(sw, dict) or plan.prev_local_port <= 0:
+    """Confirm local tunnel health and (for llama-swap) that GET /running matches the target model."""
+    if plan.prev_local_port <= 0:
         return True
+    if _is_llama_server_profile(plan.target_profile, plan.target_raw_script):
+        hp = _resolve_health_probe_path(plan.target_profile)
+        return _probe_local_endpoint_200(f"http://127.0.0.1:{plan.prev_local_port}{hp}", timeout=2.0)
+    sw = plan.target_profile.get("llama_swap")
+    if not isinstance(sw, dict):
+        return _probe_local_endpoint_200(
+            f"http://127.0.0.1:{plan.prev_local_port}{_resolve_health_probe_path(plan.target_profile)}",
+            timeout=2.0,
+        )
     expected_mid = _extract_primary_swap_model_id(plan.target_profile, sw)
     if not expected_mid:
         return True
     url = f"http://127.0.0.1:{plan.prev_local_port}/running"
     try:
         req = urllib.request.Request(url, method="GET")
-        with urllib.request.urlopen(req, timeout=1.0) as resp:
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
             if resp.status != 200:
                 return False
             body = resp.read().decode("utf-8", errors="replace")

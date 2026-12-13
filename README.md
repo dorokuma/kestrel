@@ -11,7 +11,7 @@
     <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-0f766e?style=flat-square&labelColor=18181b"></a>
     <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-2563eb?style=flat-square&labelColor=18181b">
     <img alt="Transport: Colab MCP" src="https://img.shields.io/badge/Transport-Colab_MCP-0284c7?style=flat-square&labelColor=18181b">
-    <img alt="Release: v0.2.4" src="https://img.shields.io/badge/Release-v0.2.4-10b981?style=flat-square&labelColor=18181b">
+    <img alt="Release: v0.2.5" src="https://img.shields.io/badge/Release-v0.2.5-10b981?style=flat-square&labelColor=18181b">
   </p>
 
   <p>English | <a href="README.zh-CN.md">简体中文</a></p>
@@ -30,10 +30,10 @@ Running long training, interactive SSH, or inference jobs on Google Colab hits t
 ## Core Capabilities
 
 - **Adaptive `1..N` Account Scaling**: Works out of the box with a single Free, Pro, or Ultra account, and scales to multiple accounts. Single-account setups hide multi-account race buttons automatically. Two or more accounts unlock first-win racing (where the first winner stops peers and cleans up late in-flight allocations) and parallel multi-card allocation.
-- **Streamable HTTP Colab MCP Transport**: `bin/colab_mcp.py` speaks JSON-RPC and SSE streaming. On `DEADLINE_EXCEEDED`, `UNAVAILABLE`, or local timeout responses, it reattaches with the same `requestId` or `executionId` so runtimes and kernel snippets are never duplicated.
-- **Verified Kernel Keepalive & Balance Guard**: `keepalive.sh` runs a lightweight kernel heartbeat every 240 seconds and confirms real disconnects across repeated checks before marking a slot offline. It checks live balances via `colab usage` and stops only runtimes verified against their bound slot identity when an account drops below `KESTREL_CU_MIN` (default `5` CU). `Free` tier accounts and `0.00/hr` free-quota runtimes are automatically exempted.
-- **Decoupled Hardware & Workload Profiles**: Queries `list_runtime_specs` per account across all 11 official Colab GPU, TPU, and CPU specs without hardcoded rate guesses. Run pure keepalive by default, or attach a custom post-boot hook (`deploy_script` such as `examples/post_boot_hook.py` or `examples/llama_swap_hook.py`) with automatic local port pooling (`18090..18099`).
-- **In-Place Model Hot-Swap & Request Queuing**: Switch workloads on an already-bound GPU via `/switch` or `scripts/hot_swap.py` without releasing the Colab runtime or dropping `keepalive.sh` heartbeats. Pair with `examples/llama_swap_hook.py` (`llama-swap`) so client requests wait in order during weight swaps with zero HTTP `502` or connection errors.
+- **Streamable HTTP Colab MCP Transport**: `bin/colab_mcp.py` speaks JSON-RPC and SSE streaming. On `DEADLINE_EXCEEDED`, `UNAVAILABLE`, HTTP `429` rate limits, or local timeout responses, it backs off and reattaches with the same `requestId` or `executionId` so runtimes and kernel snippets are never duplicated.
+- **Verified Kernel Keepalive, Tunnel Self-Healing & Balance Guard**: `keepalive.sh` runs a lightweight kernel heartbeat every 240 seconds, confirms real disconnects across repeated checks before marking a slot offline, and heals broken local `/health` reverse tunnels automatically via `scripts/hot_swap.py --force`. It checks live balances via `colab usage` and stops only runtimes verified against their bound slot identity when an account drops below `KESTREL_CU_MIN` (default `5` CU). `Free` tier accounts and `0.00/hr` free-quota runtimes are automatically exempted.
+- **Decoupled Hardware & Workload Profiles**: Queries `list_runtime_specs` per account across all 11 official Colab GPU, TPU, and CPU specs without hardcoded rate guesses. Run pure keepalive by default, or attach a post-boot hook (`deploy_script` such as `examples/llama_server_hook.py`, `examples/llama_swap_hook.py`, or `examples/post_boot_hook.py`) with automatic local port pooling (`18090..18099`).
+- **Native Direct `llama-server` Hot-Swap & Optional Queuing**: Switch models in place on an already-bound GPU via `/switch`, `/redeploy`, or `scripts/hot_swap.py` without releasing the Colab runtime or dropping `keepalive.sh` heartbeats. Use `examples/llama_server_hook.py` for direct zero-proxy `llama-server` serving on `:18080` with resumable HTTP `Range` weight caching and auto-reconnecting SSH tunnels, or `examples/llama_swap_hook.py` when you want `llama-swap` FIFO request queuing during swaps.
 - **Rootless User `systemd`, System Services, or Foreground Mode**: Run without `sudo` under `systemd --user` (`kestrel-keepalive.service`, `kestrel-bot.service`, `kestrel-sniper@.service`), install as non-root system services, or run directly in foreground containers with automatic background process fallback.
 
 ## Prerequisites
@@ -154,6 +154,7 @@ Daily operations work straight from the `/panel` buttons, backed by these comman
 | `/logs` | View merged multi-slot timeline milestones and redacted debug tails |
 | `/spec [spec]` | View or switch the default hardware spec (alias `/specs`) |
 | `/switch [slot] [profile]` | Hot-swap the active model on a bound slot without releasing the runtime |
+| `/redeploy [slot]` | Force-restart remote model serving and reverse tunnel on a bound slot without releasing it |
 | `/account [id]` | Switch default account with busy-runtime handover confirmation |
 | `/help` | Show command summary and active profile settings |
 
@@ -164,20 +165,20 @@ Hardware specs stay decoupled from workloads. When a profile in `profiles.json` 
 Once a slot is bound, you can switch models in place from the panel (`🔄 原机换模`), via `/switch`, or from the CLI without giving up the scarce GPU:
 
 ```bash
-./.venv/bin/python scripts/hot_swap.py --slot pro-slot-01 --profile llama-swap-reasoning --notify-tg
+./.venv/bin/python scripts/hot_swap.py --slot pro-slot-01 --profile llama-direct-reasoning --notify-tg
 ```
 
-- **Three-stage swap with rollback**: `scripts/hot_swap.py` runs `prepull` in a separate `swap-<slot>` MCP kernel session while the existing model keeps serving traffic, switches during `cutover`, verifies local `/health` HTTP `200`, and rolls back to the previous model on failure while keeping `bound/<slot>` intact.
-- **Bidirectional `llama-swap` routing & cold-start pull**: `examples/llama_swap_hook.py` runs `mostlygeek/llama-swap` on `127.0.0.1:18080` inside the Colab container (rejecting `tmpfs` weight paths such as `/dev/shm`), registers all compatible `llama_swap` profiles into one quoted `config.yaml`, and wraps models declaring `weights` or `prepull_cmd` with an on-demand runner that streams `HTTP 503` `{"progress": ...}` on `${PORT}/health` during cold pulls (`<50ms` `execvp` fast path once `.sha256` stamps exist). Clients can send `"model": "default"` to follow `/switch` or pass a specific `<model_id>` directly, while the Telegram panel probes `/running` to show live `[默认:... · 在跑:...]` status and keep `/switch` in sync.
+- **Three-stage swap with rollback & `/redeploy` recovery**: `scripts/hot_swap.py` runs `prepull` in a separate `swap-<slot>` MCP kernel session while the existing model keeps serving traffic, switches during `cutover`, verifies local `/health` HTTP `200`, and rolls back to the previous model on failure while keeping `bound/<slot>` intact. If a hook fails or a tunnel drops, the panel marks the slot `🟠` and offers one-tap `🩹 原机重部署` (`/redeploy`).
+- **Direct `llama-server` hook (default) & optional `llama-swap` router**: `examples/llama_server_hook.py` runs `llama-server` directly on `127.0.0.1:18080` inside the Colab container with zero intermediate proxy, verifies non-`tmpfs` disk mounts, resumes partial GGUF downloads via deterministic `.part` HTTP `Range` requests (`HF_TOKEN` supported) with `.sha256` cache stamps, and supervises an auto-reconnecting reverse SSH tunnel. When you prefer FIFO request queuing or multi-model routing (`expose_all_compatible_models: true`), `examples/llama_swap_hook.py` provides an optional `mostlygeek/llama-swap` wrapper with live `/running` panel sync.
 
 ## Repository Layout & Development
 
-- `keepalive.sh`: Unified multi-slot MCP heartbeat and low-balance shutdown daemon.
+- `keepalive.sh`: Unified multi-slot MCP heartbeat, tunnel watchdog, and low-balance shutdown daemon.
 - `scripts/snipe.sh`: Single-slot, multi-account race, and multi-card sniper engine.
 - `scripts/hot_swap.py`: In-place model hot-swap orchestrator with per-slot lock and automatic rollback.
 - `scripts/tg_bot.py`: Authorized Telegram console and late-allocation cleanup worker.
 - `bin/`: Streamable HTTP `colab_mcp.py`, in-memory `colab_token.py`, per-account `colab_keyring.py`, `mcp_lib.sh`, `mcp_acct.sh`, `kestrel-login`, and `tg_notify.sh`.
-- `examples/`: Reference `post_boot_hook.py` and `llama_swap_hook.py` workload hooks over Colab MCP.
+- `examples/`: Reference `llama_server_hook.py` (direct `llama-server`), `llama_swap_hook.py`, and `post_boot_hook.py` workload hooks over Colab MCP.
 
 Run the full syntax, documentation, packaging, and unit test checks locally:
 

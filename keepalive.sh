@@ -506,7 +506,7 @@ protective_stop_machine(){
   fi
   if do_stop_machine "$stop_bound"; then
     if declare -p FAILS 2>/dev/null | grep -q 'declare -A'; then FAILS[$M]=0; fi
-    rm -f "$M_WANT" "$M_BOUND" "$M_STOP_PENDING" "$M_IDENTITY_ALERT" "${M_EXEC_ALERT:-$M_STATE/exec-alert}" "${M_EXEC_FAILS:-$M_STATE/exec-fails}" "$M_STATE/mcp_session" "$M_STATE/connection.json"
+    rm -f "$M_WANT" "$M_BOUND" "$M_STOP_PENDING" "$M_IDENTITY_ALERT" "${M_EXEC_ALERT:-$M_STATE/exec-alert}" "${M_EXEC_FAILS:-$M_STATE/exec-fails}" "$M_STATE/tunnel-fails" "$M_STATE/tunnel-heal.cooldown" "$M_STATE/mcp_session" "$M_STATE/connection.json"
     clear_protective_stop_task
     log "[$M] protective stop ($reason): stop ok; want+bound+task cleared"
     notify_tg "🛑 Colab 保护性停机完成 [$M]（账户: $M_ACCT）：$reason，已释放 want/$M 与 bound/$M"
@@ -593,10 +593,64 @@ classify_probe_error(){
   local rc="$1" err="$2"
   echo "$err"
   if is_auth_err "$err"; then return 3; fi
-  if [ "$rc" -eq 124 ] || printf '%s' "$err" | grep -qiE '5[0-9][0-9]|timeout|temporar|connection reset|unavailable|network|deadline_exceeded'; then
+  if [ "$rc" -eq 124 ] || printf '%s' "$err" | grep -qiE 'HTTP 429|\b429\b|too many requests|rate[- ]?limit|per[- ]minute|requests per|execute code requests|quota exceeded.*(per|request)|no json-rpc result in sse|5[0-9][0-9]|timeout|temporar|connection reset|unavailable|network|deadline_exceeded'; then
     return 2
   fi
   return 1
+}
+
+check_slot_tunnel_watchdog(){
+  local t_json="$KA/state/tasks/$M.json"
+  [ -f "$t_json" ] || return 0
+  [ -f "$M_STATE/switch.pid" ] || [ -f "$M_STATE/switch_state.json" ] && return 0
+  local meta _tw_port _tw_prof
+  meta=$(python3 - "$t_json" <<'PY' 2>/dev/null || true
+import json, pathlib, sys
+try:
+    d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}
+except Exception:
+    sys.exit(0)
+if isinstance(d, dict) and d.get("status") == "online" and d.get("deploy_mode") == "deploy":
+    pt = int(d.get("local_port") or 0)
+    pf = str(d.get("profile_id") or "").strip()
+    if pt > 0 and pf:
+        print(f"{pt} {pf}")
+PY
+  )
+  [ -n "$meta" ] || return 0
+  read -r _tw_port _tw_prof <<< "$meta"
+  [ -n "$_tw_port" ] && [ -n "$_tw_prof" ] || return 0
+  local p_to="${KESTREL_TUNNEL_PROBE_TIMEOUT_SEC:-3}"
+  if curl -fsS --max-time "$p_to" -o /dev/null "http://127.0.0.1:${_tw_port}/health" 2>/dev/null; then
+    rm -f "$M_STATE/tunnel-fails"
+    return 0
+  fi
+  local tf_p="$M_STATE/tunnel-fails" cd_p="$M_STATE/tunnel-heal.cooldown"
+  local need="${KESTREL_TUNNEL_FAIL_THRESHOLD:-2}" cd_sec="${KESTREL_TUNNEL_HEAL_COOLDOWN_SEC:-180}"
+  local cur_tf=0
+  [ -f "$tf_p" ] && cur_tf=$(tr -dc '0-9' < "$tf_p" 2>/dev/null || echo 0)
+  [ -z "$cur_tf" ] && cur_tf=0
+  cur_tf=$(( cur_tf + 1 ))
+  printf '%s\n' "$cur_tf" > "$tf_p"
+  chmod 600 "$tf_p" 2>/dev/null || true
+  log "[$M] local tunnel health failed (${cur_tf}/${need}) on 127.0.0.1:${_tw_port}/health while remote runtime is alive"
+  [ "$cur_tf" -ge "$need" ] || return 0
+  local now_ts last_cd=0
+  now_ts=$(date +%s)
+  [ -f "$cd_p" ] && last_cd=$(tr -dc '0-9' < "$cd_p" 2>/dev/null || echo 0)
+  [ -z "$last_cd" ] && last_cd=0
+  if [ "$cd_sec" -gt 0 ] 2>/dev/null && [ $(( now_ts - last_cd )) -lt "$cd_sec" ]; then
+    log "[$M] tunnel self-heal in cooldown ($(( now_ts - last_cd ))s < ${cd_sec}s); deferring"
+    return 0
+  fi
+  local hs_py="$KA/scripts/hot_swap.py"
+  [ -f "$hs_py" ] || hs_py="$DEFAULT_KA/scripts/hot_swap.py"
+  [ -f "$hs_py" ] || return 0
+  printf '%s\n' "$now_ts" > "$cd_p"
+  chmod 600 "$cd_p" 2>/dev/null || true
+  rm -f "$tf_p"
+  log "[$M] triggering background tunnel/service self-heal via hot_swap.py --force (profile=${_tw_prof}, port=${_tw_port})"
+  ( exec 9>&-; "$MCP_PY" "$hs_py" --slot "$M" --profile "$_tw_prof" --ka-dir "$KA" --force --notify-tg </dev/null >/dev/null 2>&1 ) &
 }
 
 probe_exec(){
@@ -771,7 +825,7 @@ mark_dead(){
   fi
   if declare -p FAILS 2>/dev/null | grep -q 'declare -A'; then FAILS[$M]=0; fi
   touch "$M_DEAD"
-  rm -f "${M_EXEC_ALERT:-$M_STATE/exec-alert}" "${M_EXEC_FAILS:-$M_STATE/exec-fails}" "$M_STATE/mcp_session" "$M_STATE/connection.json"
+  rm -f "${M_EXEC_ALERT:-$M_STATE/exec-alert}" "${M_EXEC_FAILS:-$M_STATE/exec-fails}" "$M_STATE/tunnel-fails" "$M_STATE/tunnel-heal.cooldown" "$M_STATE/mcp_session" "$M_STATE/connection.json"
   if [ -f "$KA/state/tasks/$M.json" ]; then
     python3 - "$KA" "$M" <<'PY' >/dev/null 2>&1 || true
 import fcntl, json, os, sys, tempfile, time
@@ -908,6 +962,7 @@ while true; do
         continue
       fi
       [ $irc -eq 0 ] && rm -f "$M_IDENTITY_ALERT"
+      slot_binding_unchanged "$orig_bound" && check_slot_tunnel_watchdog
     elif [ $prc -eq 3 ]; then
       handle_auth "$(sanitize_exec_err "$out")"
     elif [ $prc -eq 2 ]; then
