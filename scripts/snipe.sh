@@ -58,6 +58,10 @@ else
   CC="$HOME/.local/bin/colab"
 fi
 CU_MIN="${KESTREL_CU_MIN:-${KA_CU_MIN:-5}}"
+if ! [[ "$CU_MIN" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  printf '%s\n' "snipe.sh: invalid CU_MIN value '${CU_MIN}' (KESTREL_CU_MIN/KA_CU_MIN); falling back to safe default 5" >&2
+  CU_MIN=5
+fi
 if [ -n "${MCP_ACCT_BIN:-}" ]; then
   MCP_ACCT="$MCP_ACCT_BIN"
 elif [ -x "$KA/bin/mcp_acct.sh" ]; then
@@ -130,10 +134,11 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-CFG_OUT=$("$VENV_PY" - "$KA" "$CLI_SLOT" <<'PY'
+CFG_OUT=$("$VENV_PY" - "$KA" "$CLI_SLOT" "$DEFAULT_KA" <<'PY'
 import json, os, re, sys
 
 ka_dir, cli_slot = sys.argv[1], sys.argv[2].strip()
+repo_root = sys.argv[3] if len(sys.argv) > 3 else ka_dir
 p_path = os.path.join(ka_dir, "profiles.json")
 if not os.path.isfile(p_path):
     sys.exit(f"missing profiles.json: {p_path}")
@@ -326,6 +331,17 @@ raw_dpy = t_sp["deploy_script"] if "deploy_script" in t_sp else prof.get("deploy
 deploy_py = str(raw_dpy or "").strip()
 if deploy_py and not any(c in deploy_py for c in "\n\r\0") and not os.path.isabs(deploy_py):
     deploy_py = os.path.normpath(os.path.join(ka_dir, deploy_py))
+if deploy_py:
+    # M2: resolved deploy_script must stay inside realpath(ka_dir)/repo root
+    # (rejects ../ traversal and symlinks pointing outside); empty stays legal.
+    real_dep = os.path.realpath(deploy_py)
+    _dep_roots = [os.path.realpath(ka_dir), os.path.realpath(repo_root)]
+    def _dep_within(p):
+        return any(p == r or p.startswith(r.rstrip(os.sep) + os.sep) for r in _dep_roots if r)
+    if not _dep_within(real_dep):
+        sys.exit(f"invalid deploy_script outside allowed roots: {deploy_py}")
+    if os.path.exists(real_dep) and not os.path.isfile(real_dep):
+        sys.exit(f"invalid deploy_script (not a regular file): {deploy_py}")
 raw_cs = prof.get("compatible_specs")
 if isinstance(raw_cs, list):
     comp_specs = [str(x).strip().lower() for x in raw_cs if str(x).strip()]
@@ -495,8 +511,46 @@ s = re.sub(r"\s+", " ", raw.replace("\r", " ").replace("\n", " ")).strip()
 s = re.sub(r"(?i)(token|secret|key|cookie|bearer|password|authorization)([=:\"' ]+)[^ ,\"'\}]+", r"\1\2***", s)
 s = re.sub(r"\bhf_[A-Za-z0-9]{8,}\b", "hf_***", s)
 s = re.sub(r"ya29\.[A-Za-z0-9._-]+", "ya29.***", s)
+s = re.sub(r"1//[A-Za-z0-9_-]+", "1//***", s)
+s = re.sub(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+", "eyJ***", s)
+s = re.sub(r"bot[0-9]+:[A-Za-z0-9_-]+", "bot***", s)
 print(s[-limit:] if len(s) > limit else s, end="")
 PY
+}
+
+RL_HITS=0
+_maybe_rate_sleep() {
+  local txt="${1:-}" base="$INTERVAL" w ri
+  if [ -n "$txt" ] && printf '%s' "$txt" | grep -qiE 'HTTP 429|too many requests|rate[-_ ]?limit|requests per|per[-_ ]minute|execute code requests'; then
+    RL_HITS=$((RL_HITS + 1))
+  else
+    RL_HITS=0
+  fi
+  if [ "$RL_HITS" -eq 0 ]; then
+    interruptible_sleep "$INTERVAL"
+    return 0
+  fi
+  # M4: on 429/rate-limit do not blind-hammer at fixed INTERVAL; wait at least
+  # max(INTERVAL, 30) with growth, or honor the account shared backoff file.
+  [ "${base:-0}" -lt 30 ] 2>/dev/null && base=30
+  w=$(( base * RL_HITS ))
+  [ "$w" -gt 180 ] && w=180
+  local bf="$KA/state/quota-backoff/${ACCT}.json"
+  if [ -f "$bf" ]; then
+    ri=$("$VENV_PY" - "$bf" <<'PY' 2>/dev/null || echo 0
+import json, sys, time
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        d = json.load(f) or {}
+    print(max(0, int(float(d.get("until") or 0) - time.time())))
+except Exception:
+    print(0)
+PY
+    )
+    [ "${ri:-0}" -gt "$w" ] && w="$ri"
+    [ "$w" -gt 180 ] && w=180
+  fi
+  interruptible_sleep "$w"
 }
 
 update_task_json() {
@@ -574,10 +628,40 @@ _on_exit() {
   _cleanup_sniper_ephemeral 0
 }
 
+_snipe_collect_desc() {
+  local parent="$1" child
+  for child in $(pgrep -P "$parent" 2>/dev/null || true); do
+    _snipe_collect_desc "$child"
+    printf '%s\n' "$child"
+  done
+}
+_snipe_terminate_tree() {
+  local pid="$1" grace="${2:-5}"
+  local -a tree=()
+  mapfile -t tree < <(_snipe_collect_desc "$pid")
+  local p alive=0
+  for p in "${tree[@]}" "$pid"; do
+    [ -n "$p" ] && kill -TERM "$p" 2>/dev/null || true
+  done
+  local dead_ms=$(( $(date +%s%3N) + grace * 1000 ))
+  while true; do
+    alive=0
+    for p in "${tree[@]}" "$pid"; do
+      [ -n "$p" ] && kill -0 "$p" 2>/dev/null && { alive=1; break; }
+    done
+    [ "$alive" -eq 0 ] && break
+    [ "$(date +%s%3N)" -ge "$dead_ms" ] && break
+    sleep 0.1
+  done
+  for p in "${tree[@]}" "$pid"; do
+    [ -n "$p" ] && kill -KILL "$p" 2>/dev/null || true
+  done
+}
 _on_term() {
   if [ -n "$CHILD_PID" ]; then
-    pkill -TERM -P "$CHILD_PID" 2>/dev/null || true
-    kill -TERM "$CHILD_PID" 2>/dev/null || true
+    # Recursively terminate the full child process tree (bounded wait + KILL
+    # escalation) instead of only the direct child, so grandchildren die too.
+    _snipe_terminate_tree "$CHILD_PID" 5
     wait "$CHILD_PID" 2>/dev/null || true
     CHILD_PID=""
   fi
@@ -1180,6 +1264,7 @@ CREATED_BY_SELF=0
 while true; do
   RUNTIME_NAME=""
   CREATED_BY_SELF=0
+  CREATE_OUT=""
   if [ -n "$RACE_ID" ] && [ -f "$KA/state/races/${RACE_ID}.winner" ]; then
     WIN_SLOT=$(tr -d '[:space:]' < "$KA/state/races/${RACE_ID}.winner" 2>/dev/null || true)
     if [ -n "$WIN_SLOT" ] && [ "$WIN_SLOT" != "$SLOT" ]; then
@@ -1205,7 +1290,7 @@ while true; do
 
   if [ "$LIST_RC" -ne 0 ]; then
     log "attempt=${ATTEMPT} list_runtimes failed (rc=${LIST_RC}): $(sanitize_one_line "$LIST_OUT")"
-    interruptible_sleep "$INTERVAL"
+    _maybe_rate_sleep "$LIST_OUT"
     continue
   fi
 
@@ -1447,8 +1532,8 @@ PY
           _sub_tier=$(printf '%s\n' "$_u_raw" | sed -n 's/^Subscription tier: *\([^\r\n]*\).*/\1/p' | head -1)
           if [ -z "$_sub_tier" ] || ! printf '%s' "$_sub_tier" | grep -qiE 'free|none'; then
             _bal=$(printf '%s\n' "$_u_raw" | sed -n 's/^Current balance: *\([0-9][0-9.]*\).*/\1/p' | head -1)
-            if [ -n "$_bal" ] && awk "BEGIN{exit !($_bal < $CU_MIN)}"; then
-              if awk "BEGIN{exit !($_bal <= 0)}" && { [ "$SPEC_ID" = "cpu" ] || [ "$SPEC_ID" = "t4" ]; }; then
+            if [ -n "$_bal" ] && awk -v b="$_bal" -v m="$CU_MIN" 'BEGIN{exit !(b+0 < m+0)}'; then
+              if awk -v b="$_bal" 'BEGIN{exit !(b+0 <= 0)}' && { [ "$SPEC_ID" = "cpu" ] || [ "$SPEC_ID" = "t4" ]; }; then
                 log "pre-create CU balance=${_bal} (<=0) on ${ACCT}/${TIER}; allowing free-fallback spec ${SPEC_ID}"
               else
                 rm -f "$INFLIGHT_FILE"
@@ -1661,7 +1746,7 @@ except Exception:
     fi
   fi
 
-  interruptible_sleep "$INTERVAL"
+  _maybe_rate_sleep "$CREATE_OUT"
 done
 
 log "keepalive armed: bound/${SLOT}=${RUNTIME_NAME}, want/${SLOT} created, dead/auth-stopped cleared"
@@ -1786,7 +1871,11 @@ else
     LAST_ERR=$(sanitize_one_line "$LAST_ERR" 220)
     notify_tg "❌ [${SLOT}] ${PROFILE_ID} (${TIER} · ${SPEC_LABEL}$(format_deploy_port_suffix)) 自动部署失败 (${DEPLOY_ERR_TAG:-rc=${DEPLOY_RC}})：${LAST_ERR:-see $(basename "$LOG")}"
     _fail_cd="${KESTREL_DEPLOY_FAIL_COOLDOWN_SEC:-45}"
-    if awk "BEGIN{exit !(${_fail_cd:-0} > 0)}" 2>/dev/null; then
+    if ! [[ "$_fail_cd" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+      log "WARN: invalid KESTREL_DEPLOY_FAIL_COOLDOWN_SEC '${_fail_cd}'; falling back to 45"
+      _fail_cd=45
+    fi
+    if awk -v c="$_fail_cd" 'BEGIN{exit !(c+0 > 0)}' 2>/dev/null; then
       log "cooling down ${_fail_cd}s before sniper exit to prevent restart storm"
       interruptible_sleep "$_fail_cd"
     fi

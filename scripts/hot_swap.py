@@ -279,10 +279,23 @@ def _write_json_atomic(path: str, payload: dict, mode: int = 0o600) -> None:
     parent = os.path.dirname(os.path.abspath(path))
     os.makedirs(parent, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".swap.", dir=parent)
-    os.fchmod(fd, mode)
-    with os.fdopen(fd, "w", encoding="utf-8") as wf:
-        json.dump(payload, wf, ensure_ascii=False, indent=2)
-    os.replace(tmp, path)
+    try:
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w", encoding="utf-8") as wf:
+            fd = -1  # fdopen took ownership; never double-close in except
+            json.dump(payload, wf, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _resolve_python_bin(ka_dir: str) -> str:
@@ -1448,15 +1461,26 @@ def execute_swap_plan(plan: SwapPlan) -> int:
     lock_path = os.path.join(slot_state_dir, "switch.lock")
     pid_path = os.path.join(slot_state_dir, "switch.pid")
     state_path = os.path.join(slot_state_dir, "switch_state.json")
+    skip_rollback_flag = os.path.join(slot_state_dir, "skip-swap-rollback")
     tracker: dict = {"reserved": False, "finalized": False, "port": 0}
 
     try:
         with _FileLock(lock_path, non_blocking=True):
+            # A fresh swap always starts clean of any stale /down skip marker.
+            # Clearing it must happen UNDER the slot lock, otherwise a concurrent
+            # /down could recreate the marker right after our pre-lock unlink and
+            # the new swap would wrongly skip its rollback.
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(skip_rollback_flag)
             try:
                 with _install_swap_signal_handlers():
                     return _run_swap_phases_locked(plan, pid_path, cutover_tracker=tracker)
             except _SwapInterrupted as sig_exc:
-                if tracker.get("reserved") and not tracker.get("finalized"):
+                if (
+                    tracker.get("reserved")
+                    and not tracker.get("finalized")
+                    and not os.path.exists(skip_rollback_flag)
+                ):
                     _restore_interrupted_cutover(plan, int(tracker.get("port") or 0))
                 return 128 + sig_exc.signum
             finally:

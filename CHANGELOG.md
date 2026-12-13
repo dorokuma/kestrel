@@ -4,6 +4,27 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.6] - 2026-12-13
+
+### Fixed
+- Extended credential redaction (M1): new `sanitize_error_text` in `bin/colab_mcp.py` masks HuggingFace `hf_*` tokens, Google refresh tokens (`1//...`), JWTs, Telegram bot tokens, bearer values, URL userinfo, and secret key/value pairs in every HTTP/RPC/tool error path before stderr or logs; `keepalive.sh` gained a shared `sanitize_log_stream` filter applied to stop-command output, `mcp_stop_this_vm`/`delete_runtime` logs, and gone-check messages; `scripts/snipe.sh` and `scripts/tg_bot.py` extended masking to `hf_*`, `1//...`, `eyJ...` JWT, and `bot<N>:...` shapes.
+- Constrained `deploy_script` resolution (M2): `scripts/snipe.sh` config resolution and `scripts/tg_bot.py` (`_resolve_profile_deploy_script` / `profile_supports_spec_deploy`) reject scripts resolving outside `realpath(KA_DIR)`/repo root via `../` traversal or symlinks, and non-regular files.
+- Numeric validation for `CU_MIN` and fail-closed comparisons (M3): invalid `KESTREL_CU_MIN`/`KA_CU_MIN` in `keepalive.sh` and `scripts/snipe.sh` falls back to safe default `5` with a warning, invalid `KESTREL_DEPLOY_FAIL_COOLDOWN_SEC` falls back to `45`, and all balance/threshold comparisons now pass values via `awk -v` instead of interpolating them into awk programs.
+- Account-level shared 429 backoff (M4/S5): `bin/colab_mcp.py` records per-account backoff windows in a `0600` flock-guarded JSON file (`KESTREL_QUOTA_BACKOFF_FILE`, auto-exported by `bin/mcp_acct.sh` under `$KA/state/quota-backoff/<acct>.json`) so concurrent processes honor each other's rate-limit windows; absurd future-dated windows self-heal against clock skew and are cleared only under the shared lock when expired; `scripts/snipe.sh` honors the same file with escalating backoff (min `30s`, cap `180s`) instead of blind hammering at fixed interval; `bin/mcp_lib.sh` returns rate-limited errors immediately instead of amplifying them with outer reattach retries.
+- Hot-swap lifecycle hardening (S1/S9): `keepalive.sh` verifies `switch.pid` against `/proc/<pid>/cmdline` before treating a slot as swapping (reused PIDs no longer block self-heal forever), clears stale swap markers under the exclusive `switch.lock`, skips tunnel self-heal while the slot lock is busy, and double-forks the heal dispatch to avoid zombies.
+- Telegram authorization fail-closed (S2): `scripts/tg_bot.py` always requires the chat ID to match `TG_CHAT_ID` and enforces an optional `TG_ALLOWED_USER_IDS` sender whitelist, rejecting group/supergroup/channel senders.
+- Protective-stop binding safety (S3/S10): `keepalive.sh` performs want/bound/state cleanup under `bound_claim.lock` and aborts cleanup when `bound/<slot>` was replaced concurrently (re-armed), protecting the new binding.
+- `mcp_stop_this_vm` (S4): captures `delete_runtime` rc via `PIPESTATUS[0]` regardless of pipefail/`set -e` and pipes stop logs through the sanitizer.
+- Interrupted-swap handling (S8): `scripts/hot_swap.py` clears any stale `skip-swap-rollback` marker under the slot lock at swap start and honors it only for the in-flight swap; `scripts/tg_bot.py` `/down` writes the marker with a `10s` grace so the swap observes SIGTERM and skips remote rollback, always removing it after exit.
+- Hot-swap observability and shutdown hygiene: background hot-swap stderr is captured into sanitized `logs/hot_swap_<slot>.log` with a user notification on `EXIT_LOCK_BUSY` (rc `73`), and `scripts/snipe.sh` shutdown recursively terminates the full child process tree with bounded wait and KILL escalation.
+- Fixed file-descriptor leaks in atomic write helpers (`examples/llama_server_hook.py`, `examples/llama_swap_hook.py`, `scripts/hot_swap.py`): no double-close after `fdopen` takes ownership, and temp files are unlinked on any error path.
+
+### Added
+- `LLAMA_SWAP_SHA256` integrity verification for the `llama-swap` binary: `examples/llama_swap_hook.py` (also `profile["llama_swap_sha256"]`) computes SHA-256 of the extracted binary, refuses installation on mismatch, and passes the expected digest through to remote cutover payloads.
+
+### Changed
+- Aligned token-persistence documentation (`AGENTS.md`, `README.md`, `README.zh-CN.md`): `colab_token.py` may write rotated OAuth credentials back to the `0600` `token.json` atomically under an exclusive file lock for multi-process session sharing, but never prints credentials to stdout, logs, or notifications.
+
 ## [0.2.5] - 2026-12-12
 
 ### Added

@@ -55,6 +55,27 @@ sys.exit(0 if any(is_reattachable_error_text(re.sub(r"^(?:ERROR|ToolError):\s*",
 PY
 }
 
+# True when the captured stderr is a rate-limit (429) error: colab_mcp.py has
+# already exhausted its in-process 429 backoff budget, so the outer reattach
+# loop must NOT amplify the hammering with further blind retries.
+_mcp_is_rate_limited_err_file() {
+  local ef="$1" tname="${2-}"
+  [ -f "$ef" ] || return 1
+  "$MCP_PY" - "$ef" "$_MCP_LIB_ROOT/bin" "$tname" <<'PY' 2>/dev/null
+import pathlib, re, sys
+raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").strip()
+tname = sys.argv[3] if len(sys.argv) > 3 else ""
+sys.path.insert(0, sys.argv[2])
+from colab_mcp import is_rate_limit_error_text
+sys.exit(0 if any(is_rate_limit_error_text(re.sub(r"^(?:ERROR|ToolError):\s*", "", ln.strip()), tool_name=tname) for ln in ([raw] + raw.splitlines()) if ln.strip()) else 1)
+PY
+}
+
+# Filter credential-shaped secrets out of text appended to on-disk logs.
+_mcp_sanitize_log() {
+  sed -E "s/hf_[A-Za-z0-9]{8,}/hf_***/g; s|1//[A-Za-z0-9_-]+|1//***|g; s/eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/eyJ***/g; s/bot[0-9]+:[A-Za-z0-9_-]+/bot***/g; s/ya29\.[A-Za-z0-9._-]+/ya29.***/g; s/(token|secret|key|cookie|bearer|password|authorization)([=:\"' ]+)[^ ,\"'\}]+/\1\2***/Ig"
+}
+
 _mcp_collect_descendants() {
   local parent="$1" child
   for child in $(pgrep -P "$parent" 2>/dev/null || true); do
@@ -174,6 +195,12 @@ mcp_call_reattach() (
     if [[ $rc -eq 130 || $rc -eq 143 ]]; then
       exit "$rc"
     fi
+    if [[ $rc -ne 0 && $rc -ne 124 ]] && _mcp_is_rate_limited_err_file "$errf" "$tool"; then
+      # colab_mcp.py already spent its shared/in-process 429 backoff budget;
+      # returning the error immediately avoids a 20x sleep-15 outer storm.
+      cat "$errf" >&2
+      exit "${rc:-1}"
+    fi
     if { [[ $rc -eq 124 ]] || _mcp_is_transient_err_file "$errf" "$tool"; } \
        && [[ $(( $(date +%s) - t0 )) -lt 900 ]]; then
       mcp_log "mcp $tool: reattaching ($i/$attempts)"
@@ -249,7 +276,15 @@ mcp_stop_this_vm() {
   stop_log="$D/logs/mcp_stop.log"
   del_args=$(MCP_TARGET_RT="$MCP_RUNTIME" "$MCP_PY" -c 'import json, os; print(json.dumps({"name": os.environ["MCP_TARGET_RT"]}))') || return 1
   mcp_log "mcp_stop_this_vm reason=$reason runtime=$MCP_RUNTIME"
-  mcp_call delete_runtime "$del_args" >> "$stop_log" 2>&1 || rc=$?
+  local _del_rc=0
+  # Capture PIPESTATUS[0] (mcp_call's rc) regardless of pipefail/set -e: the
+  # if/else form never aborts under set -e and always reads the pipeline status.
+  if mcp_call delete_runtime "$del_args" 2>&1 | _mcp_sanitize_log >> "$stop_log"; then
+    _del_rc=${PIPESTATUS[0]}
+  else
+    _del_rc=${PIPESTATUS[0]}
+  fi
+  rc=$_del_rc
   echo "$reason $(date '+%F %T %z') rc=$rc" >> "$stop_log"
   return "$rc"
 }

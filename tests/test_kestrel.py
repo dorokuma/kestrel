@@ -1748,8 +1748,10 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
             self.assertIn(f"A=alice_pro TF={custom_tok} CU=", ka_out)
             sn_pure = sp.check_output(["bash", snipe_sh, "--print-config"], env=dict(os.environ, KA_DIR=tmpdir), text=True)
             self.assertIn("ACCT=alice_pro\nTIER=Pro\nSLOT=alice-main\nSPEC_ID=l4\nSPEC_LABEL=L4\nVARIANT=VARIANT_GPU\nGPU=L4\nSHAPE=SHAPE_STANDARD\nSUPPORTS_DEPLOY=0\nDEPLOY_MODE=keepalive_only\nLOCAL_PORT=0", sn_pure)
-            sn_hook = sp.check_output(["bash", snipe_sh, "--print-config"], env=dict(os.environ, KA_DIR=tmpdir, COLAB_PROFILE="gen-hook", COLAB_SPEC="t4"), text=True)
-            self.assertIn("SUPPORTS_DEPLOY=1\nDEPLOY_MODE=deploy\nLOCAL_PORT=18090", sn_hook)
+            # M2: out-of-root absolute deploy_script (/opt/hook.py) must be rejected by snipe.sh config resolution.
+            sn_hook_rc = sp.run(["bash", snipe_sh, "--print-config"], env=dict(os.environ, KA_DIR=tmpdir, COLAB_PROFILE="gen-hook", COLAB_SPEC="t4"), capture_output=True, text=True)
+            self.assertNotEqual(sn_hook_rc.returncode, 0)
+            self.assertIn("outside allowed roots", sn_hook_rc.stderr + sn_hook_rc.stdout)
 
         # (2) Single Ultra, (3) Pro + Ultra, (4) Dual Pro sharing slot_prefix + dynamic each-1 spec, (5) Empty intersection anti-dead-loop
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -6448,6 +6450,640 @@ def _run_v025_tg_bot_and_download_security_suite(tc: unittest.TestCase) -> None:
         tc.assertFalse(hot_swap._is_local_tunnel_responsive(p_dead, timeout=0.3))
         tc.assertTrue(hot_swap._ensure_clean_target_relay_port(relay_plan, p_dead, p_dead))
         m_clean_relay.assert_called_once_with("/tmp/ka-unused", "pro-slot-01", p_dead)
+
+
+class AuditSecurityReliabilityRegressionTest(unittest.TestCase):
+    """Regression coverage for audit findings M1-M4 / S1-S5 (fix/audit-security-reliability)."""
+
+    _KEEPALIVE_SH = os.path.join(_REPO_ROOT, "keepalive.sh")
+
+    @staticmethod
+    def _dead_pid() -> int:
+        pid_max = 4194304
+        try:
+            pid_max = int(pathlib.Path("/proc/sys/kernel/pid_max").read_text(encoding="utf-8"))
+        except OSError:
+            pass
+        return pid_max + 1
+
+    @staticmethod
+    def _write_stub_mcp(tmp: str, listed: str = "runtimes/rt-ka-1") -> None:
+        os.makedirs(os.path.join(tmp, "bin"), exist_ok=True)
+        pathlib.Path(tmp, "bin", "colab_mcp.py").write_text(
+            "import json, sys\n"
+            "tool = sys.argv[2] if len(sys.argv) > 2 else ''\n"
+            f"if tool == 'list_runtimes': print(json.dumps({{'runtimes':[{{'name': {listed!r}}}]}})); sys.exit(0)\n"
+            "if tool == 'execute_code': print(json.dumps({'stdout': 'ka 123\\n', 'stderr': ''})); sys.exit(0)\n"
+            "print('{}'); sys.exit(0)\n",
+            encoding="utf-8",
+        )
+
+    def test_m1_tg_bot_and_colab_mcp_sanitize_hf_and_refresh_tokens(self) -> None:
+        import colab_mcp
+
+        raw = (
+            "leak hf_abcdef123456 and 1//0gRefreshTokXYZ plus ya29" ".AccessTok123 "
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig bot12345:ABCDEFGHIJKLMNOPQRSTUVWX "
+            "pass" "word=hunter2 https://u:p@host/path"
+        )
+        clean_tg = tg_bot.sanitize(raw, limit=600, plain_text=True)
+        clean_mcp = colab_mcp.sanitize_error_text(raw)
+        for leak in ("hf_abcdef123456", "1//0gRefreshTokXYZ", "AccessTok123", "eyJhbGci", "bot12345:ABCDEFGHIJKLMNOPQRSTUVWX", "hunter2"):
+            self.assertNotIn(leak, clean_tg)
+            self.assertNotIn(leak, clean_mcp)
+        self.assertNotIn("u:p@host", clean_mcp)
+        for masked in ("hf_***", "1//***", "ya29.***", "eyJ***", "bot***"):
+            self.assertIn(masked, clean_tg)
+            self.assertIn(masked, clean_mcp)
+
+    def test_m1_keepalive_sanitize_exec_err_masks_secrets(self) -> None:
+        import subprocess as sp
+
+        script = (
+            f'eval "$(sed -n \'/^sanitize_log_stream()/,/^}}/p\' \'{self._KEEPALIVE_SH}\')"; '
+            f'eval "$(sed -n \'/^sanitize_exec_err()/,/^}}/p\' \'{self._KEEPALIVE_SH}\')"; '
+            'sanitize_exec_err "leak hf_abcdef123456 1//0gTokXYZ eyJhbGciOiJIUzI1NiJ9.eyJhIjoxfQ.s bot77:AAAAAAAAAAAAAAAA pass' 'word=hunter2"'
+        )
+        out = sp.check_output(["bash", "-c", script], text=True, timeout=15)
+        for leak in ("hf_abcdef123456", "1//0gTokXYZ", "eyJhbGci", "bot77:", "hunter2"):
+            self.assertNotIn(leak, out)
+        for masked in ("hf_***", "1//***", "eyJ***", "bot***"):
+            self.assertIn(masked, out)
+
+    def test_m2_tg_bot_rejects_out_of_root_deploy_script(self) -> None:
+        with tempfile.TemporaryDirectory() as outer, tempfile.TemporaryDirectory() as ka:
+            evil = os.path.join(outer, "evil_hook.py")
+            pathlib.Path(evil).write_text("print('evil')\n", encoding="utf-8")
+            os.symlink(evil, os.path.join(ka, "link_hook.py"))
+            with mock.patch.object(tg_bot, "KA_DIR", ka):
+                self.assertFalse(tg_bot._deploy_script_path_allowed("/opt/hook.py"))
+                self.assertFalse(tg_bot._deploy_script_path_allowed("link_hook.py"))
+                self.assertFalse(tg_bot._deploy_script_path_allowed("../evil_hook.py"))
+                self.assertTrue(tg_bot._deploy_script_path_allowed("examples/post_boot_hook.py"))
+                prof_link = {"id": "p-link", "deploy_script": "link_hook.py", "compatible_specs": ["l4"]}
+                self.assertFalse(tg_bot.profile_supports_spec_deploy(prof_link, "l4"))
+                self.assertEqual(tg_bot._resolve_profile_deploy_script({"deploy_script": "/opt/hook.py"}), "")
+                self.assertEqual(tg_bot._resolve_profile_deploy_script({"deploy_script": "examples/post_boot_hook.py"}), "examples/post_boot_hook.py")
+
+    def test_m3_invalid_cu_min_falls_back_to_safe_default(self) -> None:
+        import subprocess as sp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ka_log = os.path.join(tmp, "ka.log")
+            env = dict(
+                os.environ,
+                KESTREL_HOME=tmp,
+                KA_DIR=tmp,
+                KESTREL_CU_MIN="abc",
+                KA_LOG=ka_log,
+            )
+            res = sp.run(["bash", self._KEEPALIVE_SH, "--once"], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            log_txt = pathlib.Path(ka_log).read_text(encoding="utf-8")
+            self.assertIn("cu_min=5", log_txt)
+            self.assertIn("invalid CU_MIN", res.stderr)
+
+    def test_m4_shared_quota_backoff_file_cross_call(self) -> None:
+        import http.server
+        import threading
+        import time
+
+        import colab_mcp
+
+        mode = {"rl": True}
+
+        class _QuotaFlagHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_POST(self) -> None:
+                if mode["rl"]:
+                    self.send_response(429)
+                    self.send_header("Retry-After", "1")
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b"rate limited")
+                    return
+                body = json.dumps({"jsonrpc": "2.0", "id": 1, "result": {"content": [{"type": "text", "text": "{\"stdout\": \"ok\\n\"}"}]}}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _QuotaFlagHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        q_url = f"http://127.0.0.1:{int(srv.server_address[1])}/mcp"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bf = os.path.join(tmp, "state", "quota-backoff", "acct.json")
+            env_patch = {
+                "KESTREL_MCP_429_INITIAL_DELAY_SEC": "0.05",
+                "KESTREL_MCP_429_MAX_DELAY_SEC": "0.1",
+                "KESTREL_QUOTA_RETRY_BUDGET_SEC": "0.2",
+                "KESTREL_QUOTA_BACKOFF_FILE": bf,
+            }
+            with (
+                mock.patch.dict(os.environ, env_patch),
+                mock.patch("colab_token.headers", return_value={"Authorization": "Bearer tok", "X-Goog-User-Project": "proj"}),
+                mock.patch.object(colab_mcp, "ENDPOINT", q_url),
+            ):
+                c1 = colab_mcp.ColabMCP(timeout=5.0, token_file="tok", quota_project="proj")
+                with self.assertRaises(colab_mcp.ToolError):
+                    c1.call("execute_code", {"code": "1"})
+                self.assertTrue(os.path.isfile(bf), "shared backoff file must be created on 429")
+                data = json.loads(pathlib.Path(bf).read_text(encoding="utf-8"))
+                self.assertGreater(float(data.get("until") or 0), 0)
+                self.assertGreaterEqual(int(data.get("hits") or 0), 1)
+                self.assertEqual(oct(os.stat(bf).st_mode)[-3:], "600")
+
+                # A second client (different process slot) honors the shared file:
+                # with an active window and KESTREL_QUOTA_FAST_FAIL=1 it raises immediately.
+                colab_mcp._record_shared_backoff(bf, 30.0)
+                os.environ["KESTREL_QUOTA_FAST_FAIL"] = "1"
+                try:
+                    c2 = colab_mcp.ColabMCP(timeout=5.0, token_file="tok", quota_project="proj")
+                    t0 = time.monotonic()
+                    with self.assertRaises(colab_mcp.ToolError) as cm:
+                        c2.call("execute_code", {"code": "1"})
+                    self.assertLess(time.monotonic() - t0, 0.5)
+                    self.assertIsNotNone(cm.exception.retry_after)
+                    self.assertGreater(float(cm.exception.retry_after or 0), 0)
+                finally:
+                    os.environ.pop("KESTREL_QUOTA_FAST_FAIL", None)
+
+            # Backward compat: without KESTREL_QUOTA_BACKOFF_FILE a successful call
+            # keeps the legacy behavior exactly and touches no shared state file.
+            mode["rl"] = False
+            with tempfile.TemporaryDirectory() as tmp3:
+                with (
+                    mock.patch.dict(os.environ, {"KESTREL_QUOTA_BACKOFF_FILE": ""}),
+                    mock.patch("colab_token.headers", return_value={"Authorization": "Bearer tok", "X-Goog-User-Project": "proj"}),
+                    mock.patch.object(colab_mcp, "ENDPOINT", q_url),
+                ):
+                    c3 = colab_mcp.ColabMCP(timeout=5.0, token_file="tok", quota_project="proj")
+                    out3 = c3.call("execute_code", {"code": "1"})
+                    self.assertEqual(out3.get("stdout"), "ok\n")
+                self.assertEqual(os.listdir(tmp3), [], "no shared backoff state may be written when unset")
+
+    def test_s1_stale_switch_pid_does_not_block_tunnel_self_heal(self) -> None:
+        import socket
+        import subprocess as sp
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_stub_mcp(tmp)
+            heal_log = os.path.join(tmp, "heal_invocations.log")
+            os.makedirs(os.path.join(tmp, "scripts"), exist_ok=True)
+            pathlib.Path(tmp, "scripts", "hot_swap.py").write_text(
+                f"import pathlib, sys\nwith open({heal_log!r}, 'a', encoding='utf-8') as f: f.write(' '.join(sys.argv[1:]) + '\\n')\n",
+                encoding="utf-8",
+            )
+            for d in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01", "accounts/primary_pro/.config/colab-cli"):
+                os.makedirs(os.path.join(tmp, d), exist_ok=True)
+            pathlib.Path(tmp, "accounts/primary_pro/.config/colab-cli/token.json").write_text('{"access_token":"x"}', encoding="utf-8")
+            with socket.socket() as dead_s:
+                dead_s.bind(("127.0.0.1", 0))
+                dead_port = int(dead_s.getsockname()[1])
+            pathlib.Path(tmp, "profiles.json").write_text(
+                json.dumps({
+                    "default": "p-direct",
+                    "default_account": "primary_pro",
+                    "accounts": {"primary_pro": {"tier": "Pro", "slot_prefix": "pro-slot", "slot": "pro-slot-01", "quota_project": "proj"}},
+                    "profiles": {"p-direct": {"name": "Direct", "gpu": "L4", "local_port": dead_port, "deploy_script": "examples/post_boot_hook.py"}},
+                }),
+                encoding="utf-8",
+            )
+            pathlib.Path(tmp, "want", "pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmp, "bound", "pro-slot-01").write_text("runtimes/rt-ka-1\n", encoding="utf-8")
+            pathlib.Path(tmp, "state", "pro-slot-01", "mcp_session").write_text("runtimes/rt-ka-1/sessions/pro-slot-01\n", encoding="utf-8")
+            pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(
+                json.dumps({"slot": "pro-slot-01", "account": "primary_pro", "spec_id": "l4", "deploy_mode": "deploy", "local_port": dead_port, "status": "online", "profile_id": "p-direct"}),
+                encoding="utf-8",
+            )
+            pathlib.Path(tmp, "state", "pro-slot-01", "tunnel-fails").write_text("1\n", encoding="utf-8")
+            # Stale marker from a crashed hot-swap: dead PID must not block self-heal.
+            stale_pid = os.path.join(tmp, "state", "pro-slot-01", "switch.pid")
+            pathlib.Path(stale_pid).write_text(f"{self._dead_pid()}\n", encoding="utf-8")
+            pathlib.Path(tmp, "state", "pro-slot-01", "switch_state.json").write_text('{"phase":"stale"}', encoding="utf-8")
+            ka_log = os.path.join(tmp, "ka.log")
+            env = dict(
+                os.environ,
+                KESTREL_HOME=tmp,
+                KA_DIR=tmp,
+                KA_LOG=ka_log,
+                KESTREL_TUNNEL_PROBE_TIMEOUT_SEC="1",
+            )
+            res = sp.run(["bash", self._KEEPALIVE_SH, "--once"], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and not os.path.isfile(heal_log):
+                time.sleep(0.2)
+            self.assertTrue(os.path.isfile(heal_log), "tunnel self-heal must fire despite stale switch.pid")
+            self.assertIn("--force", pathlib.Path(heal_log).read_text(encoding="utf-8"))
+            self.assertFalse(os.path.exists(stale_pid), "stale switch.pid must be cleaned")
+            log_txt = pathlib.Path(ka_log).read_text(encoding="utf-8")
+            self.assertIn("clearing stale hot-swap markers", log_txt)
+
+    def test_s2_group_chat_fail_closed_and_user_whitelist(self) -> None:
+        msg_group = {"chat": {"id": -1001234567890, "type": "group"}, "from": {"id": 42}, "text": "/up"}
+        msg_private = {"chat": {"id": 18090, "type": "private"}, "from": {"id": 42}, "text": "/up"}
+        msg_private_no_type = {"chat": {"id": 18090}, "from": {"id": 42}, "text": "/up"}
+        msg_neg_id_no_type = {"chat": {"id": -5}, "from": {"id": 42}, "text": "/up"}
+        msg_other_sender = {"chat": {"id": 18090, "type": "private"}, "from": {"id": 999}, "text": "/up"}
+        env_clean = dict(os.environ)
+        env_clean.pop("TG_ALLOWED_USER_IDS", None)
+        with mock.patch.dict(os.environ, env_clean, clear=True):
+            self.assertFalse(tg_bot.is_authorized_message(msg_group, "18090"), "group chat without whitelist must fail closed")
+            self.assertFalse(tg_bot.is_authorized_message(msg_neg_id_no_type, "18090"))
+            self.assertFalse(tg_bot.is_authorized_callback({"message": msg_group}, "18090"))
+            self.assertTrue(tg_bot.is_authorized_message(msg_private, "18090"))
+            self.assertTrue(tg_bot.is_authorized_message(msg_private_no_type, "18090"), "private chat without type stays backward compatible")
+            self.assertFalse(tg_bot.is_authorized_message(msg_private, "999"))
+        with mock.patch.dict(os.environ, dict(env_clean, TG_ALLOWED_USER_IDS="42, 777"), clear=True):
+            self.assertFalse(
+                tg_bot.is_authorized_message(msg_group, "18090"),
+                "whitelisted user must never bypass TG_CHAT_ID from another group",
+            )
+            msg_group_auth = {"chat": {"id": 18090, "type": "group"}, "from": {"id": 42}, "text": "/up"}
+            self.assertTrue(tg_bot.is_authorized_message(msg_group_auth, "18090"), "whitelisted sender in the matching chat passes")
+            self.assertTrue(tg_bot.is_authorized_message(msg_private, "18090"))
+            self.assertFalse(tg_bot.is_authorized_message(msg_other_sender, "18090"), "non-whitelisted from.id rejected even in private chat")
+            # Realistic callback_query payloads: cb["from"] is the clicking user,
+            # cb["message"]["from"] is the bot itself -- the bot id must never authenticate.
+            cb_click_allowed = {
+                "id": "cb1",
+                "from": {"id": 42},
+                "message": {"chat": {"id": 18090, "type": "private"}, "from": {"id": 888, "is_bot": True}, "text": "/up"},
+            }
+            cb_click_denied = {
+                "id": "cb2",
+                "from": {"id": 999},
+                "message": {"chat": {"id": 18090, "type": "private"}, "from": {"id": 42}, "text": "/up"},
+            }
+            cb_group_other_chat = {
+                "id": "cb3",
+                "from": {"id": 42},
+                "message": {"chat": {"id": -1001234567890, "type": "group"}, "from": {"id": 888, "is_bot": True}, "text": "/up"},
+            }
+            self.assertTrue(tg_bot.is_authorized_callback(cb_click_allowed, "18090"), "whitelisted click passes")
+            self.assertFalse(
+                tg_bot.is_authorized_callback(cb_click_denied, "18090"),
+                "non-whitelisted click rejected even when message.from looks whitelisted",
+            )
+            self.assertFalse(
+                tg_bot.is_authorized_callback(cb_group_other_chat, "18090"),
+                "group chat != TG_CHAT_ID rejected even for a whitelisted clicker",
+            )
+
+    def test_s3_protective_stop_keeps_replaced_binding(self) -> None:
+        import subprocess as sp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_stub_mcp(tmp, listed="runtimes/rt-old")
+            for d in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01", "accounts/primary_pro/.config/colab-cli"):
+                os.makedirs(os.path.join(tmp, d), exist_ok=True)
+            pathlib.Path(tmp, "accounts/primary_pro/.config/colab-cli/token.json").write_text('{"access_token":"x"}', encoding="utf-8")
+            pathlib.Path(tmp, "profiles.json").write_text(
+                json.dumps({
+                    "default": "p-direct",
+                    "default_account": "primary_pro",
+                    "accounts": {"primary_pro": {"tier": "Pro", "slot_prefix": "pro-slot", "slot": "pro-slot-01", "quota_project": "proj"}},
+                    "profiles": {"p-direct": {"name": "Direct", "gpu": "L4"}},
+                }),
+                encoding="utf-8",
+            )
+            pathlib.Path(tmp, "want", "pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmp, "bound", "pro-slot-01").write_text("runtimes/rt-old\n", encoding="utf-8")
+            pathlib.Path(tmp, "state", "pro-slot-01", "stop-pending").write_text("", encoding="utf-8")
+            ka_log = os.path.join(tmp, "ka.log")
+            stop_cmd = (
+                f'printf "runtimes/rt-new\\n" > {tmp!r}/bound/pro-slot-01; '
+                'echo "boom token=supersecret99 hf_zzzzzzzz9999 1//REFRESHtok"'
+            )
+            env = dict(
+                os.environ,
+                KESTREL_HOME=tmp,
+                KA_DIR=tmp,
+                KA_LOG=ka_log,
+                KA_STOP_CMD=stop_cmd,
+            )
+            res = sp.run(["bash", self._KEEPALIVE_SH, "--once"], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            log_txt = pathlib.Path(ka_log).read_text(encoding="utf-8")
+            self.assertIn("replaced concurrently", log_txt)
+            # New binding survives; want kept; stop-pending consumed.
+            self.assertEqual(pathlib.Path(tmp, "bound", "pro-slot-01").read_text(encoding="utf-8").strip(), "runtimes/rt-new")
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "want", "pro-slot-01")))
+            self.assertFalse(os.path.isfile(os.path.join(tmp, "state", "pro-slot-01", "stop-pending")))
+            # Stop output must be sanitized into keepalive.log (M1).
+            self.assertNotIn("supersecret99", log_txt)
+            self.assertNotIn("hf_zzzzzzzz9999", log_txt)
+            self.assertNotIn("1//REFRESHtok", log_txt)
+            self.assertIn("hf_***", log_txt)
+            self.assertIn("1//***", log_txt)
+
+    def test_s4_mcp_stop_this_vm_propagates_delete_runtime_rc_without_pipefail(self) -> None:
+        import subprocess as sp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_mcp = os.path.join(tmp, "fake_mcp.py")
+            pathlib.Path(fake_mcp).write_text(
+                "import sys\n"
+                "tool = sys.argv[2] if len(sys.argv) > 2 else ''\n"
+                "if tool == 'delete_runtime':\n"
+                "    print('ERROR: NOT_FOUND: runtime gone', file=sys.stderr)\n"
+                "    sys.exit(9)\n"
+                "print('{}')\n",
+                encoding="utf-8",
+            )
+            lib_sh = os.path.join(_REPO_ROOT, "bin", "mcp_lib.sh")
+            # Default bash (no pipefail) must still surface mcp_call's rc; the
+            # explicit pipefail variant must behave identically.
+            for extra in ("", "set -o pipefail; "):
+                cmd = (
+                    f"D={tmp!r}; MCP_PY={sys.executable!r}; MCP_BIN={fake_mcp!r}; MCP_RUNTIME='runtimes/rt-x'; "
+                    f"{extra}. {lib_sh!r}; mcp_stop_this_vm 'unit-test-stop'; echo RC=$?"
+                )
+                out = sp.check_output(["bash", "-c", cmd], text=True, timeout=15)
+                self.assertIn("RC=9", out, f"delete_runtime rc must propagate (extra={extra!r})")
+            stop_log = pathlib.Path(tmp, "logs", "mcp_stop.log").read_text(encoding="utf-8")
+            self.assertIn("rc=9", stop_log)
+
+    def test_s5_shared_backoff_future_until_kept_and_clock_skew_self_heals(self) -> None:
+        import time as _time
+
+        import colab_mcp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bf = os.path.join(tmp, "quota-backoff.json")
+            future_until = _time.time() + 120.0
+            pathlib.Path(bf).write_text(json.dumps({"until": future_until, "hits": 2}), encoding="utf-8")
+            # A concurrent success must NOT clear a still-future window, and the
+            # file must never be unlinked (other processes may hold it open).
+            colab_mcp._clear_shared_backoff(bf)
+            self.assertTrue(os.path.isfile(bf))
+            data = json.loads(pathlib.Path(bf).read_text(encoding="utf-8"))
+            self.assertAlmostEqual(float(data.get("until") or 0), future_until, delta=1.0)
+            self.assertEqual(int(data.get("hits") or 0), 2)
+
+            # An expired window is reset under the lock.
+            pathlib.Path(bf).write_text(json.dumps({"until": _time.time() - 5.0, "hits": 1}), encoding="utf-8")
+            colab_mcp._clear_shared_backoff(bf)
+            data = json.loads(pathlib.Path(bf).read_text(encoding="utf-8"))
+            self.assertEqual(float(data.get("until") or 0), 0.0)
+            self.assertEqual(int(data.get("hits") or 0), 0)
+
+            # Wall-clock skew: an absurd future until must be clamped/reset so a
+            # rolled-back clock can never lock the account out forever.
+            absurd = _time.time() + 10 * 365 * 86400
+            pathlib.Path(bf).write_text(json.dumps({"until": absurd, "hits": 1}), encoding="utf-8")
+            until, hits = colab_mcp._read_shared_backoff(bf)
+            self.assertEqual(until, 0.0)
+            self.assertEqual(hits, 0)
+            data = json.loads(pathlib.Path(bf).read_text(encoding="utf-8"))
+            self.assertEqual(float(data.get("until") or 0), 0.0)
+            self.assertEqual(int(data.get("hits") or 0), 0)
+
+    def test_s6_secret_kv_json_quoted_and_call_once_iserror_sanitized(self) -> None:
+        import colab_mcp
+
+        raw = ('{"error": {"code": 401, "message": "bad client_secret: "'
+               'AIzaSySECRET123456789 and token=ya29' '.AAA"}}')
+        clean = colab_mcp.sanitize_error_text(raw)
+        self.assertNotIn("AIzaSySECRET123456789", clean)
+        self.assertNotIn("ya29" ".AAA", clean)
+        self.assertIn("client_secret", clean)
+
+        # _call_once must sanitize isError text before raising ToolError.
+        leaked = ('isError with "client_secret": "' 'AIzaSyLeakMe99" and pass' 'word=hunter2')
+        client = colab_mcp.ColabMCP.__new__(colab_mcp.ColabMCP)
+        with mock.patch.object(
+            colab_mcp.ColabMCP,
+            "_rpc_once",
+            return_value={"isError": True, "content": [{"type": "text", "text": leaked}]},
+        ):
+            with self.assertRaises(colab_mcp.ToolError) as cm:
+                client._call_once("execute_code", {"code": "1"})
+            msg = str(cm.exception)
+            self.assertNotIn("AIzaSyLeakMe99", msg)
+            self.assertNotIn("hunter2", msg)
+
+    def test_s7_cutover_body_hashlib_import_and_sha256_passthrough(self) -> None:
+        import ast
+        import hashlib
+        import http.server
+        import io
+        import shutil
+        import tarfile
+        import threading
+        import urllib
+
+        import llama_swap_hook
+
+        body = llama_swap_hook._REMOTE_CUTOVER_BODY
+        first_code_line = next(ln for ln in body.splitlines() if ln.strip())
+        self.assertEqual(first_code_line.strip(), "import hashlib", "remote cutover body must import hashlib")
+
+        with mock.patch.dict(os.environ, {"LLAMA_SWAP_SHA256": "  abc123  "}):
+            code = llama_swap_hook._build_remote_cutover_code(
+                yaml_text="x", active_pid="p1", active_mid="m1", restore_prev=False,
+                tunnel_cmd="", download_url="http://127.0.0.1:1/x.tgz",
+            )
+        m = re.search(r"^P_JSON = (.+)$", code, re.M)
+        self.assertIsNotNone(m)
+        params = json.loads(ast.literal_eval(m.group(1)))
+        self.assertEqual(params.get("llama_swap_sha256"), "abc123", "host must pass LLAMA_SWAP_SHA256 through to the remote payload")
+
+        # Behavior of the remote download helper: P wins, env fallback, mismatch refuses.
+        bin_bytes = b"#!/bin/sh\n# fake llama-swap binary\n"
+        want_sha = hashlib.sha256(bin_bytes).hexdigest()
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz") as tf:
+            info = tarfile.TarInfo("llama-swap")
+            info.size = len(bin_bytes)
+            tf.addfile(info, io.BytesIO(bin_bytes))
+        tgz = buf.getvalue()
+
+        class _TgzHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "application/gzip")
+                self.send_header("Content-Length", str(len(tgz)))
+                self.end_headers()
+                self.wfile.write(tgz)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TgzHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        url = f"http://127.0.0.1:{int(srv.server_address[1])}/llama-swap.tgz"
+
+        fn_src = body[body.index("def download_llama_swap_binary"):body.index("def merge_versioned_specs")]
+
+        def _run_download(p_dict: dict, env_sha: str | None, out_bin: str) -> None:
+            ns = {
+                "os": os,
+                "urllib": urllib,
+                "tarfile": tarfile,
+                "shutil": shutil,
+                "hashlib": hashlib,
+                "P": p_dict,
+            }
+            exec(compile(fn_src, "<cutover-body>", "exec"), ns)
+            env_patch = {"LLAMA_SWAP_SHA256": env_sha} if env_sha is not None else {}
+            with mock.patch.dict(os.environ, env_patch, clear=False):
+                if env_sha is None:
+                    os.environ.pop("LLAMA_SWAP_SHA256", None)
+                ns["download_llama_swap_binary"](url, out_bin, tmp_dir)
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            # Matching sha via P installs the binary.
+            _run_download({"llama_swap_sha256": want_sha}, "f" * 64, os.path.join(tmp_dir, "bin-ok"))
+            self.assertTrue(os.path.isfile(os.path.join(tmp_dir, "bin-ok")), "matching sha256 must install")
+            # Mismatching sha refuses to install.
+            with self.assertRaises(RuntimeError) as cm:
+                _run_download({"llama_swap_sha256": "0" * 64}, None, os.path.join(tmp_dir, "bin-bad"))
+            self.assertIn("sha256 mismatch", str(cm.exception))
+            self.assertFalse(os.path.exists(os.path.join(tmp_dir, "bin-bad")))
+            # Env fallback when P carries no key.
+            _run_download({}, want_sha, os.path.join(tmp_dir, "bin-env"))
+            self.assertTrue(os.path.isfile(os.path.join(tmp_dir, "bin-env")), "LLAMA_SWAP_SHA256 env fallback must work")
+
+    def test_s8_busy_swap_lock_keeps_inflight_skip_marker(self) -> None:
+        import fcntl
+
+        import hot_swap
+
+        with tempfile.TemporaryDirectory() as tmp:
+            slot_state = os.path.join(tmp, "state", "pro-slot-01")
+            os.makedirs(slot_state, exist_ok=True)
+            lock_path = os.path.join(slot_state, "switch.lock")
+            skip_flag = os.path.join(slot_state, "skip-swap-rollback")
+            pathlib.Path(skip_flag).write_text("", encoding="utf-8")
+            lock_fh = open(lock_path, "a+", encoding="utf-8")
+            self.addCleanup(lock_fh.close)
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+
+            class _Plan:  # only ka_dir/slot are touched before the lock gate
+                ka_dir = tmp
+                slot = "pro-slot-01"
+
+            rc = hot_swap.execute_swap_plan(_Plan())
+            self.assertEqual(rc, hot_swap.EXIT_LOCK_BUSY)
+            self.assertTrue(
+                os.path.isfile(skip_flag),
+                "a busy slot must not delete an in-flight skip-swap-rollback marker",
+            )
+
+    def test_s9_reused_pid_foreign_cmdline_cleaned_and_tunnel_heals(self) -> None:
+        import socket
+        import subprocess as sp
+        import time
+
+        # PID-reuse scenario: switch.pid points at a LIVE unrelated process
+        # (e.g. sleep), not a dead PID. kill -0 alone would call this swap
+        # active forever and block tunnel self-heal.
+        sleeper = sp.Popen(["sleep", "30"], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        self.addCleanup(lambda: (sleeper.kill(), sleeper.wait()))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_stub_mcp(tmp)
+            heal_log = os.path.join(tmp, "heal_invocations.log")
+            os.makedirs(os.path.join(tmp, "scripts"), exist_ok=True)
+            pathlib.Path(tmp, "scripts", "hot_swap.py").write_text(
+                f"import pathlib, sys\nwith open({heal_log!r}, 'a', encoding='utf-8') as f: f.write(' '.join(sys.argv[1:]) + '\\n')\n",
+                encoding="utf-8",
+            )
+            for d in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01", "accounts/primary_pro/.config/colab-cli"):
+                os.makedirs(os.path.join(tmp, d), exist_ok=True)
+            pathlib.Path(tmp, "accounts/primary_pro/.config/colab-cli/token.json").write_text('{"access_token":"x"}', encoding="utf-8")
+            with socket.socket() as dead_s:
+                dead_s.bind(("127.0.0.1", 0))
+                dead_port = int(dead_s.getsockname()[1])
+            pathlib.Path(tmp, "profiles.json").write_text(
+                json.dumps({
+                    "default": "p-direct",
+                    "default_account": "primary_pro",
+                    "accounts": {"primary_pro": {"tier": "Pro", "slot_prefix": "pro-slot", "slot": "pro-slot-01", "quota_project": "proj"}},
+                    "profiles": {"p-direct": {"name": "Direct", "gpu": "L4", "local_port": dead_port, "deploy_script": "examples/post_boot_hook.py"}},
+                }),
+                encoding="utf-8",
+            )
+            pathlib.Path(tmp, "want", "pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmp, "bound", "pro-slot-01").write_text("runtimes/rt-ka-1\n", encoding="utf-8")
+            pathlib.Path(tmp, "state", "pro-slot-01", "mcp_session").write_text("runtimes/rt-ka-1/sessions/pro-slot-01\n", encoding="utf-8")
+            pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(
+                json.dumps({"slot": "pro-slot-01", "account": "primary_pro", "spec_id": "l4", "deploy_mode": "deploy", "local_port": dead_port, "status": "online", "profile_id": "p-direct"}),
+                encoding="utf-8",
+            )
+            pathlib.Path(tmp, "state", "pro-slot-01", "tunnel-fails").write_text("1\n", encoding="utf-8")
+            reused_pid = os.path.join(tmp, "state", "pro-slot-01", "switch.pid")
+            pathlib.Path(reused_pid).write_text(f"{sleeper.pid}\n", encoding="utf-8")
+            pathlib.Path(tmp, "state", "pro-slot-01", "switch_state.json").write_text('{"phase":"stale"}', encoding="utf-8")
+            ka_log = os.path.join(tmp, "ka.log")
+            env = dict(
+                os.environ,
+                KESTREL_HOME=tmp,
+                KA_DIR=tmp,
+                KA_LOG=ka_log,
+                KESTREL_TUNNEL_PROBE_TIMEOUT_SEC="1",
+            )
+            res = sp.run(["bash", self._KEEPALIVE_SH, "--once"], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline and not os.path.isfile(heal_log):
+                time.sleep(0.2)
+            self.assertTrue(os.path.isfile(heal_log), "tunnel self-heal must fire when switch.pid is a reused foreign PID")
+            self.assertIn("--force", pathlib.Path(heal_log).read_text(encoding="utf-8"))
+            self.assertFalse(os.path.exists(reused_pid), "reused-PID switch.pid must be cleaned")
+            log_txt = pathlib.Path(ka_log).read_text(encoding="utf-8")
+            self.assertIn("clearing stale hot-swap markers", log_txt)
+
+    def test_s10_protective_stop_cleans_want_when_bound_emptied(self) -> None:
+        import subprocess as sp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_stub_mcp(tmp, listed="runtimes/rt-old")
+            for d in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01", "accounts/primary_pro/.config/colab-cli"):
+                os.makedirs(os.path.join(tmp, d), exist_ok=True)
+            pathlib.Path(tmp, "accounts/primary_pro/.config/colab-cli/token.json").write_text('{"access_token":"x"}', encoding="utf-8")
+            pathlib.Path(tmp, "profiles.json").write_text(
+                json.dumps({
+                    "default": "p-direct",
+                    "default_account": "primary_pro",
+                    "accounts": {"primary_pro": {"tier": "Pro", "slot_prefix": "pro-slot", "slot": "pro-slot-01", "quota_project": "proj"}},
+                    "profiles": {"p-direct": {"name": "Direct", "gpu": "L4"}},
+                }),
+                encoding="utf-8",
+            )
+            pathlib.Path(tmp, "want", "pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmp, "bound", "pro-slot-01").write_text("runtimes/rt-old\n", encoding="utf-8")
+            pathlib.Path(tmp, "state", "pro-slot-01", "stop-pending").write_text("", encoding="utf-8")
+            ka_log = os.path.join(tmp, "ka.log")
+            # The stop command empties bound/<slot> concurrently (cur == ""),
+            # which must NOT be mistaken for a replaced binding.
+            stop_cmd = f"rm -f {tmp!r}/bound/pro-slot-01; echo emptied"
+            env = dict(
+                os.environ,
+                KESTREL_HOME=tmp,
+                KA_DIR=tmp,
+                KA_LOG=ka_log,
+                KA_STOP_CMD=stop_cmd,
+            )
+            res = sp.run(["bash", self._KEEPALIVE_SH, "--once"], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            log_txt = pathlib.Path(ka_log).read_text(encoding="utf-8")
+            self.assertIn("want+bound+task cleared", log_txt)
+            self.assertNotIn("replaced concurrently", log_txt)
+            self.assertFalse(os.path.isfile(os.path.join(tmp, "want", "pro-slot-01")), "want must be deleted when bound is empty")
+            self.assertFalse(os.path.isfile(os.path.join(tmp, "bound", "pro-slot-01")))
+            self.assertFalse(os.path.isfile(os.path.join(tmp, "state", "pro-slot-01", "stop-pending")))
 
 
 if __name__ == "__main__":

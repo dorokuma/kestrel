@@ -96,6 +96,8 @@ KESTREL_CU_MIN=5
 ./bin/kestrel-login primary_pro
 ```
 
+访问令牌仅在内存中用于本次调用；OAuth 刷新时 `colab_token.py` 会在独占文件锁下以 `0600` 权限原子写回该 `token.json`，供多进程共享会话并保存旋转后的 Refresh Token，绝不会将凭证输出到标准输出、日志或通知。
+
 ### 4. 启动服务
 
 免 `sudo` 普通用户 `systemd --user` 常驻（推荐）：

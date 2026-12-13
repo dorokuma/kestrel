@@ -23,6 +23,7 @@ kernel, so treat 300 s as the practical execute_code ceiling rather than 600 s.
 from __future__ import annotations
 
 import email.utils
+import fcntl
 import itertools
 import json
 import os
@@ -62,6 +63,35 @@ _DEADLINE_RE = re.compile(r"\bDEADLINE_EXCEEDED\b")
 _TRANSIENT_UNAVAILABLE_RE = re.compile(
     r"(?<!GPU_)(?<!TPU_)\bUNAVAILABLE\b|(?i:\b(?:currently|service|temporarily)\s+unavailable\b)"
 )
+
+_YA29_RE = re.compile(r"ya29\.[A-Za-z0-9._-]+")
+_GOOGLE_REFRESH_RE = re.compile(r"1//[A-Za-z0-9_-]+")
+_HF_TOKEN_RE = re.compile(r"hf_[A-Za-z0-9]{8,}")
+_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
+_BOT_URL_RE = re.compile(r"bot[0-9]+:[A-Za-z0-9_-]+")
+_BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+")
+_URL_USERINFO_RE = re.compile(r"(https?://)([^/@\s:]+:[^/@\s]*)@")
+_SECRET_KV_RE = (
+    re.compile(
+    r"(?i)(?<![A-Za-z0-9])(token|secret|key|cookie|bearer|password|authorization)([=:\"'\s]+)[^\s,\"'}<>&]+"
+    )
+)
+
+
+def sanitize_error_text(text: object) -> str:
+    """Mask credential-shaped secrets before error text reaches stderr or logs."""
+    s = str(text or "")
+    if not s:
+        return s
+    s = _YA29_RE.sub("ya29.***", s)
+    s = _GOOGLE_REFRESH_RE.sub("1//***", s)
+    s = _HF_TOKEN_RE.sub("hf_***", s)
+    s = _JWT_RE.sub("eyJ***", s)
+    s = _BOT_URL_RE.sub("bot***", s)
+    s = _BEARER_RE.sub("Bearer ***", s)
+    s = _URL_USERINFO_RE.sub(r"\1***:***@", s)
+    s = _SECRET_KV_RE.sub(r"\1\2***", s)
+    return s
 
 
 def _extract_error_lead(text: str) -> str:
@@ -132,6 +162,113 @@ def _quota_backoff_bounds() -> tuple[float, float, float]:
     max_s = max(init_s, float(os.environ.get("KESTREL_MCP_429_MAX_DELAY_SEC", "90.0") or 90.0))
     budget_s = max(0.0, float(os.environ.get("KESTREL_QUOTA_RETRY_BUDGET_SEC", "1800.0") or 1800.0))
     return init_s, max_s, budget_s
+
+
+def _shared_backoff_path(explicit: str | None = None) -> str | None:
+    """Account-level shared 429 backoff file (JSON {"until": epoch, "hits": int})."""
+    p = str(explicit or os.environ.get("KESTREL_QUOTA_BACKOFF_FILE", "") or "").strip()
+    return p or None
+
+
+def _open_backoff_lock(path: str) -> int:
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    return fd
+
+
+def _read_shared_backoff(path: str) -> tuple[float, int]:
+    try:
+        fd = _open_backoff_lock(path)
+    except OSError:
+        return 0.0, 0
+    try:
+        raw = os.read(fd, 8192).decode("utf-8", errors="replace")
+        data = json.loads(raw) if raw.strip() else {}
+        if not isinstance(data, dict):
+            data = {}
+        until = float(data.get("until") or 0.0)
+        hits = int(data.get("hits") or 0)
+        now = time.time()
+        _init_s, max_s, budget_s = _quota_backoff_bounds()
+        if until > now + max(max_s, budget_s):
+            # Wall-clock skew or absurd stale value: never lock accounts out
+            # forever -- treat as expired and reset under the held lock.
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, 0)
+            os.write(fd, json.dumps({"until": 0, "hits": 0}).encode("utf-8"))
+            return 0.0, 0
+        return until, hits
+    except (OSError, ValueError):
+        return 0.0, 0
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _record_shared_backoff(path: str, wait_s: float) -> None:
+    new_until = time.time() + max(0.0, wait_s)
+    try:
+        fd = _open_backoff_lock(path)
+    except OSError:
+        return
+    try:
+        raw = os.read(fd, 8192).decode("utf-8", errors="replace")
+        data = json.loads(raw) if raw.strip() else {}
+        if not isinstance(data, dict):
+            data = {}
+        old_until = float(data.get("until") or 0.0)
+        hits = int(data.get("hits") or 0) + 1
+        payload = {"until": max(old_until, new_until), "hits": hits}
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, 0)
+        os.write(fd, json.dumps(payload).encode("utf-8"))
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+
+def _clear_shared_backoff(path: str) -> None:
+    # Never unlink unconditionally: a concurrent process may have just written
+    # a fresh (future) backoff window. Clear only when the window is expired,
+    # all under the shared lock.
+    try:
+        fd = _open_backoff_lock(path)
+    except OSError:
+        return
+    try:
+        raw = os.read(fd, 8192).decode("utf-8", errors="replace")
+        data = json.loads(raw) if raw.strip() else {}
+        if not isinstance(data, dict):
+            data = {}
+        until = float(data.get("until") or 0.0)
+        if until <= time.time():
+            os.ftruncate(fd, 0)
+            os.lseek(fd, 0, 0)
+            os.write(fd, json.dumps({"until": 0, "hits": 0}).encode("utf-8"))
+    except (OSError, ValueError):
+        pass
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 class ToolError(RuntimeError):
@@ -211,10 +348,10 @@ def _parse_plain_json_rpc(resp: requests.Response) -> dict:
     try:
         msg = resp.json()
     except ValueError as exc:
-        preview = _decode_utf8_response_body(resp)[:500]
+        preview = sanitize_error_text(_decode_utf8_response_body(resp)[:500])
         raise ToolError(f"invalid JSON-RPC response ({exc}): {preview}") from exc
     if not isinstance(msg, dict) or ("result" not in msg and "error" not in msg):
-        preview = _decode_utf8_response_body(resp)[:500]
+        preview = sanitize_error_text(_decode_utf8_response_body(resp)[:500])
         raise ToolError(f"no JSON-RPC result in response: {preview}")
     return msg
 
@@ -226,11 +363,13 @@ class ColabMCP:
         token_file: str | None = None,
         quota_project: str | None = None,
         retry_base_delay: float = 0.25,
+        backoff_file: str | None = None,
     ):
         from colab_token import headers
 
         self.token_file = token_file
         self.quota_project = quota_project
+        self.backoff_file = _shared_backoff_path(backoff_file)
         self._retry_base_delay = float(retry_base_delay)
         self.session = requests.Session()
         self.session.headers.update(
@@ -262,7 +401,7 @@ class ColabMCP:
     def _decode_rpc_response(self, resp: requests.Response, req_id: int, tool_name: str = "") -> dict:
         retry_after = _parse_retry_after_seconds(resp.headers.get("Retry-After"))
         if resp.status_code >= 400:
-            err_body = _decode_utf8_response_body(resp)[:1000]
+            err_body = sanitize_error_text(_decode_utf8_response_body(resp)[:1000])
             raise ToolError(f"HTTP {resp.status_code}: {err_body}", retry_after=retry_after, tool_name=tool_name)
         ctype = str(resp.headers.get("content-type", "") or "").lower()
         if ctype.startswith("text/event-stream"):
@@ -270,7 +409,7 @@ class ColabMCP:
         else:
             msg = _parse_plain_json_rpc(resp)
         if "error" in msg:
-            raise ToolError(json.dumps(msg["error"], ensure_ascii=False), retry_after=retry_after, tool_name=tool_name)
+            raise ToolError(sanitize_error_text(json.dumps(msg["error"], ensure_ascii=False)), retry_after=retry_after, tool_name=tool_name)
         return msg["result"]
 
     def _rpc_once(self, method: str, params: dict | None = None, tool_name: str = "") -> dict:
@@ -289,10 +428,24 @@ class ColabMCP:
     def _run_with_quota_backoff(self, label: str, fn, quota_deadline: float | None = None):
         init_s, max_s, budget_s = _quota_backoff_bounds()
         deadline = (time.monotonic() + budget_s) if quota_deadline is None else quota_deadline
+        backoff_path = self.backoff_file
+        fast_fail = os.environ.get("KESTREL_QUOTA_FAST_FAIL", "").strip() == "1"
         hits = 0
         while True:
+            if backoff_path:
+                shared_until, _shared_hits = _read_shared_backoff(backoff_path)
+                if time.time() < shared_until:
+                    remaining = shared_until - time.time()
+                    rem_budget = deadline - time.monotonic()
+                    if fast_fail or remaining > rem_budget:
+                        raise ToolError(
+                            f"HTTP 429: shared account quota backoff active for {remaining:.0f}s",
+                            retry_after=remaining,
+                            tool_name=label,
+                        )
+                    time.sleep(remaining)
             try:
-                return fn()
+                result = fn()
             except ToolError as exc:
                 rem = deadline - time.monotonic()
                 is_rl = exc.rate_limited and is_rate_limit_error_text(str(exc), tool_name=label)
@@ -301,13 +454,19 @@ class ColabMCP:
                 raw_wait = exc.retry_after if exc.retry_after is not None else min(max_s, init_s * (1.5**hits))
                 sleep_s = min(rem, max(0.0, raw_wait))
                 hits += 1
+                if backoff_path:
+                    _record_shared_backoff(backoff_path, sleep_s)
                 print(
-                    f"  {label}: rate-limited ({str(exc)[:80]}) -- backoff {sleep_s:.2f}s (#{hits})",
+                    f"  {label}: rate-limited ({sanitize_error_text(str(exc))[:80]}) -- backoff {sleep_s:.2f}s (#{hits})",
                     file=sys.stderr,
                     flush=True,
                 )
                 if sleep_s > 0.0:
                     time.sleep(sleep_s)
+                continue
+            if backoff_path:
+                _clear_shared_backoff(backoff_path)
+            return result
 
     def _rpc(self, method: str, params: dict | None = None) -> dict:
         return self._run_with_quota_backoff(method, lambda: self._rpc_once(method, params))
@@ -319,7 +478,10 @@ class ColabMCP:
         result = self._rpc_once("tools/call", {"name": name, "arguments": call_args}, tool_name=name)
         text = "".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
         if result.get("isError"):
-            raise ToolError(text or json.dumps(result, ensure_ascii=False), tool_name=name)
+            raise ToolError(
+                sanitize_error_text(text or json.dumps(result, ensure_ascii=False)),
+                tool_name=name,
+            )
         if "structuredContent" in result:
             return result["structuredContent"]
         try:
@@ -358,9 +520,10 @@ class ColabMCP:
                 return self.call(name, call_args, quota_deadline=shared_deadline)
             except ToolError as exc:
                 exhausted = exc.rate_limited and time.monotonic() >= shared_deadline
-                if exhausted or not exc.reattach or attempt == attempts:
+                shared_paused = "shared account quota backoff active" in str(exc)
+                if exhausted or shared_paused or not exc.reattach or attempt == attempts:
                     raise
-                print(f"  {name}: {str(exc)[:80]} -- reattaching ({attempt})", file=sys.stderr, flush=True)
+                print(f"  {name}: {sanitize_error_text(str(exc))[:80]} -- reattaching ({attempt})", file=sys.stderr, flush=True)
                 self._sleep_before_retry(attempt)
             except (
                 requests.exceptions.ReadTimeout,
@@ -394,7 +557,7 @@ def main() -> int:
             print(json.dumps(mcp.call(sys.argv[2], args), indent=2, ensure_ascii=False))
             return 0
     except (ColabTokenError, ToolError) as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        print(f"ERROR: {sanitize_error_text(exc)}", file=sys.stderr)
         return 1
 
 
