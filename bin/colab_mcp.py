@@ -34,6 +34,11 @@ import uuid
 
 import requests
 
+_KC_DIR = os.path.dirname(os.path.abspath(__file__))
+if _KC_DIR not in sys.path:
+    sys.path.insert(0, _KC_DIR)
+import kestrel_common  # noqa: E402
+
 ENDPOINT = (
     os.environ.get("COLAB_MCP_URL", "https://colaboratory.googleapis.com/mcp").strip()
     or "https://colaboratory.googleapis.com/mcp"
@@ -64,34 +69,13 @@ _TRANSIENT_UNAVAILABLE_RE = re.compile(
     r"(?<!GPU_)(?<!TPU_)\bUNAVAILABLE\b|(?i:\b(?:currently|service|temporarily)\s+unavailable\b)"
 )
 
-_YA29_RE = re.compile(r"ya29\.[A-Za-z0-9._-]+")
-_GOOGLE_REFRESH_RE = re.compile(r"1//[A-Za-z0-9_-]+")
-_HF_TOKEN_RE = re.compile(r"hf_[A-Za-z0-9]{8,}")
-_JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
-_BOT_URL_RE = re.compile(r"bot[0-9]+:[A-Za-z0-9_-]+")
-_BEARER_RE = re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+")
-_URL_USERINFO_RE = re.compile(r"(https?://)([^/@\s:]+:[^/@\s]*)@")
-_SECRET_KV_RE = (
-    re.compile(
-    r"(?i)(?<![A-Za-z0-9])(token|secret|key|cookie|bearer|password|authorization)([=:\"'\s]+)[^\s,\"'}<>&]+"
-    )
-)
-
-
 def sanitize_error_text(text: object) -> str:
-    """Mask credential-shaped secrets before error text reaches stderr or logs."""
-    s = str(text or "")
-    if not s:
-        return s
-    s = _YA29_RE.sub("ya29.***", s)
-    s = _GOOGLE_REFRESH_RE.sub("1//***", s)
-    s = _HF_TOKEN_RE.sub("hf_***", s)
-    s = _JWT_RE.sub("eyJ***", s)
-    s = _BOT_URL_RE.sub("bot***", s)
-    s = _BEARER_RE.sub("Bearer ***", s)
-    s = _URL_USERINFO_RE.sub(r"\1***:***@", s)
-    s = _SECRET_KV_RE.sub(r"\1\2***", s)
-    return s
+    """Mask credential-shaped secrets before error text reaches stderr or logs.
+
+    Delegates to the shared bin/kestrel_common.py rule set so every Kestrel
+    component masks credentials identically.
+    """
+    return kestrel_common.redact_secrets_text(text)
 
 
 def _extract_error_lead(text: str) -> str:

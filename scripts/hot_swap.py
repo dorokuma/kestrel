@@ -37,6 +37,11 @@ import urllib.request
 import uuid
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_KC_DIR = os.path.join(_REPO_ROOT, "bin")
+if _KC_DIR not in sys.path:
+    sys.path.insert(0, _KC_DIR)
+import kestrel_common  # noqa: E402
+
 SAFE_ID_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
 DEFAULT_PORT_POOL = (18090, 18091, 18092, 18093, 18094, 18095, 18096, 18097, 18098, 18099)
 
@@ -211,36 +216,11 @@ def sanitize_colab_session_id(raw: object) -> str:
     return s
 
 
-def _normalize_full_slot_stem(raw: object, prefix: str = "s-") -> str:
-    s = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9-]+", "-", str(raw or "").strip().lower())).strip("-")
-    if not s:
-        return ""
-    if not ("a" <= s[0] <= "z"):
-        p = re.sub(r"[^a-z0-9-]+", "-", str(prefix or "s-").strip().lower()).strip("-") or "s"
-        if not ("a" <= p[0] <= "z"):
-            p = f"s-{p}"
-        s = f"{p}-{s}"
-    return s
-
-
-def normalize_slot_id(raw: object, prefix: str = "s-") -> str:
-    return _normalize_full_slot_stem(raw, prefix)[:32].rstrip("-")
-
-
-def _disambiguate_slot_prefix(raw_pf: str, pf_map: dict[str, str]) -> str:
-    full = _normalize_full_slot_stem(raw_pf) or "s-slot"
-    cand = full[:28].rstrip("-") or "s-slot"
-    if pf_map.get(cand) in (None, full):
-        pf_map[cand] = full
-        return cand
-    stem = full[:23].rstrip("-") or "s"
-    cand = f"{stem}-{hashlib.sha1(full.encode('utf-8')).hexdigest()[:4]}"
-    idx = 2
-    while cand in pf_map and pf_map[cand] != full:
-        cand = f"{stem}-{hashlib.sha1(f'{full}:{idx}'.encode('utf-8')).hexdigest()[:4]}"
-        idx += 1
-    pf_map[cand] = full
-    return cand
+# Slot-name normalization is shared with keepalive.sh / scripts/snipe.sh via
+# bin/kestrel_common.py (single source of truth, byte-equivalent semantics).
+_normalize_full_slot_stem = kestrel_common.normalize_full_slot_stem
+normalize_slot_id = kestrel_common.normalize_slot_id
+_disambiguate_slot_prefix = kestrel_common.disambiguate_slot_prefix
 
 
 def _parse_dotenv_kv(raw: str) -> tuple[str, str]:
@@ -276,26 +256,7 @@ def _read_json_dict(path: str) -> dict:
 
 
 def _write_json_atomic(path: str, payload: dict, mode: int = 0o600) -> None:
-    parent = os.path.dirname(os.path.abspath(path))
-    os.makedirs(parent, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=".swap.", dir=parent)
-    try:
-        os.fchmod(fd, mode)
-        with os.fdopen(fd, "w", encoding="utf-8") as wf:
-            fd = -1  # fdopen took ownership; never double-close in except
-            json.dump(payload, wf, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
-    except BaseException:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-        raise
+    kestrel_common.atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2), mode=mode)
 
 
 def _resolve_python_bin(ka_dir: str) -> str:
@@ -308,21 +269,12 @@ def _resolve_python_bin(ka_dir: str) -> str:
 
 
 def _is_within_allowed_roots(real_cand: str, ka_dir: str) -> bool:
-    roots = (os.path.realpath(ka_dir), os.path.realpath(_REPO_ROOT))
-    return any(real_cand == r or real_cand.startswith(r.rstrip(os.sep) + os.sep) for r in roots if r)
+    return kestrel_common.within_allowed_roots(real_cand, ka_dir, _REPO_ROOT)
 
 
 def _resolve_script_path(ka_dir: str, raw_script: str) -> str:
     """Resolve deploy_script strictly within realpath(ka_dir) or realpath(_REPO_ROOT)."""
-    s = str(raw_script or "").strip()
-    if not s or any(c in s for c in "\n\r\0"):
-        return ""
-    candidates = [s] if os.path.isabs(s) else [os.path.join(ka_dir, s), os.path.join(_REPO_ROOT, s)]
-    for cand in candidates:
-        real_cand = os.path.realpath(cand)
-        if os.path.isfile(real_cand) and _is_within_allowed_roots(real_cand, ka_dir):
-            return real_cand
-    return ""
+    return kestrel_common.resolve_allowed_deploy_script(raw_script, ka_dir, _REPO_ROOT)
 
 
 def _parse_compatible_specs(prof: dict) -> list[str]:

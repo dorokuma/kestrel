@@ -20,6 +20,10 @@ NO_VENV=0
 SKIP_PIP=0
 UPGRADE_PIP=0
 PY_CMD="${PYTHON:-python3}"
+UPGRADE_MODE=0
+UPGRADE_NO_RESTART=0
+UPGRADE_TARGET_DIR=""
+UPGRADE_FROM=""
 
 usage() {
   cat <<'EOF'
@@ -34,7 +38,19 @@ Options:
   --systemd-dir <dir>     Target directory for rendered unit files.
   --service-user <user>   Service User= for system-scoped units (default: SUDO_USER or current user).
   --polkit-dir <dir>      Target directory for 49-kestrel.rules in non-root system mode (default: /etc/polkit-1/rules.d).
+  --upgrade               Non-destructive incremental upgrade of an existing install (see below).
+  --dir <target>          Target Kestrel directory for --upgrade (default: this script's directory).
+  --from <src>            Upgrade source for --upgrade: a source directory or .tar.gz bundle
+                         (a same-named .sha256 is verified when present). Default: this script's
+                         directory.
+  --no-restart            Skip the smooth systemctl restart after --upgrade.
   -h, --help              Show this help message and exit.
+
+--upgrade copies ONLY the upstream-managed files over an existing installation.
+It never deletes anything and never touches .env, profiles.json, accounts/, keys/,
+state/, want/, bound/, dead/, logs/, .venv/, or any user-defined scripts. Managed
+files that already exist in the target are backed up first to
+<target>/backups/pre-upgrade-<old_ver>-to-<new_ver>-<timestamp>.tar.gz (mode 0600).
 EOF
 }
 
@@ -59,10 +75,386 @@ while [ $# -gt 0 ]; do
     --service-user=*) CLI_SERVICE_USER="${1#--service-user=}"; HAS_CLI_SERVICE_USER=1; shift ;;
     --polkit-dir) POLKIT_DIR="${2:?missing dir for --polkit-dir}"; POLKIT_DIR_EXPLICIT=1; shift 2 ;;
     --polkit-dir=*) POLKIT_DIR="${1#--polkit-dir=}"; POLKIT_DIR_EXPLICIT=1; shift ;;
+    --upgrade) UPGRADE_MODE=1; shift ;;
+    --dir) UPGRADE_TARGET_DIR="${2:?missing dir for --dir}"; shift 2 ;;
+    --dir=*) UPGRADE_TARGET_DIR="${1#--dir=}"; shift ;;
+    --from) UPGRADE_FROM="${2:?missing path for --from}"; shift 2 ;;
+    --from=*) UPGRADE_FROM="${1#--from=}"; shift ;;
+    --no-restart) UPGRADE_NO_RESTART=1; shift ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1" >&2; usage >&2; exit 2 ;;
   esac
 done
+
+# ---------------------------------------------------------------------------
+# --upgrade: lossless incremental upgrade (upstream-managed files only).
+# ---------------------------------------------------------------------------
+if [ "$UPGRADE_MODE" -eq 1 ]; then
+  UPGRADE_MANAGED_FILES=(
+    bin/kestrel_common.py examples/_hook_common.py
+    VERSION CHANGELOG.md README.md README.zh-CN.md AGENTS.md Makefile requirements.txt
+    .env.example profiles.example.json LICENSE
+    keepalive.sh install.sh
+    bin/colab_keyring.py bin/colab_mcp.py bin/colab_token.py
+    bin/mcp_lib.sh bin/mcp_acct.sh bin/tg_notify.sh bin/kestrel-login
+    scripts/snipe.sh scripts/tg_bot.py scripts/hot_swap.py scripts/check_docs.py scripts/release-check.sh
+    examples/post_boot_hook.py examples/llama_server_hook.py examples/llama_swap_hook.py
+    deploy/systemd/kestrel-keepalive.service deploy/systemd/kestrel-bot.service deploy/systemd/kestrel-sniper@.service
+    .github/workflows/ci.yml
+    assets/hero-dark.svg assets/hero-light.svg assets/logo-dark.svg assets/logo-light.svg
+    tests/test_kestrel.py
+  )
+
+  UPGRADE_TMPDIR=""
+  run_upgrade() {
+    local src="$UPGRADE_FROM" _inner tarball=""
+    if [ -z "$src" ]; then
+      src="$KA"
+    fi
+    if [ -f "$src" ] && [[ "$src" == *.tar.gz ]]; then
+      tarball="$src"
+      src="$(cd -- "$(dirname -- "$tarball")" && pwd -P)/$(basename -- "$tarball")"
+    elif [ -d "$src" ]; then
+      src="$(cd -- "$src" && pwd -P)"
+    else
+      echo "ERROR: upgrade source does not exist: $src" >&2
+      exit 1
+    fi
+    if [ -n "$tarball" ]; then
+      if [ -f "${tarball}.sha256" ]; then
+        # Strict binding: the manifest line whose filename is EXACTLY the
+        # tarball basename (no leading '/', no '..', no extra path components)
+        # must match the sha256 of the tarball body itself. A bare
+        # 'sha256sum -c' would happily verify an unrelated file instead.
+        if ! "$PY_CMD" - "$tarball" "${tarball}.sha256" <<'PY'
+import hashlib, os, sys
+
+tarball, manifest = sys.argv[1], sys.argv[2]
+base = os.path.basename(tarball)
+expected = None
+with open(manifest, encoding="utf-8", errors="replace") as fh:
+    for line in fh:
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        digest, name = parts[0].lower(), parts[1]
+        if name.startswith("*"):
+            name = name[1:]
+        if name.startswith("./"):
+            name = name[2:]
+        if name != base:
+            continue  # rejects leading '/', '..' and extra path components
+        expected = digest
+if expected is None:
+    sys.stderr.write(f"ERROR: {manifest} has no entry for {base}\n")
+    sys.exit(1)
+h = hashlib.sha256()
+with open(tarball, "rb") as fh:
+    for chunk in iter(lambda: fh.read(1 << 20), b""):
+        h.update(chunk)
+if h.hexdigest() != expected:
+    sys.stderr.write("ERROR: tarball sha256 does not match manifest entry\n")
+    sys.exit(1)
+print(f"SHA-256 verified: {manifest} -> {base}")
+PY
+        then
+          echo "ERROR: SHA-256 verification failed for $tarball" >&2
+          exit 1
+        fi
+      fi
+      # Pre-unpack member validation: regular files and directories only, no
+      # symlinks/hardlinks/devices/fifos, no absolute or '..' path traversal.
+      if ! "$PY_CMD" - "$tarball" <<'PY'
+import sys, tarfile
+
+path = sys.argv[1]
+with tarfile.open(path, "r:gz") as tf:
+    for m in tf.getmembers():
+        if m.issym() or m.islnk():
+            sys.stderr.write(f"ERROR: tarball member is a link: {m.name!r}\n")
+            sys.exit(1)
+        if not (m.isreg() or m.isdir()):
+            sys.stderr.write(f"ERROR: tarball member is not a regular file or directory: {m.name!r}\n")
+            sys.exit(1)
+        n = m.name
+        if n.startswith("/") or any(part == ".." for part in n.split("/")):
+            sys.stderr.write(f"ERROR: tarball member path traversal: {n!r}\n")
+            sys.exit(1)
+PY
+      then
+        echo "ERROR: unsafe tarball rejected: $tarball" >&2
+        exit 1
+      fi
+      UPGRADE_TMPDIR=$(mktemp -d /tmp/kestrel-upgrade.XXXXXX)
+      trap 'if [ -n "${UPGRADE_TMPDIR:-}" ]; then rm -rf "$UPGRADE_TMPDIR"; fi' EXIT
+      tar -xzf "$tarball" -C "$UPGRADE_TMPDIR" || { echo "ERROR: failed to unpack $tarball" >&2; exit 1; }
+      if [ -f "$UPGRADE_TMPDIR/keepalive.sh" ] || [ -f "$UPGRADE_TMPDIR/VERSION" ]; then
+        src="$UPGRADE_TMPDIR"
+      else
+        _inner=$(find "$UPGRADE_TMPDIR" -mindepth 1 -maxdepth 1 -type d | head -1)
+        if [ -n "$_inner" ] && { [ -f "$_inner/keepalive.sh" ] || [ -f "$_inner/VERSION" ]; }; then
+          src="$_inner"
+        else
+          echo "ERROR: $tarball does not contain a Kestrel tree" >&2; exit 1
+        fi
+      fi
+    fi
+    if [ ! -f "$src/keepalive.sh" ] && [ ! -f "$src/VERSION" ]; then
+      echo "ERROR: source does not look like a Kestrel tree: $src" >&2
+      exit 1
+    fi
+
+    local target="$UPGRADE_TARGET_DIR"
+    [ -n "$target" ] || target="$KA"
+    if [ ! -d "$target" ]; then
+      echo "ERROR: target directory does not exist: $target" >&2
+      exit 1
+    fi
+    target="$(cd -- "$target" && pwd -P)"
+    if [ ! -f "$target/keepalive.sh" ] && [ ! -f "$target/VERSION" ]; then
+      echo "ERROR: target is not an existing Kestrel installation: $target" >&2
+      exit 1
+    fi
+    if [ "$src" = "$target" ]; then
+      echo "ERROR: refusing self-upgrade: source and target resolve to the same directory: $target" >&2
+      exit 1
+    fi
+
+    local old_ver new_ver ts backup=""
+    # Managed files absent from the target before this upgrade (recorded at
+    # backup time) and those actually created during the copy loop; a mid-copy
+    # failure removes the created ones before restoring the backup so the
+    # managed set rolls back atomically.
+    local NEW_UPGRADE_FILES=() CREATED_UPGRADE_FILES=()
+    upgrade_rollback() {
+      echo "ERROR: upgrade failed; restoring $target from backup" >&2
+      local _rm_new
+      for _rm_new in "${CREATED_UPGRADE_FILES[@]-}"; do
+        if [ -n "$_rm_new" ]; then rm -f -- "$target/$_rm_new" 2>/dev/null || true; fi
+      done
+      if [ -n "$backup" ] && [ -f "$backup" ]; then
+        tar -xzf "$backup" -C "$target" || echo "ERROR: rollback restore from $backup failed" >&2
+      fi
+      exit 1
+    }
+    old_ver=$(tr -d '[:space:]' < "$target/VERSION" 2>/dev/null || echo unknown)
+    new_ver=$(tr -d '[:space:]' < "$src/VERSION" 2>/dev/null || echo unknown)
+    # Sanitize the fragments used in the mktemp backup path template below:
+    # strip everything outside [A-Za-z0-9._-] and fall back to "unknown" on a
+    # path separator, traversal, or empty result, so no intermediate path
+    # component can ever appear in the backup filename.
+    old_ver=$(printf '%s' "$old_ver" | tr -cd 'A-Za-z0-9._-')
+    new_ver=$(printf '%s' "$new_ver" | tr -cd 'A-Za-z0-9._-')
+    case "$old_ver" in ''|*/*|*..*) old_ver=unknown ;; esac
+    case "$new_ver" in ''|*/*|*..*) new_ver=unknown ;; esac
+    ts=$(date +%Y%m%d-%H%M%S)
+    # $backup stays empty until the archive is exclusively created via mktemp
+    # (O_CREAT|O_EXCL) at backup time; no predictable name is ever assumed.
+
+    # Read-only pre-flight BEFORE any backup tarball is created: for every
+    # managed file, refuse symlinked source/target leaves, source paths that
+    # escape $src, and target intermediate directories that are symlinks or
+    # escape $target. A refusal here exits before the backup exists, so the
+    # rollback path can never be triggered (and can never write through a
+    # symlinked target path into an out-of-tree file).
+    local _pf_f _pf_dir _pf_chk _pf_rp
+    for _pf_f in "${UPGRADE_MANAGED_FILES[@]}"; do
+      if [ -e "$src/$_pf_f" ] || [ -L "$src/$_pf_f" ]; then
+        if [ -L "$src/$_pf_f" ]; then
+          echo "ERROR: refusing symlinked managed file: $_pf_f" >&2
+          exit 1
+        fi
+        _pf_rp="$(realpath -- "$src/$_pf_f" 2>/dev/null || true)"
+        case "$_pf_rp" in
+          "$src"/*) ;;
+          *) echo "ERROR: source file escapes $src: $_pf_f" >&2; exit 1 ;;
+        esac
+      fi
+      if [ -L "$target/$_pf_f" ]; then
+        echo "ERROR: refusing symlinked managed file: $_pf_f" >&2
+        exit 1
+      fi
+      _pf_dir="$(dirname -- "$_pf_f")"
+      while [ "$_pf_dir" != "." ] && [ -n "$_pf_dir" ]; do
+        _pf_chk="$target/$_pf_dir"
+        if [ -L "$_pf_chk" ]; then
+          echo "ERROR: refusing symlinked intermediate directory for managed file: $_pf_dir" >&2
+          exit 1
+        fi
+        _pf_rp="$(realpath -m -- "$_pf_chk" 2>/dev/null || true)"
+        case "$_pf_rp" in
+          "$target"/*) ;;
+          *) echo "ERROR: intermediate directory escapes $target: $_pf_dir" >&2; exit 1 ;;
+        esac
+        _pf_dir="$(dirname -- "$_pf_dir")"
+      done
+    done
+
+    # Pre-flight for the backup directory itself: refuse a symlinked or
+    # non-directory $target/backups BEFORE any chmod/tar can write through
+    # it (a predictable backup name over a symlinked directory would let the
+    # tarball land outside the tree).
+    local _bk_rp
+    if [ -L "$target/backups" ]; then
+      echo "ERROR: refusing symlinked backups directory: $target/backups" >&2
+      exit 1
+    fi
+    if [ -e "$target/backups" ] && [ ! -d "$target/backups" ]; then
+      echo "ERROR: refusing non-directory backups path: $target/backups" >&2
+      exit 1
+    fi
+    if [ -d "$target/backups" ]; then
+      _bk_rp="$(realpath -- "$target/backups" 2>/dev/null || true)"
+      if [ "$_bk_rp" != "$target/backups" ]; then
+        echo "ERROR: refusing backups directory not resolving to itself: $target/backups" >&2
+        exit 1
+      fi
+    fi
+
+    # Backup every upstream-managed file that exists in the target (would be overwritten).
+    local existing=() f mode s1 s2
+    for f in "${UPGRADE_MANAGED_FILES[@]}"; do
+      if [ -f "$src/$f" ] && [ -e "$target/$f" ]; then
+        existing+=("$f")
+      fi
+    done
+    if [ "${#existing[@]}" -gt 0 ]; then
+      mkdir -p "$target/backups"
+      chmod 700 "$target/backups" 2>/dev/null || true
+      # Unpredictable, exclusively created (O_CREAT|O_EXCL) archive name:
+      # a pre-existing symlink at this path can never be written through.
+      backup="$(mktemp "$target/backups/pre-upgrade-${old_ver}-to-${new_ver}-${ts}.XXXXXX.tar.gz")"
+      chmod 600 "$backup"
+      ( cd "$target" && tar -czf "$backup" "${existing[@]}" ) || { echo "ERROR: backup creation failed" >&2; exit 1; }
+      echo "Backup created: $backup (${#existing[@]} files, mode 0600)"
+    else
+      echo "No existing managed files to back up."
+    fi
+
+    # Record managed files present in the source but absent from the target
+    # before this upgrade; the copy loop marks each of them as created so a
+    # rollback can delete it again.
+    local _nf
+    for _nf in "${UPGRADE_MANAGED_FILES[@]}"; do
+      if [ -f "$src/$_nf" ] && [ ! -e "$target/$_nf" ]; then
+        NEW_UPGRADE_FILES+=("$_nf")
+      fi
+    done
+
+    # Incremental copy of upstream-managed files only (never --delete; never touch user state).
+    local copied=() skipped=() f mode s1 s2 rp_src rel_dir chk rp_chk
+    for f in "${UPGRADE_MANAGED_FILES[@]}"; do
+      if [ ! -f "$src/$f" ]; then
+        skipped+=("$f")
+        continue
+      fi
+      # Anti-symlink copy: refuse links on either side and require the real
+      # source path to stay inside the (already canonicalized) $src root.
+      if [ -L "$src/$f" ] || [ -L "$target/$f" ]; then
+        echo "ERROR: refusing symlinked managed file: $f" >&2
+        upgrade_rollback
+      fi
+      rp_src="$(realpath -- "$src/$f" 2>/dev/null || true)"
+      case "$rp_src" in
+        "$src"/*) ;;
+        *) echo "ERROR: source file escapes $src: $f" >&2; upgrade_rollback ;;
+      esac
+      # Intermediate-directory guard: every parent of the target path (from
+      # $target down) must be a real directory whose realpath stays strictly
+      # inside $target, so a symlinked intermediate dir cannot write through.
+      rel_dir="$(dirname -- "$f")"
+      while [ "$rel_dir" != "." ] && [ -n "$rel_dir" ]; do
+        chk="$target/$rel_dir"
+        if [ -L "$chk" ]; then
+          echo "ERROR: refusing symlinked intermediate directory for managed file: $rel_dir" >&2
+          upgrade_rollback
+        fi
+        if [ -e "$chk" ] && [ ! -d "$chk" ]; then
+          echo "ERROR: intermediate path for managed file is not a directory: $rel_dir" >&2
+          upgrade_rollback
+        fi
+        rp_chk="$(realpath -m -- "$chk" 2>/dev/null || true)"
+        case "$rp_chk" in
+          "$target"/*) ;;
+          *) echo "ERROR: intermediate directory escapes $target: $rel_dir" >&2; upgrade_rollback ;;
+        esac
+        rel_dir="$(dirname -- "$rel_dir")"
+      done
+      # Record newly created managed files before copying so a mid-copy
+      # failure can remove them again (atomic managed-set rollback).
+      if [[ " ${NEW_UPGRADE_FILES[*]-} " == *" $f "* ]]; then
+        CREATED_UPGRADE_FILES+=("$f")
+      fi
+      mkdir -p "$target/$(dirname -- "$f")" || { echo "ERROR: failed to create directory for $f" >&2; upgrade_rollback; }
+      cp --remove-destination --no-dereference "$src/$f" "$target/$f" || { echo "ERROR: failed to copy $f" >&2; upgrade_rollback; }
+      mode=$(stat -c '%a' "$src/$f" 2>/dev/null || echo 644)
+      chmod "$mode" "$target/$f" 2>/dev/null || true
+      copied+=("$f")
+    done
+
+    # Byte-level verification of every copied file.
+    for f in "${copied[@]}"; do
+      s1=$(sha256sum "$src/$f" | cut -d ' ' -f1)
+      s2=$(sha256sum "$target/$f" | cut -d ' ' -f1)
+      if [ "$s1" != "$s2" ]; then
+        echo "ERROR: SHA-256 mismatch after copy: $f" >&2
+        upgrade_rollback
+      fi
+    done
+    echo "Upgrade complete: ${#copied[@]} managed files updated in $target (v${old_ver} -> v${new_ver}); all SHA-256 verified."
+    if [ "${#skipped[@]}" -gt 0 ]; then
+      echo "Note: not present in source, left untouched: ${skipped[*]}"
+    fi
+
+    # Smooth restart of active services unless --no-restart. Only units whose
+    # WorkingDirectory / KESTREL_HOME match the canonicalized $target are
+    # restarted, so upgrading some other directory never touches production.
+    if [ "$UPGRADE_NO_RESTART" -eq 0 ] && command -v systemctl >/dev/null 2>&1; then
+      local scope_flags=() unit wd envline ok tok
+      if [ "$INSTALL_SYSTEMD_USER" -eq 1 ]; then
+        scope_flags=(--user)
+      elif systemctl --user is-active --quiet kestrel-keepalive.service 2>/dev/null \
+        || systemctl --user is-active --quiet kestrel-bot.service 2>/dev/null; then
+        scope_flags=(--user)
+      fi
+      for unit in kestrel-keepalive.service kestrel-bot.service; do
+        if ! systemctl "${scope_flags[@]}" is-active --quiet "$unit" 2>/dev/null; then
+          continue
+        fi
+        ok=0
+        wd=$(systemctl "${scope_flags[@]}" show "$unit" --property=WorkingDirectory --value 2>/dev/null || true)
+        envline=$(systemctl "${scope_flags[@]}" show "$unit" --property=Environment --value 2>/dev/null || true)
+        [ "$wd" = "$target" ] && ok=1
+        # Exact-token match only: a bare substring match would wrongly restart
+        # when the unit carries KESTREL_HOME=/opt/kestrel-prod (or a
+        # NOTKESTREL_HOME=/opt/kestrel token) for a different install.
+        for tok in $envline; do
+          if [ "$tok" = "KESTREL_HOME=$target" ] || [ "$tok" = "\"KESTREL_HOME=$target\"" ]; then
+            ok=1
+            break
+          fi
+        done
+        if [ "$ok" -ne 1 ]; then
+          echo "Skipping restart of $unit: its WorkingDirectory/KESTREL_HOME does not match upgrade target $target."
+          continue
+        fi
+        echo "Restarting $unit ..."
+        systemctl "${scope_flags[@]}" restart "$unit" || { echo "ERROR: failed to restart $unit" >&2; exit 1; }
+        if systemctl "${scope_flags[@]}" is-active --quiet "$unit" 2>/dev/null; then
+          echo "$unit is active after restart."
+        else
+          echo "ERROR: $unit is not active after restart" >&2
+          exit 1
+        fi
+      done
+    else
+      echo "Service restart skipped (--no-restart or systemctl unavailable)."
+    fi
+  }
+
+  run_upgrade
+  exit 0
+fi
 
 EFF_UID="${KESTREL_ASSUME_UID:-$(id -u)}"
 EFF_USER="${KESTREL_ASSUME_USER:-$(id -un 2>/dev/null || true)}"

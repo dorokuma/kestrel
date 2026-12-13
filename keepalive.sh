@@ -61,6 +61,7 @@ if [ -f "$KA/bin/colab_keyring.py" ]; then
 else
   KA_BIN_DIR="$DEFAULT_KA/bin"
 fi
+export KESTREL_BIN_DIR="$KA_BIN_DIR"
 if [ -f "$KA/bin/mcp_lib.sh" ]; then
   # shellcheck disable=SC1091
   . "$KA/bin/mcp_lib.sh"
@@ -87,38 +88,20 @@ fi
 # --- machine registry: dynamic multi-slot pool from profiles.json["accounts"] ---
 load_base_machines(){
   if [ -f "$KA/profiles.json" ]; then
-    local dyn
+    local dyn rc errf
+    errf="$(mktemp /tmp/kestrel-lbm.XXXXXX 2>/dev/null)" || errf=""
     dyn=$(python3 -c '
 import hashlib, json, os, pathlib, re, sys
 p_path, ka = sys.argv[1], sys.argv[2]
 raw = json.loads(pathlib.Path(p_path).read_text(encoding="utf-8")) or {}
 accts = raw.get("accounts")
 id_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
-def norm_full(v, p="s-"):
-    s = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9-]+", "-", str(v or "").strip().lower())).strip("-")
-    if not s: return ""
-    if not ("a" <= s[0] <= "z"):
-        p = (p or "s-").strip().lower()
-        s = (p if p.endswith("-") else p + "-") + s
-    return s
-def norm_slot(v, p="s-"):
-    return norm_full(v, p)[:32].rstrip("-")
-def disambig_pf(raw_pf, pf_map):
-    full = norm_full(raw_pf) or "s-slot"
-    cand = full[:28].rstrip("-") or "s-slot"
-    if pf_map.get(cand) in (None, full):
-        pf_map[cand] = full
-        return cand
-    stem = full[:23].rstrip("-") or "s"
-    h = hashlib.sha1(full.encode("utf-8")).hexdigest()[:4]
-    cand = f"{stem}-{h}"
-    idx = 2
-    while cand in pf_map and pf_map[cand] != full:
-        hi = hashlib.sha1((full + ":" + str(idx)).encode("utf-8")).hexdigest()[:4]
-        cand = f"{stem}-{hi}"
-        idx += 1
-    pf_map[cand] = full
-    return cand
+_kbd = os.environ.get("KESTREL_BIN_DIR", "")
+for _d in (_kbd, os.path.join(os.path.dirname(os.path.abspath(sys.argv[1])), "bin")):
+    if _d and os.path.isfile(os.path.join(_d, "kestrel_common.py")):
+        sys.path.insert(0, _d)
+        break
+from kestrel_common import normalize_full_slot_stem as norm_full, normalize_slot_id as norm_slot, disambiguate_slot_prefix as disambig_pf
 if isinstance(accts, dict) and accts:
     out, pf_map = [], {}
     for a, c in accts.items():
@@ -140,7 +123,16 @@ if isinstance(accts, dict) and accts:
             if os.path.exists(os.path.join(ka, "want", leg_sl)) or os.path.exists(os.path.join(ka, "bound", leg_sl)):
                 out.append(leg_sl)
     if out: print(" ".join(out))
-' "$KA/profiles.json" "$KA" 2>/dev/null || true)
+' "$KA/profiles.json" "$KA" 2>"${errf:-/dev/null}") && rc=0 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      echo "ERROR: load_base_machines: profiles.json parse or kestrel_common import failed (rc=$rc); refusing to run with an empty machine list" >&2
+      if [ -n "$errf" ] && [ -s "$errf" ]; then
+        sed 's/^/  /' "$errf" >&2
+      fi
+      if [ -n "$errf" ]; then rm -f "$errf"; fi
+      return 1
+    fi
+    if [ -n "$errf" ]; then rm -f "$errf"; fi
     if [ -n "$dyn" ]; then
       echo "$dyn"
       return 0
@@ -148,7 +140,10 @@ if isinstance(accts, dict) and accts:
   fi
   echo ""
 }
-BASE_MACHINES="$(load_base_machines)"
+if ! BASE_MACHINES="$(load_base_machines)"; then
+  echo "ERROR: machine registry load failed; aborting keepalive instead of idling with an empty machine list" >&2
+  exit 1
+fi
 MACHINES="$BASE_MACHINES"
 fallback_valid_acct_token(){
   local _cand_a
@@ -162,42 +157,24 @@ fallback_valid_acct_token(){
 }
 
 acct_of(){
-  local s="$1" st_a="" task_a="" res=""
+  local s="$1" st_a="" task_a="" res="" rc errf
   [ -f "$KA/state/$s/account" ] && st_a=$(tr -d '[:space:]' < "$KA/state/$s/account" 2>/dev/null || true)
   if [ -f "$KA/state/tasks/$s.json" ]; then
     task_a=$(python3 -c 'import json,pathlib,sys; print(str((json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}).get("account") or "").strip())' "$KA/state/tasks/$s.json" 2>/dev/null || true)
   fi
   if [ -f "$KA/profiles.json" ]; then
+    errf="$(mktemp /tmp/kestrel-acct.XXXXXX 2>/dev/null)" || errf=""
     res=$(python3 -c '
-import hashlib, json, pathlib, re, sys
+import hashlib, json, os, pathlib, re, sys
 raw = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}
 s, st_a, task_a = sys.argv[2], sys.argv[3], sys.argv[4]
 id_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
-def norm_full(v, p="s-"):
-    x = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9-]+", "-", str(v or "").strip().lower())).strip("-")
-    if not x: return ""
-    if not ("a" <= x[0] <= "z"):
-        p = (p or "s-").strip().lower()
-        x = (p if p.endswith("-") else p + "-") + x
-    return x
-def norm_slot(v, p="s-"):
-    return norm_full(v, p)[:32].rstrip("-")
-def disambig_pf(raw_pf, pf_map):
-    full = norm_full(raw_pf) or "s-slot"
-    cand = full[:28].rstrip("-") or "s-slot"
-    if pf_map.get(cand) in (None, full):
-        pf_map[cand] = full
-        return cand
-    stem = full[:23].rstrip("-") or "s"
-    h = hashlib.sha1(full.encode("utf-8")).hexdigest()[:4]
-    cand = f"{stem}-{h}"
-    idx = 2
-    while cand in pf_map and pf_map[cand] != full:
-        hi = hashlib.sha1((full + ":" + str(idx)).encode("utf-8")).hexdigest()[:4]
-        cand = f"{stem}-{hi}"
-        idx += 1
-    pf_map[cand] = full
-    return cand
+_kbd = os.environ.get("KESTREL_BIN_DIR", "")
+for _d in (_kbd, os.path.join(os.path.dirname(os.path.abspath(sys.argv[1])), "bin")):
+    if _d and os.path.isfile(os.path.join(_d, "kestrel_common.py")):
+        sys.path.insert(0, _d)
+        break
+from kestrel_common import normalize_full_slot_stem as norm_full, normalize_slot_id as norm_slot, disambiguate_slot_prefix as disambig_pf
 raw_ac = raw.get("accounts")
 accts = {str(k).strip(): v for k, v in raw_ac.items() if isinstance(v, dict) and ".." not in str(k) and id_re.match(str(k).strip())} if isinstance(raw_ac, dict) else {}
 if accts:
@@ -228,7 +205,16 @@ if accts:
         if explicit and ".." not in explicit and id_re.match(explicit):
             print(explicit); sys.exit(0)
     print("__EXPLICIT_NONE__")
-' "$KA/profiles.json" "$s" "$st_a" "$task_a" 2>/dev/null || true)
+' "$KA/profiles.json" "$s" "$st_a" "$task_a" 2>"${errf:-/dev/null}") && rc=0 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+      echo "ERROR: acct_of('$s'): profiles.json parse or kestrel_common import failed (rc=$rc); no silent empty account mapping" >&2
+      if [ -n "$errf" ] && [ -s "$errf" ]; then
+        sed 's/^/  /' "$errf" >&2
+      fi
+      if [ -n "$errf" ]; then rm -f "$errf"; fi
+      return 1
+    fi
+    if [ -n "$errf" ]; then rm -f "$errf"; fi
     if [ "$res" = "__EXPLICIT_NONE__" ]; then
       echo ""
       return 0
@@ -319,7 +305,11 @@ is_valid_slot_name(){
   [[ "$s" != *..* ]] && [[ "$s" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]]
 }
 discover_machines(){
-  declare -F load_base_machines >/dev/null 2>&1 && [ -f "$KA/profiles.json" ] && BASE_MACHINES="$(load_base_machines)"
+  if declare -F load_base_machines >/dev/null 2>&1 && [ -f "$KA/profiles.json" ]; then
+    if ! BASE_MACHINES="$(load_base_machines)"; then
+      log "machine registry reload failed; keeping previous machine list"
+    fi
+  fi
   local -A seen=()
   local list=() cand base
   for cand in $BASE_MACHINES; do
@@ -886,6 +876,27 @@ handle_auth(){
 
 clear_auth_state(){ rm -f "$M_AUTH_STATE"; }
 
+# Suffix for heartbeat logs when the account shares an unexpired 429 backoff
+# file ($KA/state/quota-backoff/<acct>.json): emits '; backoff=<N>s' or nothing.
+heartbeat_backoff_suffix(){
+  local acct="$1" bf until_s now_s rem
+  [ -n "$acct" ] || return 0
+  bf="$KA/state/quota-backoff/${acct}.json"
+  [ -f "$bf" ] || return 0
+  until_s=$(python3 -c '
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        print(int(float((json.load(f) or {}).get("until") or 0)))
+except Exception:
+    print(0)
+' "$bf" 2>/dev/null || echo 0)
+  now_s=$(date +%s)
+  rem=$(( ${until_s:-0} - now_s ))
+  [ "$rem" -gt 0 ] || return 0
+  printf '; backoff=%ds' "$rem"
+}
+
 note_unknown(){
   local now; now=$(date +%s)
   [ -z "${UNKNOWN_SINCE[$M]}" ] && UNKNOWN_SINCE[$M]=$now
@@ -1063,7 +1074,12 @@ while true; do
       FAILS[$M]=0
     fi
     prc=0
+    _ka_t0=$(date +%s.%N 2>/dev/null || true)
+    case "$_ka_t0" in *N*|'') _ka_t0=$(date +%s) ;; esac
     out=$(probe_exec) || prc=$?
+    _ka_t1=$(date +%s.%N 2>/dev/null || true)
+    case "$_ka_t1" in *N*|'') _ka_t1=$(date +%s) ;; esac
+    _ka_hb_elapsed=$(LC_ALL=C awk -v t0="$_ka_t0" -v t1="$_ka_t1" 'BEGIN{d=t1-t0; if(d<0)d=0; printf "%.1f", d}' 2>/dev/null || echo "0")
     if [ $prc -ne 0 ] && ! slot_binding_unchanged "$orig_bound"; then
       log "[$M] want cleared or bound runtime changed during probe; skipping failure handling"
       FAILS[$M]=0
@@ -1073,7 +1089,9 @@ while true; do
     if [ $prc -eq 0 ]; then
       FAILS[$M]=0; clear_auth_state; clear_exec_alert 1; GONE_STREAK[$M]=0; UNKNOWN_SINCE[$M]=""
       rm -f "$M_UNKNOWN_ALERT"
-      LAST_OK[$M]=$(date '+%F %T'); log "[$M] ok"
+      LAST_OK[$M]=$(date '+%F %T')
+      _ka_hb_bo=$(heartbeat_backoff_suffix "$M_ACCT")
+      log "[$M] ok (${_ka_hb_elapsed}s)${_ka_hb_bo}"
       irc=0
       verify_bound_identity "$orig_bound" || irc=$?
       if [ $irc -eq 4 ] || [ $irc -eq 5 ]; then
@@ -1089,12 +1107,12 @@ while true; do
     elif [ $prc -eq 2 ]; then
       FAILS[$M]=$((FAILS[$M]+1))
       _clean_err=$(sanitize_exec_err "$out")
-      log "[$M] exec transient (${FAILS[$M]}) (network/5xx/timeout): $_clean_err"
+      log "[$M] exec transient (${FAILS[$M]}) (network/5xx/timeout; ${_ka_hb_elapsed}s): $_clean_err"
       note_exec_failure "$_clean_err"
     else
       FAILS[$M]=$((FAILS[$M]+1))
       _clean_err=$(sanitize_exec_err "$out")
-      log "[$M] exec failed (${FAILS[$M]}): $_clean_err"
+      log "[$M] exec failed (${FAILS[$M]}; ${_ka_hb_elapsed}s): $_clean_err"
       sst=0
       runtime_listed "$orig_bound" >/dev/null || sst=$?
       if ! slot_binding_unchanged "$orig_bound"; then

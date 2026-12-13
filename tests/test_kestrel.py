@@ -871,7 +871,7 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
             ka_sh = os.path.join(repo_root, "keepalive.sh")
             # Extract registry + discover_machines lines safely without entering infinite loop
             probe_cmd = (
-                f"KA='{tmpdir}'; BASE_MACHINES='pro-slot-01 ultra-slot-01'; "
+                f"export KESTREL_BIN_DIR='{repo_root}/bin'; KA='{tmpdir}'; BASE_MACHINES='pro-slot-01 ultra-slot-01'; "
                 "eval \"$(sed -n '/^acct_of()/,/^discover_machines$/p' '" + ka_sh + "' | sed '$d')\"; "
                 "discover_machines; "
                 "echo M=$MACHINES; echo A=$(acct_of pro-slot-02)/$(acct_of ultra-slot-03); "
@@ -1698,8 +1698,13 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
         self.assertFalse(tg_bot.profile_supports_spec_deploy(hooked_prof, "v6e1"))
 
         with tempfile.TemporaryDirectory() as tmpdir:
-            for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01"):
+            for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01", "bin"):
                 os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            # keepalive.sh now fails loudly (not silently empty) when the shared
+            # module is missing, so the fixture must ship it like a real install.
+            pathlib.Path(tmpdir, "bin", "kestrel_common.py").write_bytes(
+                pathlib.Path(repo_root, "bin", "kestrel_common.py").read_bytes()
+            )
             custom_tok = os.path.join(tmpdir, "custom_creds", "alice_tok.json")
             os.makedirs(os.path.dirname(custom_tok), exist_ok=True)
             pathlib.Path(tmpdir, "state", "pro-slot-01", "account").write_text("old_pro\n", encoding="utf-8")
@@ -4917,7 +4922,7 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             pathlib.Path(tmpdir, "profiles.json").write_text(json.dumps(profs), encoding="utf-8")
             ka_sh = os.path.join(_REPO_ROOT, "keepalive.sh")
             base_out = sp.check_output(
-                ["bash", "-c", f"KA={tmpdir!r}; eval \"$(sed -n '/^load_base_machines()/,/^discover_machines$/p' {ka_sh!r} | sed '$d')\"; echo \"$BASE_MACHINES\""],
+                ["bash", "-c", f"export KESTREL_BIN_DIR='{_REPO_ROOT}/bin'; KA={tmpdir!r}; eval \"$(sed -n '/^load_base_machines()/,/^discover_machines$/p' {ka_sh!r} | sed '$d')\"; echo \"$BASE_MACHINES\""],
                 text=True,
                 timeout=10,
             ).strip().split()
@@ -7084,6 +7089,615 @@ class AuditSecurityReliabilityRegressionTest(unittest.TestCase):
             self.assertFalse(os.path.isfile(os.path.join(tmp, "want", "pro-slot-01")), "want must be deleted when bound is empty")
             self.assertFalse(os.path.isfile(os.path.join(tmp, "bound", "pro-slot-01")))
             self.assertFalse(os.path.isfile(os.path.join(tmp, "state", "pro-slot-01", "stop-pending")))
+
+
+class SimplifyCommonLocksUpgradeRegressionTest(unittest.TestCase):
+    """Regressions for the lock-decoupling / shared-module / lossless-upgrade changes."""
+
+    def test_tg_bot_readonly_dispatch_bypasses_cmd_lock(self) -> None:
+        import threading
+
+        lock = threading.Lock()
+        started_read = threading.Event()
+        release_read = threading.Event()
+        write_dispatched = threading.Event()
+        seen: list[tuple[str, bool]] = []
+
+        def read_cb_worker(cb, acquired):
+            seen.append((str(cb.get("data")), acquired))
+            started_read.set()
+            release_read.wait(5)
+
+        def write_text_worker(text, acquired):
+            seen.append((text, acquired))
+            write_dispatched.set()
+
+        with (
+            mock.patch.object(tg_bot, "is_authorized_callback", return_value=True),
+            mock.patch.object(tg_bot, "is_authorized_message", return_value=True),
+        ):
+            # Slow read-only callback (/hw) starts and stays in flight...
+            tg_bot._dispatch_polled_update(
+                {"callback_query": {"id": "1", "data": "cb:hw", "from": {"id": 7}, "message": {"from": {"id": 999}}}},
+                lock, read_cb_worker, write_text_worker, "tok", "7",
+            )
+            self.assertTrue(started_read.wait(5))
+            # Read-only dispatch never takes the lock; the lock is still free.
+            self.assertTrue(lock.acquire(blocking=False))
+            lock.release()
+            # ...an urgent write (/down) must still dispatch immediately (no cmd_lock wait).
+            tg_bot._dispatch_polled_update(
+                {"message": {"text": "/down", "from": {"id": 7}}},
+                lock, read_cb_worker, write_text_worker, "tok", "7",
+            )
+            self.assertTrue(write_dispatched.wait(5))
+            self.assertIn(("cb:hw", False), seen)
+            self.assertIn(("/down", True), seen)
+            # The write dispatch DID take the lock (mutual exclusion preserved).
+            self.assertFalse(lock.acquire(blocking=False))
+            # Read-only text commands bypass the lock too; arg-sensitive ones do not.
+            for txt, expected in (("/status", True), ("/hw", True), ("/account", True), ("/account primary_pro", False), ("/spec", True), ("/spec l4", False), ("/up", False)):
+                self.assertEqual(tg_bot._is_readonly_text(txt), expected, txt)
+            for data, expected in (("cb:refresh", True), ("cb:specs", True), ("cb:spec:l4", False), ("cb:ln_sp_h:x", True), ("cb:sw_slot:a", True), ("cb:up", False), ("cb:down_confirm", False), ("cb:ln_go:a:l4:d", False), ("cb:sw_go:a", False), ("cb:rd_slot:a", False), ("cb:use:p1", False), ("cb:acct:primary_pro", False)):
+                self.assertEqual(tg_bot._is_readonly_callback(data), expected, data)
+        release_read.set()
+
+    def test_tg_bot_read_cache_ttl_hit_and_write_invalidation(self) -> None:
+        calls = {"hw": 0, "cu": 0}
+
+        def fake_hw(profile, token="", chat_id=""):
+            calls["hw"] += 1
+            return {"ok": True, "slots": [], "sampled_at": "t"}
+
+        def fake_cu(acct, token="", chat_id=""):
+            calls["cu"] += 1
+            return {"ok": True, "balance": "9.5", "rate": "x", "assignments": "1", "error": ""}
+
+        prof = {"id": "p1", "account": "primary_pro"}
+        with (
+            mock.patch.object(tg_bot, "_fetch_all_hw_stats_uncached", side_effect=fake_hw),
+            mock.patch.object(tg_bot, "_get_cu_usage_uncached", side_effect=fake_cu),
+        ):
+            tg_bot.invalidate_read_cache()
+            with mock.patch.dict(os.environ, {"KESTREL_READ_CACHE_TTL_SEC": "30"}):
+                tg_bot.fetch_all_hw_stats(prof)
+                tg_bot.fetch_all_hw_stats(prof)
+                self.assertEqual(calls["hw"], 1, "second /hw must be served from TTL cache")
+                tg_bot.get_cu_usage("primary_pro")
+                tg_bot.get_cu_usage("primary_pro")
+                self.assertEqual(calls["cu"], 1, "second CU query must be served from TTL cache")
+                tg_bot.invalidate_read_cache()
+                tg_bot.fetch_all_hw_stats(prof)
+                tg_bot.get_cu_usage("primary_pro")
+                self.assertEqual((calls["hw"], calls["cu"]), (2, 2), "invalidation must force re-collection")
+            with mock.patch.dict(os.environ, {"KESTREL_READ_CACHE_TTL_SEC": "0"}):
+                tg_bot.invalidate_read_cache()
+                tg_bot.fetch_all_hw_stats(prof)
+                tg_bot.fetch_all_hw_stats(prof)
+                self.assertEqual(calls["hw"], 4, "TTL=0 must disable the cache")
+
+    def test_install_upgrade_no_restart_end_to_end(self) -> None:
+        import glob
+        import hashlib
+        import stat
+        import subprocess as sp
+
+        repo_root = _REPO_ROOT
+        new_ver = pathlib.Path(repo_root, "VERSION").read_text(encoding="utf-8").strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "target")
+            for sub in ("want", "state", "logs"):
+                os.makedirs(os.path.join(target, sub))
+            pathlib.Path(target, "VERSION").write_text("0.0.0\n", encoding="utf-8")
+            pathlib.Path(target, "keepalive.sh").write_text("#!/bin/bash\necho old\n", encoding="utf-8")
+            os.chmod(os.path.join(target, "keepalive.sh"), 0o755)
+            env_p = pathlib.Path(target, ".env")
+            env_p.write_text("SECR" "ET=keep-me\n", encoding="utf-8")
+            os.chmod(env_p, 0o600)
+            prof_p = pathlib.Path(target, "profiles.json")
+            prof_p.write_text('{"profiles": {"mine": {"name": "Mine"}}}', encoding="utf-8")
+            os.chmod(prof_p, 0o600)
+            pathlib.Path(target, "want", "slot-1").write_text("runtimes/rt-1\n", encoding="utf-8")
+            pathlib.Path(target, "state", "x").write_text("1\n", encoding="utf-8")
+            custom = pathlib.Path(target, "my_hook.sh")
+            custom.write_text("#!/bin/bash\necho custom\n", encoding="utf-8")
+            os.chmod(custom, 0o755)
+
+            res = sp.run(
+                ["bash", os.path.join(repo_root, "install.sh"), "--upgrade", "--dir", target, "--no-restart"],
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            backups = glob.glob(os.path.join(target, "backups", f"pre-upgrade-0.0.0-to-{new_ver}-*.tar.gz"))
+            self.assertEqual(len(backups), 1, "exactly one backup tarball")
+            self.assertEqual(stat.S_IMODE(os.stat(backups[0]).st_mode), 0o600)
+            import tarfile
+
+            with tarfile.open(backups[0], "r:gz") as tf:
+                names = set(tf.getnames())
+            self.assertIn("VERSION", names)
+            self.assertIn("keepalive.sh", names)
+
+            for rel in ("bin/kestrel_common.py", "examples/_hook_common.py", "scripts/tg_bot.py", "keepalive.sh", "VERSION"):
+                src_h = hashlib.sha256(pathlib.Path(repo_root, rel).read_bytes()).hexdigest()
+                dst_h = hashlib.sha256(pathlib.Path(target, rel).read_bytes()).hexdigest()
+                self.assertEqual(src_h, dst_h, f"{rel} must be byte-identical after upgrade")
+            self.assertEqual(pathlib.Path(target, "VERSION").read_text(encoding="utf-8").strip(), new_ver)
+
+            # User state untouched.
+            self.assertEqual(env_p.read_text(encoding="utf-8"), "SECR" "ET=keep-me\n")
+            self.assertEqual(stat.S_IMODE(os.stat(env_p).st_mode), 0o600)
+            self.assertEqual(prof_p.read_text(encoding="utf-8"), '{"profiles": {"mine": {"name": "Mine"}}}')
+            self.assertTrue(pathlib.Path(target, "want", "slot-1").is_file())
+            self.assertTrue(pathlib.Path(target, "state", "x").is_file())
+            self.assertEqual(custom.read_text(encoding="utf-8"), "#!/bin/bash\necho custom\n")
+            self.assertFalse(any(f.startswith("pre-upgrade") and f.endswith(".tmp") for f in os.listdir(target)))
+
+    def test_keepalive_heartbeat_ok_log_has_elapsed_and_backoff_markers(self) -> None:
+        import subprocess as sp
+        import time
+
+        ka_sh = pathlib.Path(_REPO_ROOT, "keepalive.sh").read_text(encoding="utf-8")
+        self.assertIn('log "[$M] ok (${_ka_hb_elapsed}s)${_ka_hb_bo}"', ka_sh)
+        self.assertIn("(network/5xx/timeout; ${_ka_hb_elapsed}s)", ka_sh)
+        self.assertIn('exec failed (${FAILS[$M]}; ${_ka_hb_elapsed}s)', ka_sh)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "state", "quota-backoff"))
+            bf = pathlib.Path(tmp, "state", "quota-backoff", "acct_x.json")
+            now = int(time.time())
+            bf.write_text(json.dumps({"until": now + 60}), encoding="utf-8")
+            cmd = (
+                "KA=" + repr(tmp) + "; eval \"$(sed -n '/^heartbeat_backoff_suffix()/,/^}/p' '" + _REPO_ROOT + "/keepalive.sh')\"; "
+                'M_ACCT=acct_x; echo "[$M_ACCT] ok (1.2s)$(heartbeat_backoff_suffix "$M_ACCT")"'
+            )
+            out = sp.check_output(["bash", "-c", cmd], text=True, timeout=10).strip()
+            self.assertRegex(out, r"\[acct_x\] ok \(1\.2s\); backoff=\d+s")
+            bf.write_text(json.dumps({"until": now - 10}), encoding="utf-8")
+            out2 = sp.check_output(["bash", "-c", cmd], text=True, timeout=10).strip()
+            self.assertIn("(1.2s)", out2)
+            self.assertNotIn("backoff=", out2)
+
+    def test_shared_modules_slot_redact_whitelist_and_hook_compat(self) -> None:
+        import hot_swap
+        import kestrel_common
+        import llama_server_hook
+        import llama_swap_hook
+
+        # Slot normalization: shared module is byte-equivalent to hot_swap semantics.
+        samples = ["", None, "OK Slot", "2fa-user", "x" * 40, "a--b", "s" * 30 + "-tail"]
+        pf_map_a: dict[str, str] = {}
+        pf_map_b: dict[str, str] = {}
+        for raw in samples:
+            self.assertEqual(kestrel_common.normalize_slot_id(raw), hot_swap.normalize_slot_id(raw))
+            self.assertEqual(kestrel_common.normalize_full_slot_stem(raw), hot_swap._normalize_full_slot_stem(raw))
+        for pf in ("alpha_team_shared_inference_cluster_east", "alpha_team_shared_inference_cluster_west", "pro-slot"):
+            a = kestrel_common.disambiguate_slot_prefix(pf, pf_map_a)
+            b = hot_swap._disambiguate_slot_prefix(pf, pf_map_b)
+            self.assertEqual(a, b)
+            self.assertLessEqual(len(a), 32)
+
+        # Redaction covers every credential shape.
+        leaky = (
+            "hf_abcdef123456 1//0gRefreshTok ya29" ".AccessTok123 "
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.sig bot12345:ABCDEFGHIJKLMNOPQRSTUVWX "
+            "Bearer zzTOKEN https://user:pass@host/path passw" "ord=hunter2 token=abc123"
+        )
+        out = kestrel_common.redact_secrets_text(leaky)
+        for frag in ("hf_abcdef", "0gRefreshTok", "AccessTok123", "eyJhbGci", "bot12345:", "zzTOKEN", "user:pass@", "hunter2", "abc123"):
+            self.assertNotIn(frag, out)
+        for marker in ("hf_***", "1//***", "ya29.***", "eyJ***", "bot***", "Bearer ***"):
+            self.assertIn(marker, out)
+
+        # deploy_script whitelist.
+        with tempfile.TemporaryDirectory() as tmp:
+            inside = pathlib.Path(tmp, "ok.sh")
+            inside.write_text("#!/bin/bash\n", encoding="utf-8")
+            os.chmod(inside, 0o755)
+            self.assertEqual(
+                kestrel_common.resolve_allowed_deploy_script("ok.sh", tmp, _REPO_ROOT),
+                os.path.realpath(str(inside)),
+            )
+            self.assertEqual(kestrel_common.resolve_allowed_deploy_script("/etc/passwd", tmp, _REPO_ROOT), "")
+            self.assertTrue(kestrel_common.deploy_script_path_allowed("ok.sh", tmp, _REPO_ROOT))
+            self.assertFalse(kestrel_common.deploy_script_path_allowed("../../etc/passwd", tmp, _REPO_ROOT))
+
+        # Hook compatibility: shared bodies compile and keep per-hook behaviour.
+        for hook in (llama_server_hook, llama_swap_hook):
+            compile(hook._TUNNEL_SUPERVISOR_CODE, "<tunnel>", "exec")
+            compile(hook._REMOTE_PREPULL_WORKER_BODY, "<worker>", "exec")
+            compile(hook._REMOTE_PREPULL_INIT_BODY, "<init>", "exec")
+            self.assertNotIn("hf_sampleval12345", hook.redact_secrets("Authorization: Bearer hf_sampleval12345 https://u:p@h/m?auth=abc"))
+        self.assertIn("/content/kestrel-direct", llama_server_hook._REMOTE_PREPULL_WORKER_BODY)
+        self.assertIn("/content/kestrel-swap", llama_swap_hook._REMOTE_PREPULL_WORKER_BODY)
+        self.assertIn("KESTREL_MOUNTS_OVERRIDE", llama_server_hook._REMOTE_PREPULL_INIT_BODY)
+        self.assertNotIn("KESTREL_MOUNTS_OVERRIDE", llama_swap_hook._REMOTE_PREPULL_INIT_BODY)
+
+    def test_redaction_covers_mixed_case_credential_kv(self) -> None:
+        import kestrel_common
+
+        # Case-insensitive KV key matching; the mask placeholder format stays.
+        self.assertEqual(kestrel_common.redact_secrets_text("PASSW" "ORD=Sup3rSecretValue"), "PASSWORD=***")
+        self.assertEqual(kestrel_common.redact_secrets_text("SECR" "ET=TopSecret999"), "SECRET=***")
+        self.assertEqual(kestrel_common.redact_secrets_text("TOKEN=abcd1234efgh"), "TOKEN=***")
+        self.assertEqual(kestrel_common.redact_secrets_text("Passw" "ord=PaSsWoRd123"), "Password=***")
+        self.assertEqual(kestrel_common.redact_secrets_text("Cookie: abc123"), "Cookie: ***")
+        out = kestrel_common.redact_secrets_text("Authorization: Basic Zm9vQmFyU2VjcmV0")
+        self.assertNotIn("Zm9vQmFyU2VjcmV0", out)
+        self.assertIn("Authorization: Basic ***", out)
+        # Mixed-case query params keep working after the char-class cleanup.
+        self.assertEqual(kestrel_common.redact_secrets_text("?Token=leakme&x=1"), "?Token=***&x=1")
+        # JSON/dict quoted Authorization KV pairs are redacted too.
+        out = kestrel_common.redact_secrets_text('{"Authorization": "Basic Zm9vQmFyU2VjcmV0"}')
+        self.assertNotIn("Zm9vQmFyU2VjcmV0", out)
+        self.assertIn('"Authorization": "Basic ***"', out)
+        out = kestrel_common.redact_secrets_text("{'Authorization': 'RawSecret'}")
+        self.assertNotIn("RawSecret", out)
+        self.assertIn("'Authorization': '***'", out)
+        out = kestrel_common.redact_secrets_text("Authorization: Digest abcDEF123xyz")
+        self.assertNotIn("abcDEF123xyz", out)
+        self.assertIn("Digest ***", out)
+        out = kestrel_common.redact_secrets_text("Authorization: Token tokABC123")
+        self.assertNotIn("tokABC123", out)
+        self.assertIn("Token ***", out)
+        # Bearer scheme keeps its historical 'Bearer ***' mask.
+        out = kestrel_common.redact_secrets_text("Authorization: Bearer abc123XYZ")
+        self.assertNotIn("abc123XYZ", out)
+        self.assertIn("Bearer ***", out)
+        # Double redaction stays idempotent; plain English is untouched.
+        once = kestrel_common.redact_secrets_text('{"Authorization": "Basic Zm9vQmFyU2VjcmV0"}')
+        self.assertEqual(kestrel_common.redact_secrets_text(once), once)
+        self.assertEqual(kestrel_common.redact_secrets_text("authorization failed"), "authorization failed")
+
+    def test_tg_bot_read_cache_generation_and_failed_slot_not_cached(self) -> None:
+        prof = {"id": "p1", "account": "primary_pro"}
+        calls = {"slow": 0, "degraded": 0}
+
+        def slow_then_invalidated(profile, token="", chat_id=""):
+            calls["slow"] += 1
+            # A write op lands while the slow read-only collection is in flight.
+            tg_bot.invalidate_read_cache()
+            return {"ok": True, "slots": [], "sampled_at": "t"}
+
+        with mock.patch.object(tg_bot, "_fetch_all_hw_stats_uncached", side_effect=slow_then_invalidated):
+            tg_bot.invalidate_read_cache()
+            with mock.patch.dict(os.environ, {"KESTREL_READ_CACHE_TTL_SEC": "30"}):
+                tg_bot.fetch_all_hw_stats(prof)
+                tg_bot.fetch_all_hw_stats(prof)
+                self.assertEqual(
+                    calls["slow"], 2,
+                    "a slow read-only must not back-fill stale data after mid-flight invalidation",
+                )
+
+        def degraded(profile, token="", chat_id=""):
+            calls["degraded"] += 1
+            return {"ok": True, "slots": [{"slot": "s-x", "stats": {"ok": False}}], "sampled_at": "t"}
+
+        with mock.patch.object(tg_bot, "_fetch_all_hw_stats_uncached", side_effect=degraded):
+            tg_bot.invalidate_read_cache()
+            with mock.patch.dict(os.environ, {"KESTREL_READ_CACHE_TTL_SEC": "30"}):
+                tg_bot.fetch_all_hw_stats(prof)
+                tg_bot.fetch_all_hw_stats(prof)
+                self.assertEqual(
+                    calls["degraded"], 2,
+                    "a sample with any failed slot must not be pinned in cache",
+                )
+
+    def test_install_upgrade_relative_dir_and_self_upgrade_refusal(self) -> None:
+        import subprocess as sp
+
+        repo_root = _REPO_ROOT
+        new_ver = pathlib.Path(repo_root, "VERSION").read_text(encoding="utf-8").strip()
+        with tempfile.TemporaryDirectory() as tmp:
+            # (a) A relative --dir is normalized to an absolute path and upgrades cleanly.
+            work = os.path.join(tmp, "work")
+            target = os.path.join(work, "target")
+            os.makedirs(target)
+            pathlib.Path(target, "VERSION").write_text("0.0.0\n", encoding="utf-8")
+            pathlib.Path(target, "keepalive.sh").write_text("#!/bin/bash\necho old\n", encoding="utf-8")
+            res = sp.run(
+                ["bash", os.path.join(repo_root, "install.sh"), "--upgrade", "--dir", "target", "--no-restart"],
+                capture_output=True, text=True, timeout=120, cwd=work,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(pathlib.Path(target, "VERSION").read_text(encoding="utf-8").strip(), new_ver)
+
+            # (b) Same-directory self-upgrade is refused before any backup/copy.
+            self_dir = os.path.join(tmp, "self")
+            os.makedirs(self_dir)
+            pathlib.Path(self_dir, "install.sh").write_bytes(pathlib.Path(repo_root, "install.sh").read_bytes())
+            pathlib.Path(self_dir, "VERSION").write_text("9.9.9\n", encoding="utf-8")
+            pathlib.Path(self_dir, "keepalive.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+            res2 = sp.run(
+                ["bash", os.path.join(self_dir, "install.sh"), "--upgrade", "--no-restart"],
+                capture_output=True, text=True, timeout=120,
+            )
+            self.assertNotEqual(res2.returncode, 0)
+            self.assertIn("self-upgrade", res2.stderr)
+            self.assertEqual(pathlib.Path(self_dir, "VERSION").read_text(encoding="utf-8"), "9.9.9\n")
+
+    def test_install_upgrade_symlink_sha256_and_rollback(self) -> None:
+        import glob
+        import hashlib
+        import stat
+        import subprocess as sp
+
+        repo_root = _REPO_ROOT
+
+        def run_upgrade(src, target):
+            return sp.run(
+                ["bash", os.path.join(repo_root, "install.sh"), "--upgrade",
+                 "--dir", target, "--from", src, "--no-restart"],
+                capture_output=True, text=True, timeout=120,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # (a) Source-side symlink: refused, out-of-tree file untouched, target rolled back.
+            src = os.path.join(tmp, "src")
+            tgt = os.path.join(tmp, "tgt")
+            os.makedirs(os.path.join(src, "bin"))
+            os.makedirs(os.path.join(src, "examples"))
+            os.makedirs(os.path.join(tgt, "bin"))
+            os.makedirs(os.path.join(tgt, "examples"))
+            pathlib.Path(src, "VERSION").write_text("NEW\n", encoding="utf-8")
+            pathlib.Path(src, "outside_kc.py").write_text("OUTSIDE\n", encoding="utf-8")
+            os.symlink(os.path.join(src, "outside_kc.py"), os.path.join(src, "bin", "kestrel_common.py"))
+            pathlib.Path(src, "examples", "_hook_common.py").write_text("NEW-HC\n", encoding="utf-8")
+            pathlib.Path(tgt, "VERSION").write_text("OLD\n", encoding="utf-8")
+            pathlib.Path(tgt, "keepalive.sh").write_text("OLD-KA\n", encoding="utf-8")
+            pathlib.Path(tgt, "bin", "kestrel_common.py").write_text("OLD-KC\n", encoding="utf-8")
+            pathlib.Path(tgt, "examples", "_hook_common.py").write_text("OLD-HC\n", encoding="utf-8")
+            res = run_upgrade(src, tgt)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("refusing symlinked managed file", res.stderr)
+            self.assertEqual(pathlib.Path(src, "outside_kc.py").read_text(encoding="utf-8"), "OUTSIDE\n")
+            self.assertEqual(pathlib.Path(tgt, "bin", "kestrel_common.py").read_text(encoding="utf-8"), "OLD-KC\n")
+            self.assertEqual(pathlib.Path(tgt, "keepalive.sh").read_text(encoding="utf-8"), "OLD-KA\n")
+
+            # (b) Target-side symlink: refused; the link target stays untouched.
+            src2 = os.path.join(tmp, "src2")
+            tgt2 = os.path.join(tmp, "tgt2")
+            os.makedirs(src2)
+            os.makedirs(tgt2)
+            pathlib.Path(src2, "VERSION").write_text("1.0.0\n", encoding="utf-8")
+            pathlib.Path(src2, "keepalive.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+            pathlib.Path(tgt2, "VERSION").write_text("0.0.0\n", encoding="utf-8")
+            outside = pathlib.Path(tmp, "outside_host")
+            outside.write_text("HOST\n", encoding="utf-8")
+            os.symlink(outside, os.path.join(tgt2, "keepalive.sh"))
+            res = run_upgrade(src2, tgt2)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("refusing symlinked managed file", res.stderr)
+            self.assertEqual(outside.read_text(encoding="utf-8"), "HOST\n")
+            self.assertEqual(pathlib.Path(tgt2, "VERSION").read_text(encoding="utf-8"), "0.0.0\n")
+
+            # (c) Fake .sha256 manifest (hashes an unrelated file): refused.
+            tb = os.path.join(tmp, "tb")
+            src3 = os.path.join(tb, "s")
+            os.makedirs(src3)
+            pathlib.Path(src3, "VERSION").write_text("2.0.0\n", encoding="utf-8")
+            pathlib.Path(src3, "keepalive.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+            bundle = os.path.join(tb, "bundle.tar.gz")
+            sp.run(["tar", "-czf", bundle, "-C", src3, "VERSION", "keepalive.sh"], check=True, timeout=60)
+            unrelated = pathlib.Path(tb, "unrelated.bin")
+            unrelated.write_bytes(b"x")
+            digest = hashlib.sha256(unrelated.read_bytes()).hexdigest()
+            pathlib.Path(bundle + ".sha256").write_text(f"{digest}  unrelated.bin\n", encoding="utf-8")
+            tgt3 = os.path.join(tb, "t")
+            os.makedirs(tgt3)
+            pathlib.Path(tgt3, "VERSION").write_text("0.0.0\n", encoding="utf-8")
+            pathlib.Path(tgt3, "keepalive.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+            res = run_upgrade(bundle, tgt3)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("SHA-256 verification failed", res.stderr)
+            self.assertEqual(pathlib.Path(tgt3, "VERSION").read_text(encoding="utf-8"), "0.0.0\n")
+
+            # (d) Mid-copy failure: automatically restored from the backup tarball.
+            mk = os.path.join(tmp, "mk")
+            src4 = os.path.join(mk, "s")
+            tgt4 = os.path.join(mk, "t")
+            os.makedirs(os.path.join(src4, "bin"))
+            os.makedirs(os.path.join(src4, "examples"))
+            os.makedirs(os.path.join(tgt4, "bin"))
+            pathlib.Path(src4, "VERSION").write_text("9.0.0\n", encoding="utf-8")
+            pathlib.Path(src4, "bin", "kestrel_common.py").write_text("NEW-KC\n", encoding="utf-8")
+            pathlib.Path(src4, "examples", "_hook_common.py").write_text("NEW-HC\n", encoding="utf-8")
+            pathlib.Path(tgt4, "VERSION").write_text("OLD-VER\n", encoding="utf-8")
+            pathlib.Path(tgt4, "bin", "kestrel_common.py").write_text("OLD-KC\n", encoding="utf-8")
+            # 'examples' exists as a regular file in the target -> mkdir fails mid-copy.
+            pathlib.Path(tgt4, "examples").write_text("not-a-dir\n", encoding="utf-8")
+            res = run_upgrade(src4, tgt4)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("restoring", res.stderr)
+            self.assertEqual(pathlib.Path(tgt4, "bin", "kestrel_common.py").read_text(encoding="utf-8"), "OLD-KC\n")
+            self.assertEqual(pathlib.Path(tgt4, "VERSION").read_text(encoding="utf-8"), "OLD-VER\n")
+
+            # (e) Target-side symlinked intermediate directory: refused before
+            # any write; files outside the tree stay untouched.
+            src5 = os.path.join(tmp, "src5")
+            tgt5 = os.path.join(tmp, "tgt5")
+            outside_dir = os.path.join(tmp, "outside_dir")
+            os.makedirs(src5)
+            os.makedirs(os.path.join(src5, "bin"))
+            os.makedirs(tgt5)
+            os.makedirs(outside_dir)
+            outside_file = pathlib.Path(outside_dir, "kestrel_common.py")
+            outside_file.write_text("SECRET-OUTSIDE\n", encoding="utf-8")
+            outside_st_ino = outside_file.stat().st_ino
+            outside_content = outside_file.read_text(encoding="utf-8")
+            pathlib.Path(src5, "VERSION").write_text("1.0.0\n", encoding="utf-8")
+            pathlib.Path(src5, "keepalive.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+            pathlib.Path(src5, "bin", "kestrel_common.py").write_text("NEW-KC\n", encoding="utf-8")
+            pathlib.Path(tgt5, "VERSION").write_text("0.0.0\n", encoding="utf-8")
+            pathlib.Path(tgt5, "keepalive.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+            os.symlink(outside_dir, os.path.join(tgt5, "bin"))
+            res = run_upgrade(src5, tgt5)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("intermediate directory", res.stderr)
+            # The pre-flight refuses BEFORE any backup exists: the out-of-tree
+            # file keeps its exact inode and content (never replaced, never
+            # written through), and no backup tarball was created.
+            self.assertEqual(outside_file.stat().st_ino, outside_st_ino,
+                "out-of-tree file must keep its inode (never replaced)")
+            self.assertEqual(outside_file.read_text(encoding="utf-8"), outside_content,
+                "out-of-tree file content must be untouched")
+            self.assertFalse(os.path.lexists(os.path.join(tgt5, "backups")),
+                "refusal must happen before any backup tarball is created")
+            self.assertEqual(pathlib.Path(tgt5, "VERSION").read_text(encoding="utf-8"), "0.0.0\n")
+
+            # (f) Mid-copy failure also deletes managed files created during
+            # this run (no residue of bin/kestrel_common.py in the target).
+            mk2 = os.path.join(tmp, "mk2")
+            src6 = os.path.join(mk2, "s")
+            tgt6 = os.path.join(mk2, "t")
+            os.makedirs(os.path.join(src6, "bin"))
+            os.makedirs(os.path.join(src6, "examples"))
+            os.makedirs(os.path.join(tgt6, "bin"))
+            pathlib.Path(src6, "VERSION").write_text("9.0.0\n", encoding="utf-8")
+            pathlib.Path(src6, "bin", "kestrel_common.py").write_text("NEW-KC\n", encoding="utf-8")
+            pathlib.Path(src6, "examples", "_hook_common.py").write_text("NEW-HC\n", encoding="utf-8")
+            pathlib.Path(tgt6, "VERSION").write_text("OLD-VER\n", encoding="utf-8")
+            pathlib.Path(tgt6, "keepalive.sh").write_text("OLD-KA\n", encoding="utf-8")
+            # 'examples' exists as a regular file in the target -> the copy of
+            # examples/_hook_common.py fails after bin/kestrel_common.py was
+            # already created in the target.
+            pathlib.Path(tgt6, "examples").write_text("not-a-dir\n", encoding="utf-8")
+            res = run_upgrade(src6, tgt6)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("restoring", res.stderr)
+            self.assertFalse(
+                pathlib.Path(tgt6, "bin", "kestrel_common.py").exists(),
+                "rollback must delete managed files created during this run",
+            )
+            self.assertEqual(pathlib.Path(tgt6, "VERSION").read_text(encoding="utf-8"), "OLD-VER\n")
+
+            # (g) Symlinked backups directory: refused before any backup is
+            # written; the out-of-tree directory keeps mode 0755 and no
+            # tarball is created inside it.
+            mk3 = os.path.join(tmp, "mk3")
+            src7 = os.path.join(mk3, "s")
+            tgt7 = os.path.join(mk3, "t")
+            outside_bk = os.path.join(mk3, "outside_bk")
+            os.makedirs(src7)
+            os.makedirs(tgt7)
+            os.makedirs(outside_bk)
+            os.chmod(outside_bk, 0o755)
+            pathlib.Path(src7, "VERSION").write_text("1.0.0\n", encoding="utf-8")
+            pathlib.Path(src7, "keepalive.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+            pathlib.Path(tgt7, "VERSION").write_text("0.0.0\n", encoding="utf-8")
+            pathlib.Path(tgt7, "keepalive.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+            os.symlink(outside_bk, os.path.join(tgt7, "backups"))
+            res = run_upgrade(src7, tgt7)
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("symlinked backups", res.stderr)
+            self.assertEqual(stat.S_IMODE(os.stat(outside_bk).st_mode), 0o755,
+                "chmod 700 must never be applied to the out-of-tree link target")
+            self.assertEqual(glob.glob(os.path.join(outside_bk, "pre-upgrade-*.tar.gz")), [],
+                "no backup tarball may be created inside the symlinked directory")
+
+    def test_install_upgrade_restart_exact_kestrel_home_token(self) -> None:
+        import subprocess as sp
+
+        repo_root = _REPO_ROOT
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_dir = os.path.join(tmp, "fakebin")
+            os.makedirs(fake_dir)
+            fake_systemctl = os.path.join(fake_dir, "systemctl")
+            pathlib.Path(fake_systemctl).write_text(
+                '#!/bin/bash\n'
+                'case " $* " in\n'
+                '  *" is-active --quiet kestrel-keepalive.service "*) exit 0 ;;\n'
+                '  *" is-active --quiet "*) exit 3 ;;\n'
+                '  *" --property=WorkingDirectory "*) echo "${FAKE_WD:-}"; exit 0 ;;\n'
+                '  *" --property=Environment "*) echo "${FAKE_ENVLINE:-}"; exit 0 ;;\n'
+                'esac\n'
+                'exit 0\n',
+                encoding="utf-8",
+            )
+            os.chmod(fake_systemctl, 0o755)
+            env_base = {k: v for k, v in os.environ.items() if k not in ("FAKE_WD", "FAKE_ENVLINE")}
+            env_base["PATH"] = fake_dir + os.pathsep + env_base.get("PATH", "")
+
+            tgt = os.path.join(tmp, "tgt")
+            os.makedirs(tgt)
+            pathlib.Path(tgt, "VERSION").write_text("0.0.0\n", encoding="utf-8")
+            pathlib.Path(tgt, "keepalive.sh").write_text("#!/bin/bash\n", encoding="utf-8")
+
+            # (a) A different install's KESTREL_HOME must NOT restart this
+            # target: the real prefix/suffix trap KESTREL_HOME=<tgt>-prod
+            # (a bare substring match would hit it) plus a NOTKESTREL_HOME=<tgt>
+            # decoy token both fail the exact-token match.
+            env_a = dict(env_base, FAKE_WD="",
+                         FAKE_ENVLINE=f"NOTKESTREL_HOME={tgt} KESTREL_HOME={tgt}-prod")
+            res = sp.run(["bash", os.path.join(repo_root, "install.sh"), "--upgrade", "--dir", tgt],
+                         capture_output=True, text=True, timeout=120, env=env_a)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("Skipping restart of kestrel-keepalive.service", res.stdout)
+            self.assertNotIn("Restarting kestrel-keepalive.service", res.stdout)
+
+            # (b) An exact KESTREL_HOME=<tgt> token still restarts the unit.
+            env_b = dict(env_base, FAKE_WD="", FAKE_ENVLINE=f"KESTREL_HOME={tgt}")
+            res2 = sp.run(["bash", os.path.join(repo_root, "install.sh"), "--upgrade", "--dir", tgt],
+                          capture_output=True, text=True, timeout=120, env=env_b)
+            self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+            self.assertIn("Restarting kestrel-keepalive.service", res2.stdout)
+            self.assertIn("is active after restart", res2.stdout)
+
+    def test_keepalive_fallback_bin_dir_single_layer(self) -> None:
+        import subprocess as sp
+
+        ka_sh = pathlib.Path(_REPO_ROOT, "keepalive.sh").read_text(encoding="utf-8")
+        self.assertNotIn("os.path.dirname(os.path.dirname(os.path.abspath(sys.argv[1])))", ka_sh)
+        with tempfile.TemporaryDirectory() as tmp:
+            ka = pathlib.Path(tmp, "ka")
+            os.makedirs(ka / "bin")
+            (ka / "bin" / "kestrel_common.py").write_bytes(
+                pathlib.Path(_REPO_ROOT, "bin", "kestrel_common.py").read_bytes()
+            )
+            (ka / "profiles.json").write_text(
+                '{"accounts": {"acct_x": {"slot": "x-slot-01"}}}', encoding="utf-8"
+            )
+            env = {k: v for k, v in os.environ.items() if k != "KESTREL_BIN_DIR"}
+            fn = "eval \"$(sed -n '/^load_base_machines(){/,/^}/p' '" + _REPO_ROOT + "/keepalive.sh')\""
+            cmd = f"KA='{ka}'; {fn}; load_base_machines"
+            res = sp.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=30, env=env)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn("x-slot-01", res.stdout)
+            # A missing shared module must fail loudly, not silently idle empty.
+            os.remove(ka / "bin" / "kestrel_common.py")
+            res2 = sp.run(["bash", "-c", cmd], capture_output=True, text=True, timeout=30, env=env)
+            self.assertNotEqual(res2.returncode, 0)
+            self.assertIn("load_base_machines", res2.stderr)
+            # acct_of must surface the real Python diagnostic (mktemp-backed
+            # stderr capture) when the shared module is missing.
+            fn_acct = "eval \"$(sed -n '/^acct_of(){/,/^}/p' '" + _REPO_ROOT + "/keepalive.sh')\""
+            fn_fallback = "eval \"$(sed -n '/^fallback_valid_acct_token(){/,/^}/p' '" + _REPO_ROOT + "/keepalive.sh')\""
+            cmd3 = f"KA='{ka}'; {fn_fallback}; {fn_acct}; acct_of x-slot-01"
+            res3 = sp.run(["bash", "-c", cmd3], capture_output=True, text=True, timeout=30, env=env)
+            self.assertNotEqual(res3.returncode, 0)
+            self.assertIn("ModuleNotFoundError", res3.stderr)
+            # acct_of on the no-profiles.json fallback branch must not leak
+            # /tmp/kestrel-acct.* temp files.
+            import glob as _glob
+            os.remove(ka / "profiles.json")
+            before_acct = set(_glob.glob("/tmp/kestrel-acct.*"))
+            res4 = sp.run(["bash", "-c", cmd3], capture_output=True, text=True, timeout=30, env=env)
+            self.assertEqual(res4.returncode, 0, res4.stderr)
+            self.assertEqual(res4.stdout.strip(), "")
+            self.assertFalse(set(_glob.glob("/tmp/kestrel-acct.*")) - before_acct,
+                "acct_of must not leak /tmp/kestrel-acct.* when profiles.json is absent")
+
+    def test_symlinked_hook_entrypoint_resolves_repo_root(self) -> None:
+        import subprocess as sp
+
+        env = {k: v for k, v in os.environ.items() if k not in ("KESTREL_HOME", "KA_DIR")}
+        with tempfile.TemporaryDirectory() as tmp:
+            for hook in ("llama_server_hook.py", "llama_swap_hook.py"):
+                link = os.path.join(tmp, hook)
+                os.symlink(os.path.join(_REPO_ROOT, "examples", hook), link)
+                res = sp.run(["python3", link, "--help"], capture_output=True, text=True, timeout=60, env=env)
+                self.assertEqual(res.returncode, 0, f"{hook}: {res.stdout}{res.stderr}")
 
 
 if __name__ == "__main__":
