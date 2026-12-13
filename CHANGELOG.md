@@ -4,6 +4,13 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.7] - 2026-12-13
+
+### Changed
+- Decoupled Telegram read/write locking in `scripts/tg_bot.py`: slow read-only collections (`/hw`, `/status`, ...) run through a lightweight thread-safe TTL cache (default `5s`, `KESTREL_READ_CACHE_TTL_SEC`, cleared on every completed write) with monotonic generation counters that discard stale in-flight reads, plus a bounded concurrency semaphore for fire-and-forget read-only workers, so status queries never block or serialize behind write operations.
+- Added `install.sh --upgrade` lossless incremental upgrade mode: SHA-256-verified source tarball, read-only pre-flight (symlink/escape refusals), exclusive `mktemp` `0600` pre-upgrade backup with automatic rollback on failure, managed-file-only replacement that preserves user scripts, `.env`, and `profiles.json`; `keepalive.sh` gained heartbeat timing duration and shared-account 429 backoff suffix logging (`; backoff=<N>s`).
+- Converged duplicated logic into shared stdlib-only modules: `bin/kestrel_common.py` (slot-name normalization, credential-shaped redaction, safe atomic writes, deploy_script whitelist resolution; usable as a shell CLI) and `examples/_hook_common.py` (single-source embedded tunnel supervisor and prepull worker bodies for both llama hooks), shrinking `llama_server_hook.py` / `llama_swap_hook.py` and `snipe.sh` / `hot_swap.py` / `tg_bot.py` duplication while preserving behavior byte-for-byte.
+
 ## [0.2.6] - 2026-12-13
 
 ### Fixed

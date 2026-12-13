@@ -42,6 +42,7 @@ if [ -f "$KA/bin/colab_keyring.py" ]; then
 else
   KA_BIN_DIR="$DEFAULT_KA/bin"
 fi
+export KESTREL_BIN_DIR="$KA_BIN_DIR"
 if [ -n "${KESTREL_COLAB_BIN:-}" ]; then
   CC="$KESTREL_COLAB_BIN"
 elif [ -n "${COLAB_BIN:-}" ]; then
@@ -161,35 +162,10 @@ def read_txt(p):
     except OSError:
         return ""
 
-def norm_full(v, p="s-"):
-    s = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9-]+", "-", str(v or "").strip().lower())).strip("-")
-    if not s:
-        return ""
-    if not ("a" <= s[0] <= "z"):
-        p = re.sub(r"[^a-z0-9-]+", "-", str(p or "s-").strip().lower()).strip("-") or "s"
-        if not ("a" <= p[0] <= "z"):
-            p = f"s-{p}"
-        s = f"{p}-{s}"
-    return s
-
-def norm_slot(v, p="s-"):
-    return norm_full(v, p)[:32].rstrip("-")
-
-def disambig_pf(raw_pf, pf_map):
-    import hashlib as _hl
-    full = norm_full(raw_pf) or "s-slot"
-    cand = full[:28].rstrip("-") or "s-slot"
-    if pf_map.get(cand) in (None, full):
-        pf_map[cand] = full
-        return cand
-    stem = full[:23].rstrip("-") or "s"
-    cand = f"{stem}-{_hl.sha1(full.encode('utf-8')).hexdigest()[:4]}"
-    idx = 2
-    while cand in pf_map and pf_map[cand] != full:
-        cand = f"{stem}-{_hl.sha1(f'{full}:{idx}'.encode('utf-8')).hexdigest()[:4]}"
-        idx += 1
-    pf_map[cand] = full
-    return cand
+_kbd = os.environ.get("KESTREL_BIN_DIR", "")
+if _kbd and os.path.isfile(os.path.join(_kbd, "kestrel_common.py")):
+    sys.path.insert(0, _kbd)
+from kestrel_common import normalize_full_slot_stem as norm_full, normalize_slot_id as norm_slot, disambiguate_slot_prefix as disambig_pf
 
 accts = {}
 raw_accts = raw.get("accounts")
@@ -1009,26 +985,10 @@ def read_peer_acct():
         try:
             ac = (json.loads(pathlib.Path(pf).read_text(encoding="utf-8")) or {}).get("accounts") or {}
             if isinstance(ac, dict) and ac:
-                import hashlib as _hl, re as _re
-                def _nf(v):
-                    x = _re.sub(r"-{2,}", "-", _re.sub(r"[^a-z0-9-]+", "-", str(v or "").strip().lower())).strip("-")
-                    return (f"s-{x}" if x and not ("a" <= x[0] <= "z") else x)
-                def _ns(v):
-                    return _nf(v)[:32].rstrip("-")
-                def _dpf(raw_pf, pf_map):
-                    full = _nf(raw_pf) or "s-slot"
-                    cand = full[:28].rstrip("-") or "s-slot"
-                    if pf_map.get(cand) in (None, full):
-                        pf_map[cand] = full
-                        return cand
-                    stem = full[:23].rstrip("-") or "s"
-                    cand = f"{stem}-{_hl.sha1(full.encode('utf-8')).hexdigest()[:4]}"
-                    idx = 2
-                    while cand in pf_map and pf_map[cand] != full:
-                        cand = f"{stem}-{_hl.sha1(f'{full}:{idx}'.encode('utf-8')).hexdigest()[:4]}"
-                        idx += 1
-                    pf_map[cand] = full
-                    return cand
+                _kbd = os.environ.get("KESTREL_BIN_DIR", "")
+                if _kbd and os.path.isfile(os.path.join(_kbd, "kestrel_common.py")):
+                    sys.path.insert(0, _kbd)
+                from kestrel_common import normalize_full_slot_stem as _nf, normalize_slot_id as _ns, disambiguate_slot_prefix as _dpf
                 np, pf_map, prefs = _ns(peer), {}, []
                 for a, c in ac.items():
                     if not isinstance(c, dict): continue
@@ -1375,26 +1335,10 @@ try:
                         with open(pf, "r", encoding="utf-8") as pff:
                             ac_m = (json.load(pff) or {}).get("accounts") or {}
                         if isinstance(ac_m, dict) and ac_m:
-                            import hashlib as _hl2
-                            def _nf2(v):
-                                x = re.sub(r"-{2,}", "-", re.sub(r"[^a-z0-9-]+", "-", str(v or "").strip().lower())).strip("-")
-                                return (f"s-{x}" if x and not ("a" <= x[0] <= "z") else x)
-                            def _ns2(v):
-                                return _nf2(v)[:32].rstrip("-")
-                            def _dpf2(raw_pf, pf_map):
-                                full = _nf2(raw_pf) or "s-slot"
-                                cand = full[:28].rstrip("-") or "s-slot"
-                                if pf_map.get(cand) in (None, full):
-                                    pf_map[cand] = full
-                                    return cand
-                                stem = full[:23].rstrip("-") or "s"
-                                cand = f"{stem}-{_hl2.sha1(full.encode('utf-8')).hexdigest()[:4]}"
-                                idx = 2
-                                while cand in pf_map and pf_map[cand] != full:
-                                    cand = f"{stem}-{_hl2.sha1(f'{full}:{idx}'.encode('utf-8')).hexdigest()[:4]}"
-                                    idx += 1
-                                pf_map[cand] = full
-                                return cand
+                            _kbd2 = os.environ.get("KESTREL_BIN_DIR", "")
+                            if _kbd2 and os.path.isfile(os.path.join(_kbd2, "kestrel_common.py")):
+                                sys.path.insert(0, _kbd2)
+                            from kestrel_common import normalize_full_slot_stem as _nf2, normalize_slot_id as _ns2, disambiguate_slot_prefix as _dpf2
                             nsib, pf_map2, prefs2 = _ns2(sib), {}, []
                             s_acct = "__NONE__"
                             for a, c in ac_m.items():

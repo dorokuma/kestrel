@@ -7,6 +7,7 @@ import argparse
 import atexit
 import concurrent.futures
 import contextlib
+import copy
 import errno
 import fcntl
 import hashlib
@@ -28,6 +29,11 @@ import uuid
 import requests
 
 _REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+_KC_DIR = os.path.join(_REPO_ROOT, "bin")
+if _KC_DIR not in sys.path:
+    sys.path.insert(0, _KC_DIR)
+import kestrel_common  # noqa: E402
+
 _DEFAULT_KA_DIR = (os.environ.get("KESTREL_HOME") or os.environ.get("KA_DIR") or _REPO_ROOT).strip()
 KA_DIR = _DEFAULT_KA_DIR
 PROFILES_FILE = f"{KA_DIR}/profiles.json"
@@ -77,15 +83,6 @@ KEEPALIVE_SERVICE = os.environ.get("KESTREL_KEEPALIVE_UNIT", "kestrel-keepalive.
 SNIPER_UNIT_PREFIX = os.environ.get("KESTREL_SNIPER_UNIT_PREFIX", "kestrel-sniper@").strip() or "kestrel-sniper@"
 MAX_MSG_LEN = 3800
 
-CRED_MASK_RE = re.compile(
-    r"(?<![A-Za-z0-9])(token|secret|key|cookie|bearer|password|authorization)([=:\"\x27\s]+)[^\s,\"\x27}<>&]+",
-    re.I,
-)
-BOT_URL_RE = re.compile(r"bot[0-9]+:[A-Za-z0-9_-]+")
-OAUTH_RE = re.compile(r"ya29\.[A-Za-z0-9._-]+")
-JWT_RE = re.compile(r"eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
-HF_TOKEN_RE = re.compile(r"hf_[A-Za-z0-9]{8,}")
-GOOGLE_REFRESH_RE = re.compile(r"1//[A-Za-z0-9_-]+")
 LOG_PREFIX_RE = re.compile(
     r"^\[(?:\d{4}-\d{2}-\d{2}\s+)?(\d{2}:\d{2}:\d{2})(?:\s+[A-Z]{2,5})?\]\s*(?:\[[^\]]+\]\s*)*"
 )
@@ -176,6 +173,76 @@ def _close_thread_http_sessions() -> None:
 
 
 atexit.register(_close_thread_http_sessions)
+
+# --- lightweight thread-safe TTL cache for slow read-only collections ---
+# Protects the MCP/colab-cli backend from short burst /hw taps. Set
+# KESTREL_READ_CACHE_TTL_SEC=0 to disable; any completed write op clears it.
+READ_CACHE_TTL_ENV = "KESTREL_READ_CACHE_TTL_SEC"
+READ_CACHE_TTL_DEFAULT = 5.0
+_READ_CACHE_LOCK = threading.Lock()
+_READ_CACHE: dict[tuple[str, ...], tuple[float, object]] = {}
+# Monotonic cache generation: bumped by every invalidate so a slow read-only
+# collection that finishes AFTER a write op never back-fills stale data.
+_READ_CACHE_GEN = 0
+# Bounded concurrency for fire-and-forget read-only workers (/hw, /status, ...):
+# keeps rapid /hw taps from spawning an unbounded thread storm.
+_READONLY_WORKER_SEM = threading.Semaphore(4)
+
+
+def _read_cache_ttl_sec() -> float:
+    raw = os.environ.get(READ_CACHE_TTL_ENV, "").strip()
+    if not raw:
+        return READ_CACHE_TTL_DEFAULT
+    try:
+        val = float(raw)
+    except ValueError:
+        return READ_CACHE_TTL_DEFAULT
+    return val if val > 0 else 0.0
+
+
+def _read_cache_gen() -> int:
+    with _READ_CACHE_LOCK:
+        return _READ_CACHE_GEN
+
+
+def _read_cache_get(key: tuple[str, ...]) -> object:
+    ttl = _read_cache_ttl_sec()
+    if ttl <= 0:
+        return None
+    now = time.time()
+    with _READ_CACHE_LOCK:
+        ent = _READ_CACHE.get(key)
+        if ent is None:
+            return None
+        expires_at, val = ent
+        if expires_at <= now:
+            del _READ_CACHE[key]
+            return None
+        return copy.deepcopy(val)
+
+
+def _read_cache_set(key: tuple[str, ...], value: object, expected_gen: int | None = None) -> None:
+    ttl = _read_cache_ttl_sec()
+    if ttl <= 0:
+        return
+    with _READ_CACHE_LOCK:
+        # expected_gen is the generation observed BEFORE the slow collection
+        # started; a mismatch means a write op invalidated the cache mid-flight.
+        if expected_gen is not None and expected_gen != _READ_CACHE_GEN:
+            return
+        _READ_CACHE[key] = (time.time() + ttl, copy.deepcopy(value))
+        while len(_READ_CACHE) > 256:
+            oldest = min(_READ_CACHE, key=lambda k: _READ_CACHE[k][0])
+            del _READ_CACHE[oldest]
+
+
+def invalidate_read_cache() -> None:
+    global _READ_CACHE_GEN
+    with _READ_CACHE_LOCK:
+        _READ_CACHE.clear()
+        _READ_CACHE_GEN += 1
+
+
 ACTION_RE = re.compile(r"\bACTION=([A-Za-z0-9_]+)\b")
 TRAIL_PARENS_RE = re.compile(r"\s*\([^)]*\)\s*$")
 CTX_LEN_RE = re.compile(r"\b(\d+[KkMm])\b")
@@ -453,12 +520,9 @@ def sanitize(
         s = s.replace(token, "***")
     if chat_id:
         s = s.replace(chat_id, "***") if plain_text else _mask_chat_id_preserving_entities(s, chat_id)
-    s = BOT_URL_RE.sub("bot***", s)
-    s = OAUTH_RE.sub("ya29.***", s)
-    s = JWT_RE.sub("eyJ***", s)
-    s = HF_TOKEN_RE.sub("hf_***", s)
-    s = GOOGLE_REFRESH_RE.sub("1//***", s)
-    s = CRED_MASK_RE.sub(r"\1\2***", s)
+    # Credential masking is shared with colab_mcp.py / hooks via kestrel_common;
+    # tg_bot keeps its extra token/chat_id masking and HTML truncation layers.
+    s = kestrel_common.redact_secrets_text(s)
     if plain_text:
         return _truncate_plain_text(s, limit=limit)
     if len(s) > limit or "<" in s:
@@ -746,25 +810,7 @@ def resolve_account_alias(raw: str, accounts: dict[str, dict]) -> str:
 
 
 def _write_state_atomic(st_path: str, val: str, mode: int = 0o600) -> None:
-    abs_p = os.path.abspath(st_path)
-    d = os.path.dirname(abs_p)
-    os.makedirs(d, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(prefix=f".{os.path.basename(abs_p)}.", dir=d)
-    fd_owned = True
-    try:
-        os.fchmod(fd, mode)
-        f = os.fdopen(fd, "w", encoding="utf-8")
-        fd_owned = False
-        with f:
-            f.write(val + "\n")
-        os.replace(tmp, abs_p)
-    except BaseException:
-        if fd_owned:
-            with contextlib.suppress(OSError):
-                os.close(fd)
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
-        raise
+    kestrel_common.atomic_write_text(st_path, val + "\n", mode=mode)
 
 
 def get_active_account(
@@ -965,24 +1011,13 @@ def _ensure_compatible_spec_for_accounts(account_ids: list[str], all_accounts: d
 
 
 def _deploy_script_within_allowed_roots(real_cand: str) -> bool:
-    roots = {os.path.realpath(KA_DIR), os.path.realpath(_REPO_ROOT)}
-    return any(real_cand == r or real_cand.startswith(r.rstrip(os.sep) + os.sep) for r in roots if r)
+    return kestrel_common.within_allowed_roots(real_cand, KA_DIR, _REPO_ROOT)
 
 
 def _deploy_script_path_allowed(raw_script: str) -> bool:
     """Strict deploy_script validation: resolved path must stay inside
     realpath(KA_DIR) or realpath(repo root) and be a regular file when present."""
-    s = str(raw_script or "").strip()
-    if not s or any(c in s for c in "\n\r\0"):
-        return False
-    cands = [s] if os.path.isabs(s) else [os.path.join(KA_DIR, s), os.path.join(_REPO_ROOT, s)]
-    for cand in cands:
-        real_cand = os.path.realpath(cand)
-        if not _deploy_script_within_allowed_roots(real_cand):
-            return False
-        if os.path.exists(real_cand) and not os.path.isfile(real_cand):
-            return False
-    return True
+    return kestrel_common.deploy_script_path_allowed(raw_script, KA_DIR, _REPO_ROOT)
 
 
 def profile_supports_spec_deploy(profile: dict | None, spec_id: str, profiles_path: str | None = None) -> bool:
@@ -2493,6 +2528,18 @@ def _load_colab_keyring():
 
 
 def get_cu_usage(acct: str, token: str = "", chat_id: str = "") -> dict[str, str | bool]:
+    cache_key = ("cu", str(acct or "").strip())
+    hit = _read_cache_get(cache_key)
+    if hit is not None:
+        return dict(hit)
+    gen = _read_cache_gen()
+    res = _get_cu_usage_uncached(acct, token=token, chat_id=chat_id)
+    if res.get("ok"):
+        _read_cache_set(cache_key, res, expected_gen=gen)
+    return res
+
+
+def _get_cu_usage_uncached(acct: str, token: str = "", chat_id: str = "") -> dict[str, str | bool]:
     acfg_cu = _safe_load_accounts().get(acct) or {}
     tf_cu = _normalize_account_token_file(acct, acfg_cu.get("token_file"))
     kr = _load_colab_keyring()
@@ -3516,6 +3563,25 @@ def discover_slot_states(
 
 
 def fetch_all_hw_stats(profile: dict, token: str = "", chat_id: str = "") -> dict:
+    cache_key = (
+        "hw",
+        str((profile or {}).get("id") or ""),
+        str((profile or {}).get("account") or ""),
+    )
+    hit = _read_cache_get(cache_key)
+    if hit is not None:
+        return copy.deepcopy(hit)
+    gen = _read_cache_gen()
+    res = _fetch_all_hw_stats_uncached(profile, token=token, chat_id=chat_id)
+    slots = res.get("slots") or []
+    if res.get("ok") and all((s.get("stats") or {}).get("ok") for s in slots):
+        # Only cache a fully healthy sample; a degraded slot must not be
+        # pinned in cache for the whole TTL.
+        _read_cache_set(cache_key, res, expected_gen=gen)
+    return res
+
+
+def _fetch_all_hw_stats_uncached(profile: dict, token: str = "", chat_id: str = "") -> dict:
     slot_states = [
         s for s in discover_slot_states(profile)
         if s["state"] in ("online", "deploying", "deploy_failed", "tunnel_down") and s.get("runtime")
@@ -6960,6 +7026,53 @@ def _build_cli_parser() -> argparse.ArgumentParser:
     return parser
 
 
+# Read-only commands/callbacks never take cmd_lock: they run in parallel with
+# each other and never queue behind (or block) urgent write ops like /down.
+# Anything not explicitly read-only keeps the old global cmd_lock mutual exclusion.
+_READONLY_TEXT_CMDS = frozenset({"/status", "/hw", "/logs", "/help", "/panel", "/start"})
+# /spec, /specs, /account, /model are read-only only without an argument; with an
+# argument they mutate state (set_active_spec / account switch / profile switch).
+_ARG_SENSITIVE_READ_CMDS = frozenset({"/spec", "/specs", "/account", "/model"})
+_READONLY_BUTTONS = frozenset({"🎛️ 控制台", "🔄 查状态"})
+
+
+def _is_readonly_text(stripped: str) -> bool:
+    if stripped in _READONLY_BUTTONS:
+        return True
+    if not stripped.startswith("/"):
+        return False
+    parts = stripped.split(None, 1)
+    cmd = parts[0].split("@", 1)[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    if cmd in _READONLY_TEXT_CMDS:
+        return True
+    if cmd in _ARG_SENSITIVE_READ_CMDS:
+        return not arg
+    return False
+
+
+_READONLY_CB_EXACT = frozenset({
+    "refresh", "hw", "logs", "specs", "launch_menu", "sw_menu", "sw_slots",
+    "rd_menu", "profiles", "accounts",
+})
+_READONLY_CB_PREFIXES = ("ln_sp:", "ln_sp_h:", "sw_slot:")
+
+
+def _is_readonly_callback(raw_data: str) -> bool:
+    action = raw_data[3:] if raw_data.startswith("cb:") else raw_data
+    if action in _READONLY_CB_EXACT:
+        return True
+    return action.startswith(_READONLY_CB_PREFIXES)
+
+
+def _run_readonly_worker(target, arg) -> None:
+    """Run a read-only worker under the bounded concurrency semaphore."""
+    try:
+        target(arg, False)
+    finally:
+        _READONLY_WORKER_SEM.release()
+
+
 def _dispatch_polled_update(
     update: dict,
     cmd_lock: threading.Lock,
@@ -6972,6 +7085,19 @@ def _dispatch_polled_update(
     if cb is not None:
         if not is_authorized_callback(cb, auth_chat_id):
             return
+        raw_data = str(cb.get("data") or "").strip()
+        if _is_readonly_callback(raw_data):
+            if not _READONLY_WORKER_SEM.acquire(blocking=False):
+                answer_callback_query(
+                    None,
+                    token,
+                    auth_chat_id,
+                    str(cb.get("id") or ""),
+                    text="⏳ 只读查询正在处理中，请稍候再试。",
+                )
+                return
+            threading.Thread(target=_run_readonly_worker, args=(run_cb_worker, cb), daemon=True).start()
+            return
         if not cmd_lock.acquire(blocking=False):
             answer_callback_query(
                 None,
@@ -6981,7 +7107,7 @@ def _dispatch_polled_update(
                 text="⏳ 上一条操作仍在执行中，请稍候再试。",
             )
             return
-        threading.Thread(target=run_cb_worker, args=(cb,), daemon=True).start()
+        threading.Thread(target=run_cb_worker, args=(cb, True), daemon=True).start()
         return
 
     msg = update.get("message")
@@ -6994,13 +7120,22 @@ def _dispatch_polled_update(
     is_known_btn = stripped in ("🎛️ 控制台", "🔄 查状态", "🚀 一键开机", "🛑 一键关机")
     if not is_known_btn and not stripped.startswith("/"):
         return
+    if _is_readonly_text(stripped):
+        if not _READONLY_WORKER_SEM.acquire(blocking=False):
+            try:
+                send_message(token, auth_chat_id, "⏳ 只读查询正在处理中，请稍候再试。", with_keyboard=True)
+            except Exception as exc:
+                log(f"failed to send busy notice: {exc}", token, auth_chat_id)
+            return
+        threading.Thread(target=_run_readonly_worker, args=(run_text_worker, stripped), daemon=True).start()
+        return
     if not cmd_lock.acquire(blocking=False):
         try:
             send_message(token, auth_chat_id, "⏳ 上一条指令仍在执行中，请稍候再试。", with_keyboard=True)
         except Exception as exc:
             log(f"failed to send busy notice: {exc}", token, auth_chat_id)
         return
-    threading.Thread(target=run_text_worker, args=(stripped,), daemon=True).start()
+    threading.Thread(target=run_text_worker, args=(stripped, True), daemon=True).start()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -7024,7 +7159,7 @@ def main(argv: list[str] | None = None) -> int:
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
 
-    def _run_text_worker(text: str) -> None:
+    def _run_text_worker(text: str, acquired: bool) -> None:
         try:
             handle_text_action(text, token, auth_chat_id)
         except Exception as exc:
@@ -7035,9 +7170,13 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as send_exc:
                 log(f"failed to send error reply: {send_exc}", token, auth_chat_id)
         finally:
-            cmd_lock.release()
+            if acquired:
+                # A completed write op may have changed runtime state; drop the
+                # read cache so the next /hw or /status reflects reality.
+                invalidate_read_cache()
+                cmd_lock.release()
 
-    def _run_cb_worker(cb: dict) -> None:
+    def _run_cb_worker(cb: dict, acquired: bool) -> None:
         try:
             handle_callback_action(cb, token, auth_chat_id)
         except Exception as exc:
@@ -7045,7 +7184,9 @@ def main(argv: list[str] | None = None) -> int:
             log(err, token, auth_chat_id)
             answer_callback_query(None, token, auth_chat_id, str(cb.get("id") or ""), text=err[:180], show_alert=True)
         finally:
-            cmd_lock.release()
+            if acquired:
+                invalidate_read_cache()
+                cmd_lock.release()
 
     with requests.Session() as session:
         register_commands(session, token, auth_chat_id)

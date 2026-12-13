@@ -48,6 +48,7 @@ REQ_FILES=(
   bin/colab_keyring.py
   bin/colab_mcp.py
   bin/colab_token.py
+  bin/kestrel_common.py
   bin/mcp_lib.sh
   bin/mcp_acct.sh
   bin/tg_notify.sh
@@ -60,6 +61,7 @@ REQ_FILES=(
   examples/post_boot_hook.py
   examples/llama_server_hook.py
   examples/llama_swap_hook.py
+  examples/_hook_common.py
   deploy/systemd/kestrel-keepalive.service
   deploy/systemd/kestrel-bot.service
   deploy/systemd/kestrel-sniper@.service
