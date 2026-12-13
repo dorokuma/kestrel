@@ -137,7 +137,15 @@ SNIPER_BUSY_STATES = ("active", "activating", "reloading", "deactivating")
 SNIPER_STOPPED_STATES = ("inactive", "failed", "not-found", "none")
 INFLIGHT_RESWEEP_DELAYS = (2.5, 2.5)
 INFLIGHT_REAPER_POLL_SEC = 10.0
-SLOT_TRANSIENT_STATE_FILES = ("stop-pending", "identity-alert", "unknown-alert", "exec-alert", "exec-fails")
+SLOT_TRANSIENT_STATE_FILES = (
+    "stop-pending",
+    "identity-alert",
+    "unknown-alert",
+    "exec-alert",
+    "exec-fails",
+    "tunnel-fails",
+    "tunnel-heal.cooldown",
+)
 _INFLIGHT_REAPERS_LOCK = threading.Lock()
 _ACTIVE_INFLIGHT_REAPERS: dict[str, str] = {}
 _ACTIVE_SWAP_PROCS_LOCK = threading.Lock()
@@ -4214,11 +4222,17 @@ def get_compatible_deploy_profiles(spec_id: str, all_profiles: dict[str, dict]) 
     return {pid: prof for pid, prof in all_profiles.items() if profile_supports_spec_deploy(prof, sid)}
 
 
+def _is_slot_currently_deploying(slot: str, sinfo: dict) -> bool:
+    if str(sinfo.get("state") or "") == "deploying":
+        return True
+    return str(read_slot_task(slot).get("status") or "").strip() == "deploying"
+
+
 def get_swappable_bound_slots(profile: dict | None = None) -> list[dict]:
     out: list[dict] = []
     for sinfo in discover_slot_states(profile):
         sl = str(sinfo.get("slot") or "")
-        if not sl or not load_bound_runtime(sl):
+        if not sl or not load_bound_runtime(sl) or _is_slot_currently_deploying(sl, sinfo):
             continue
         if not os.path.isfile(f"{KA_DIR}/want/{sl}") or os.path.isfile(f"{KA_DIR}/dead/{sl}"):
             continue
@@ -4418,7 +4432,7 @@ def _collect_owned_ports_for_accounts(
 ) -> list[int]:
     live_foreign = [
         x for x in discover_slot_states(prof, all_accts)
-        if x["account"] not in sweep_accts and x["state"] in ("online", "deploying", "sniping", "deploy_failed")
+        if x["account"] not in sweep_accts and x["state"] in ("online", "deploying", "sniping", "deploy_failed", "tunnel_down")
     ]
     foreign_ports = {int(x["local_port"]) for x in live_foreign if int(x.get("local_port") or 0) > 0}
     owned: list[int] = []
@@ -4433,7 +4447,7 @@ def _collect_owned_ports_for_accounts(
             has_acct_task = True
             pt = _resolve_explicit_port(td, 0)
             active_m = (
-                td.get("status") in ("sniping", "deploying", "online", "deploy_failed")
+                td.get("status") in ("sniping", "deploying", "online", "deploy_failed", "tunnel_down")
                 or os.path.isfile(f"{KA_DIR}/want/{s}")
                 or _has_fresh_create_inflight(s)
             )
@@ -5278,7 +5292,7 @@ def _clean_unused_slot_port(slot: str, port: int, prof: dict, all_accts: dict[st
         return
     others = [
         x for x in discover_slot_states(prof, all_accts)
-        if x["slot"] != slot and x["state"] in ("online", "deploying", "sniping", "deploy_failed") and is_slot_occupied(x["slot"])
+        if x["slot"] != slot and x["state"] in ("online", "deploying", "sniping", "deploy_failed", "tunnel_down") and is_slot_occupied(x["slot"])
     ]
     if any(int(x.get("local_port") or 0) == port for x in others):
         return

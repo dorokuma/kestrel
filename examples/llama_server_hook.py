@@ -75,11 +75,11 @@ first_exit_p = os.environ.get("KESTREL_TUNNEL_FIRST_EXIT", "")
 restart_s = max(0.05, float(os.environ.get("KESTREL_TUNNEL_RESTART_SEC") or 3.0))
 grace_s = max(0.05, float(os.environ.get("KESTREL_TUNNEL_INIT_GRACE_SEC") or 0.45))
 stop_flag = False
+child_pgid = 0
 cur_child = None
 
 
-def _set_pdeathsig():
-    os.setsid()
+def _set_pdeathsig_only():
     try:
         libc = ctypes.CDLL("libc.so.6")
         libc.prctl(1, int(signal.SIGTERM), 0, 0, 0)
@@ -87,31 +87,15 @@ def _set_pdeathsig():
         pass
 
 
-def _kill_child(proc):
-    if proc is None or proc.poll() is not None:
-        return
-    for sig, w_s in ((signal.SIGTERM, 0.8), (signal.SIGKILL, 0.2)):
-        if proc.poll() is not None:
-            return
-        try:
-            os.killpg(proc.pid, sig)
-        except OSError:
-            try:
-                proc.send_signal(sig)
-            except OSError:
-                return
-        try:
-            proc.wait(timeout=w_s)
-            return
-        except subprocess.TimeoutExpired:
-            continue
-
-
 def _on_term(_signum, _frame):
     global stop_flag
     stop_flag = True
-    _kill_child(cur_child)
-    raise SystemExit(0)
+    pgid = child_pgid
+    if pgid > 1:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            pass
 
 
 for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -127,14 +111,30 @@ while not stop_flag:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=err_fd,
-            preexec_fn=_set_pdeathsig,
+            start_new_session=True,
+            preexec_fn=_set_pdeathsig_only,
         )
+        child_pgid = int(cur_child.pid)
     finally:
         os.close(err_fd)
-    rc = cur_child.wait()
-    cur_child = None
     if stop_flag:
         break
+    rc = 0
+    while not stop_flag:
+        try:
+            wpid, wst = os.waitpid(child_pgid, os.WNOHANG)
+        except ChildProcessError:
+            rc = 0
+            break
+        except InterruptedError:
+            continue
+        if wpid == child_pgid:
+            rc = os.waitstatus_to_exitcode(wst)
+            break
+        time.sleep(0.05)
+    if stop_flag:
+        break
+    child_pgid = 0
     if first_run and (time.monotonic() - t0) < grace_s:
         if first_exit_p:
             pathlib.Path(first_exit_p).write_text(str(rc), encoding="utf-8")
@@ -142,7 +142,39 @@ while not stop_flag:
     first_run = False
     end_sleep = time.monotonic() + restart_s
     while not stop_flag and time.monotonic() < end_sleep:
-        time.sleep(min(0.1, max(0.01, end_sleep - time.monotonic())))
+        time.sleep(min(0.05, max(0.01, end_sleep - time.monotonic())))
+
+pgid = child_pgid
+if pgid > 1:
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        pass
+    dl = time.monotonic() + 0.6
+    while time.monotonic() < dl:
+        try:
+            os.waitpid(pgid, os.WNOHANG)
+        except ChildProcessError:
+            pass
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            pgid = 0
+            break
+        except PermissionError:
+            pass
+        time.sleep(0.02)
+    if pgid > 1:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            os.waitpid(pgid, 0)
+        except ChildProcessError:
+            pass
+if cur_child is not None:
+    cur_child.returncode = 0
 """
 
 _REMOTE_PREPULL_WORKER_BODY = r"""# KESTREL_PREPULL_WORKER
@@ -157,6 +189,7 @@ import subprocess
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 _OCT_RE = re.compile(r"\\([0-7]{3})")
@@ -338,9 +371,42 @@ def _with_flock(lock_p, fn):
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
+def _should_attach_hf_token(u, hf_tok):
+    if not hf_tok:
+        return False
+    parts = urllib.parse.urlsplit(str(u or "").strip())
+    if parts.scheme not in ("https", "http") or parts.username or parts.password or "@" in (parts.netloc or ""):
+        return False
+    host = (parts.hostname or "").strip().lower()
+    is_hf = parts.scheme == "https" and (
+        host in ("huggingface.co", "hf.co") or host.endswith(".huggingface.co") or host.endswith(".hf.co")
+    )
+    is_loopback = host in ("127.0.0.1", "localhost", "::1")
+    if not (is_hf or is_loopback):
+        return False
+    q_keys = {k.strip().lower() for k, _ in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)}
+    if q_keys & {"x-amz-signature", "signature", "sig", "x-goog-signature"}:
+        return False
+    return True
+
+
+class _SafeAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, hf_tok):
+        super().__init__()
+        self._hf_tok = hf_tok
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and not _should_attach_hf_token(newurl, self._hf_tok):
+            for hk in ("Authorization", "authorization"):
+                new_req.headers.pop(hk, None)
+                new_req.unredirected_hdrs.pop(hk, None)
+        return new_req
+
+
 def _build_dl_headers(u, offset, hf_tok):
     hdrs = {}
-    if hf_tok and u.startswith(("http://", "https://")) and "@" not in u.split("/", 3)[2]:
+    if _should_attach_hf_token(u, hf_tok):
         hdrs["Authorization"] = f"Bearer {hf_tok}"
     if offset > 0 and u.startswith(("http://", "https://")):
         hdrs["Range"] = f"bytes={offset}-"
@@ -351,19 +417,28 @@ def _is_valid_206_resume(resp, offset):
     st_code = int(getattr(resp, "status", None) or resp.getcode() or 200)
     if st_code != 206 or offset <= 0:
         return False
-    cr = str(resp.headers.get("Content-Range") or "").strip()
-    return (not cr) or cr.lower().startswith(f"bytes {offset}-")
+    cr = str(resp.headers.get("Content-Range") or "").strip().lower()
+    return bool(cr) and cr.startswith(f"bytes {offset}-")
 
 
-def _stream_once_to_part(u, part_p, label, hf_tok):
+def _stream_once_to_part(u, part_p, label, hf_tok, want_h=""):
     offset = os.path.getsize(part_p) if os.path.isfile(part_p) else 0
     req = urllib.request.Request(u, headers=_build_dl_headers(u, offset, hf_tok))
+    opener = urllib.request.build_opener(_SafeAuthRedirectHandler(hf_tok))
     hasher = hashlib.sha256()
     got_new = 0
     exp_len = 0
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with opener.open(req, timeout=60) as resp:
+            st_code = int(getattr(resp, "status", None) or resp.getcode() or 200)
             resuming = _is_valid_206_resume(resp, offset)
+            if st_code == 206 and not resuming:
+                if os.path.exists(part_p):
+                    try:
+                        os.unlink(part_p)
+                    except OSError:
+                        pass
+                raise _TransientDownloadError(f"invalid 206 Content-Range for {label}")
             exp_len = _expected_cl(resp.headers)
             if resuming:
                 _update_hash_from_file(part_p, hasher, max_bytes=offset)
@@ -391,7 +466,9 @@ def _stream_once_to_part(u, part_p, label, hf_tok):
     except urllib.error.HTTPError as he:
         hc = int(he.code)
         he.close()
-        if hc == 416 and offset > 0 and os.path.exists(part_p):
+        if hc == 416 and offset > 0 and os.path.isfile(part_p):
+            if want_h and _hash_file(part_p) == want_h:
+                return want_h
             try:
                 os.unlink(part_p)
             except OSError:
@@ -407,12 +484,12 @@ def _stream_once_to_part(u, part_p, label, hf_tok):
     return hasher.hexdigest()
 
 
-def _stream_url_with_resume(u, part_p, label, hf_tok):
+def _stream_url_with_resume(u, part_p, label, hf_tok, want_h=""):
     retry_pause = max(0.01, float(os.environ.get("KESTREL_DL_RETRY_DELAY_SEC") or 1.0))
     last_err = None
     for attempt in range(1, 4):
         try:
-            return _stream_once_to_part(u, part_p, label, hf_tok)
+            return _stream_once_to_part(u, part_p, label, hf_tok, want_h=want_h)
         except _TransientDownloadError as exc:
             last_err = exc
             if attempt < 3:
@@ -429,7 +506,7 @@ def _download_weight_locked(p, u, want_h, mounts_txt, hf_tok):
     _check_not_ramfs(p, mounts_txt)
     _sweep_legacy_random_parts(p)
     part_p = p + ".part"
-    got_h = _stream_url_with_resume(u, part_p, os.path.basename(p), hf_tok)
+    got_h = _stream_url_with_resume(u, part_p, os.path.basename(p), hf_tok, want_h=want_h)
     if want_h and got_h != want_h:
         if os.path.exists(part_p):
             try:
@@ -922,17 +999,28 @@ def is_live_tunnel_pid(pid, exp_start=""):
     return bool(cmd_b) and b"llama-server" not in cmd_b and b"llama-swap" not in cmd_b
 
 
+def _signal_pid_and_group(pid, sig):
+    my_pgid = os.getpgrp()
+    try:
+        pgid = os.getpgid(pid)
+    except OSError:
+        pgid = 0
+    if pgid > 1 and pgid != my_pgid:
+        try:
+            os.killpg(pgid, sig)
+        except OSError:
+            pass
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass
+
+
 def terminate_pid_group(pid, exp_start="", wait_term=2.0):
-    for sig, wait_s in ((signal.SIGTERM, wait_term), (signal.SIGKILL, 0.2)):
+    for sig, wait_s in ((signal.SIGTERM, wait_term), (signal.SIGKILL, 1.5)):
         if not is_live_pid(pid, exp_start):
             return
-        try:
-            os.killpg(pid, sig)
-        except OSError:
-            try:
-                os.kill(pid, sig)
-            except OSError:
-                return
+        _signal_pid_and_group(pid, sig)
         dl = time.monotonic() + wait_s
         while time.monotonic() < dl and is_live_pid(pid, exp_start):
             time.sleep(0.05)
@@ -1047,25 +1135,28 @@ def clear_stray_listen_port(port_num):
                 pass
 
 
-def retire_legacy_llama_swap():
-    if os.path.isdir(legacy_d):
+vram_grace_s = max(0.2, float(os.environ.get("KESTREL_VRAM_RELEASE_GRACE_SEC") or 8.0))
+
+
+def retire_legacy_llama_swap(target_legacy_d, preserve_spid=0):
+    if target_legacy_d and os.path.isdir(target_legacy_d):
         for fn in ("llama-swap.pid",):
-            fp = os.path.join(legacy_d, fn)
+            fp = os.path.join(target_legacy_d, fn)
             lpid, lst = parse_pid_record(fp)
-            if lpid > 1:
-                terminate_pid_group(lpid, lst)
+            if lpid > 1 and lpid != preserve_spid:
+                terminate_pid_group(lpid, lst, wait_term=3.0)
             try:
                 os.unlink(fp)
             except OSError:
                 pass
-        if os.path.abspath(legacy_d) != os.path.abspath(work_d):
-            lt_pid_p = os.path.join(legacy_d, "tunnel.pid")
+        if os.path.abspath(target_legacy_d) != os.path.abspath(work_d):
+            lt_pid_p = os.path.join(target_legacy_d, "tunnel.pid")
             lt_pid, lt_st = parse_pid_record(lt_pid_p)
             if lt_pid > 1:
-                terminate_pid_group(lt_pid, lt_st)
+                terminate_pid_group(lt_pid, lt_st, wait_term=1.5)
             for fn in ("tunnel.pid", "tunnel.spec"):
                 try:
-                    os.unlink(os.path.join(legacy_d, fn))
+                    os.unlink(os.path.join(target_legacy_d, fn))
                 except OSError:
                     pass
     if not os.path.isdir("/proc"):
@@ -1076,27 +1167,26 @@ def retire_legacy_llama_swap():
         if not entry.isdigit():
             continue
         pid = int(entry)
-        if pid <= 1 or pid == my_pid or not is_live_pid(pid):
+        if pid <= 1 or pid == my_pid or pid == preserve_spid or not is_live_pid(pid):
             continue
         try:
             cmd_b = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
         except OSError:
             continue
-        if b"llama-swap" in cmd_b or b"kestrel_model_runner.py" in cmd_b:
+        if b"KESTREL_TUNNEL_SUPERVISOR" in cmd_b or b"KESTREL_PREPULL_WORKER" in cmd_b:
+            continue
+        if b"llama-swap" in cmd_b or b"kestrel_model_runner.py" in cmd_b or b"llama-server" in cmd_b:
             victims.append(pid)
-            try:
-                os.kill(pid, signal.SIGTERM)
-            except OSError:
-                pass
-    dl = time.monotonic() + 1.5
+            _signal_pid_and_group(pid, signal.SIGTERM)
+    dl = time.monotonic() + vram_grace_s
     while victims and time.monotonic() < dl and any(is_live_pid(p) for p in victims):
         time.sleep(0.05)
     for pid in victims:
         if is_live_pid(pid):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
+            _signal_pid_and_group(pid, signal.SIGKILL)
+    dl_kill = time.monotonic() + 1.5
+    while victims and time.monotonic() < dl_kill and any(is_live_pid(p) for p in victims):
+        time.sleep(0.05)
 
 
 def build_shell_exec_cmd(cmd_s):
@@ -1108,10 +1198,32 @@ def build_shell_exec_cmd(cmd_s):
     return s
 
 
+def probe_http_200(url, timeout=3.0):
+    try:
+        with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=timeout) as resp:
+            return int(resp.status) == 200
+    except urllib.error.HTTPError as he:
+        he.close()
+        return False
+    except Exception:
+        return False
+
+
 active_p = os.path.join(work_d, "active_spec.json")
 prev_p = os.path.join(work_d, "active_spec.prev.json")
 srv_pid_p = os.path.join(work_d, "server.pid")
 srv_log_p = os.path.join(work_d, "llama-server.log")
+
+cur_active_spec = {}
+cur_spec_txt = ""
+if os.path.isfile(active_p):
+    cur_spec_txt = pathlib.Path(active_p).read_text(encoding="utf-8")
+    try:
+        parsed_cur = json.loads(cur_spec_txt)
+        if isinstance(parsed_cur, dict):
+            cur_active_spec = parsed_cur
+    except Exception:
+        cur_active_spec = {}
 
 spec = P["spec"]
 if P["restore"]:
@@ -1121,55 +1233,76 @@ if P["restore"]:
             spec = loaded_prev
     if not spec or not spec.get("rendered_cmd"):
         raise RuntimeError("rollback target missing in active_spec.prev.json and host fallback")
-elif os.path.isfile(active_p):
-    cur_spec_txt = pathlib.Path(active_p).read_text(encoding="utf-8")
+elif cur_spec_txt:
     awrite(prev_p, cur_spec_txt)
 
-old_spid, old_sstart = parse_pid_record(srv_pid_p)
-if old_spid > 1:
-    terminate_pid_group(old_spid, old_sstart, wait_term=2.5)
-try:
-    os.unlink(srv_pid_p)
-except OSError:
-    pass
-
-retire_legacy_llama_swap()
+eff_legacy_d = str(spec.get("legacy_swap_dir") or legacy_d or "/content/kestrel-swap").strip() or "/content/kestrel-swap"
 listen_port = int(spec["listen_port"])
-clear_stray_listen_port(listen_port)
-
-child_env = dict(os.environ)
-for ek, ev in (spec.get("env") or {}).items():
-    child_env[str(ek)] = str(ev)
-
-exec_cmd = build_shell_exec_cmd(str(spec["rendered_cmd"]))
-spid, sstart = spawn_double_fork(["/bin/sh", "-c", exec_cmd], child_env, stdout_path=srv_log_p, stderr_path=srv_log_p, trunc_out=True)
-awrite(srv_pid_p, f"{spid} {sstart}\n" if sstart else f"{spid}\n")
-
 health_url = f"http://127.0.0.1:{listen_port}{spec['check_endpoint']}"
-deadline = time.monotonic() + max(1.0, float(spec.get("startup_timeout_sec") or 240.0))
-ready = False
-last_h_err = ""
-while time.monotonic() < deadline:
-    if not is_live_pid(spid, sstart):
-        tail_txt = pathlib.Path(srv_log_p).read_text(encoding="utf-8", errors="replace")[-600:].strip() if os.path.isfile(srv_log_p) else ""
-        raise RuntimeError(f"llama-server exited before healthy: {redact_err(tail_txt) or 'process exited'}")
-    try:
-        with urllib.request.urlopen(urllib.request.Request(health_url, method="GET"), timeout=3.0) as resp:
-            if int(resp.status) == 200:
-                ready = True
-                break
-            last_h_err = f"HTTP {resp.status}"
-    except urllib.error.HTTPError as he:
-        last_h_err = f"HTTP {he.code}"
-        he.close()
-    except Exception as exc:
-        last_h_err = str(exc)
-    time.sleep(0.25)
+old_spid, old_sstart = parse_pid_record(srv_pid_p)
+force_srv_restart = str(os.environ.get("KESTREL_FORCE_SERVER_RESTART") or "").strip() == "1"
+same_server_spec = (
+    not force_srv_restart
+    and old_spid > 1
+    and is_live_pid(old_spid, old_sstart)
+    and str(cur_active_spec.get("rendered_cmd") or "") == str(spec.get("rendered_cmd") or "")
+    and dict(cur_active_spec.get("env") or {}) == dict(spec.get("env") or {})
+    and int(cur_active_spec.get("listen_port") or 0) == listen_port
+    and probe_http_200(health_url, timeout=3.0)
+)
 
-if not ready:
-    terminate_pid_group(spid, sstart)
-    tail_txt = pathlib.Path(srv_log_p).read_text(encoding="utf-8", errors="replace")[-400:].strip() if os.path.isfile(srv_log_p) else ""
-    raise RuntimeError(f"llama-server health timeout ({last_h_err}): {redact_err(tail_txt)}")
+if same_server_spec:
+    retire_legacy_llama_swap(eff_legacy_d, preserve_spid=old_spid)
+else:
+    if old_spid > 1:
+        terminate_pid_group(old_spid, old_sstart, wait_term=vram_grace_s)
+    try:
+        os.unlink(srv_pid_p)
+    except OSError:
+        pass
+    retire_legacy_llama_swap(eff_legacy_d, preserve_spid=0)
+    clear_stray_listen_port(listen_port)
+
+    child_env = dict(os.environ)
+    for ek, ev in (spec.get("env") or {}).items():
+        child_env[str(ek)] = str(ev)
+
+    exec_cmd = build_shell_exec_cmd(str(spec["rendered_cmd"]))
+    spid, sstart = spawn_double_fork(["/bin/sh", "-c", exec_cmd], child_env, stdout_path=srv_log_p, stderr_path=srv_log_p, trunc_out=True)
+    awrite(srv_pid_p, f"{spid} {sstart}\n" if sstart else f"{spid}\n")
+
+    deadline = time.monotonic() + max(1.0, float(spec.get("startup_timeout_sec") or 240.0))
+    ready = False
+    last_h_err = ""
+    while time.monotonic() < deadline:
+        if not is_live_pid(spid, sstart):
+            try:
+                os.unlink(srv_pid_p)
+            except OSError:
+                pass
+            tail_txt = pathlib.Path(srv_log_p).read_text(encoding="utf-8", errors="replace")[-600:].strip() if os.path.isfile(srv_log_p) else ""
+            raise RuntimeError(f"llama-server exited before healthy: {redact_err(tail_txt) or 'process exited'}")
+        try:
+            with urllib.request.urlopen(urllib.request.Request(health_url, method="GET"), timeout=3.0) as resp:
+                if int(resp.status) == 200:
+                    ready = True
+                    break
+                last_h_err = f"HTTP {resp.status}"
+        except urllib.error.HTTPError as he:
+            last_h_err = f"HTTP {he.code}"
+            he.close()
+        except Exception as exc:
+            last_h_err = str(exc)
+        time.sleep(0.25)
+
+    if not ready:
+        terminate_pid_group(spid, sstart, wait_term=vram_grace_s)
+        try:
+            os.unlink(srv_pid_p)
+        except OSError:
+            pass
+        tail_txt = pathlib.Path(srv_log_p).read_text(encoding="utf-8", errors="replace")[-400:].strip() if os.path.isfile(srv_log_p) else ""
+        raise RuntimeError(f"llama-server health timeout ({last_h_err}): {redact_err(tail_txt)}")
 
 t_cmd = str(spec.get("tunnel_cmd") or "").strip()
 if t_cmd:
@@ -1396,6 +1529,7 @@ def extract_direct_server_spec(
     model_id = str(block.get("model_id") or profile_id).strip() or profile_id
     check_ep = _normalize_check_endpoint(_pick_block_value(block, parent, "check_endpoint", "/health"))
     work_dir = str(_pick_block_value(block, parent, "work_dir", DEFAULT_DIRECT_WORK_DIR)).strip() or DEFAULT_DIRECT_WORK_DIR
+    legacy_swap_dir = str(_pick_block_value(block, parent, "legacy_swap_dir", LEGACY_SWAP_WORK_DIR)).strip() or LEGACY_SWAP_WORK_DIR
     weights = _normalize_weights_list(_pick_block_value(block, parent, "weights", []))
     prepull_cmd = str(_pick_block_value(block, parent, "prepull_cmd", "")).strip()
     min_free_gb = float(_pick_block_value(block, parent, "min_free_gb", 0.0) or 0.0)
@@ -1408,6 +1542,7 @@ def extract_direct_server_spec(
         "profile_id": profile_id,
         "model_id": model_id,
         "work_dir": work_dir,
+        "legacy_swap_dir": legacy_swap_dir,
         "listen_port": listen_port,
         "raw_cmd": raw_cmd,
         "rendered_cmd": _render_direct_server_cmd(raw_cmd, listen_port),
@@ -1565,13 +1700,14 @@ def _build_remote_direct_cutover_code(
     restore_prev: bool = False,
     force: bool = False,
     work_dir: str = "",
-    legacy_swap_dir: str = LEGACY_SWAP_WORK_DIR,
+    legacy_swap_dir: str = "",
 ) -> str:
     eff_work = str(work_dir or spec.get("work_dir") or DEFAULT_DIRECT_WORK_DIR).strip() or DEFAULT_DIRECT_WORK_DIR
+    eff_legacy = str(legacy_swap_dir or spec.get("legacy_swap_dir") or LEGACY_SWAP_WORK_DIR).strip() or LEGACY_SWAP_WORK_DIR
     params_json = json.dumps(
         {
             "work_dir": eff_work,
-            "legacy_swap_dir": legacy_swap_dir,
+            "legacy_swap_dir": eff_legacy,
             "spec": spec,
             "restore": bool(restore_prev),
             "force": bool(force),

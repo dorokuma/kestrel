@@ -575,6 +575,8 @@ def build_swap_plan(
 
     raw_cfg, raw_profiles, raw_accts = _load_profiles_and_accounts(ka_dir)
     task = _read_json_dict(os.path.join(ka_dir, "state", "tasks", f"{slot}.json"))
+    if str(task.get("status") or "").strip() == "deploying":
+        return None, f"slot {slot!r} is currently deploying; wait for initial deployment to finish"
     acct = _infer_slot_account(ka_dir, slot, task, raw_accts)
     if acct not in raw_accts:
         return None, f"unable to resolve account for slot {slot!r}"
@@ -705,6 +707,7 @@ def _invoke_hook_phase(
     phase_profile: dict,
     phase: str,
     local_port: int,
+    force_hook: bool = False,
 ) -> int:
     has_phases, has_force, has_prof_arg = _inspect_hook_capabilities(script_path)
     if phase == "prepull" and not has_phases:
@@ -724,7 +727,7 @@ def _invoke_hook_phase(
         "--log-file",
         plan.log_file,
     ]
-    if phase in ("cutover", "rollback") and has_force:
+    if phase in ("cutover", "rollback") and has_force and (plan.force or force_hook or not has_phases):
         cmd.append("--force")
     if has_prof_arg and phase_profile_id:
         cmd.extend(["--profile", phase_profile_id])
@@ -1068,6 +1071,16 @@ def _cleanup_cross_hook_transition(
         _cleanup_host_relay_port(plan.ka_dir, plan.slot, from_port)
 
 
+def _ensure_clean_target_relay_port(plan: SwapPlan, port: int, prof: dict) -> bool:
+    if port <= 0:
+        return plan.force
+    hp = _resolve_health_probe_path(prof)
+    if plan.force or not _probe_local_endpoint_200(f"http://127.0.0.1:{port}{hp}", timeout=1.5):
+        _cleanup_host_relay_port(plan.ka_dir, plan.slot, port)
+        return True
+    return False
+
+
 def _rollback_to_deploy_profile(plan: SwapPlan, prev_name: str, tgt_name: str, target_port: int = 0) -> int:
     _cleanup_cross_hook_transition(
         plan,
@@ -1078,8 +1091,15 @@ def _rollback_to_deploy_profile(plan: SwapPlan, prev_name: str, tgt_name: str, t
         plan.prev_raw_script,
         plan.prev_local_port,
     )
+    force_rb = _ensure_clean_target_relay_port(plan, plan.prev_local_port, plan.prev_profile)
     rb_rc = _invoke_hook_phase(
-        plan, plan.prev_script_path, plan.prev_profile_id, plan.prev_profile, "rollback", plan.prev_local_port
+        plan,
+        plan.prev_script_path,
+        plan.prev_profile_id,
+        plan.prev_profile,
+        "rollback",
+        plan.prev_local_port,
+        force_hook=force_rb,
     )
     if rb_rc == 0 and _wait_local_health(plan.prev_local_port, plan.prev_profile):
         committed = _update_task_locked(
@@ -1382,7 +1402,16 @@ def _run_swap_phases_locked(plan: SwapPlan, pid_path: str, cutover_tracker: dict
             plan.target_raw_script,
             target_port,
         )
-    cut_rc = _invoke_hook_phase(plan, plan.target_script_path, plan.target_profile_id, plan.target_profile, "cutover", target_port)
+    force_cut = _ensure_clean_target_relay_port(plan, target_port, plan.target_profile)
+    cut_rc = _invoke_hook_phase(
+        plan,
+        plan.target_script_path,
+        plan.target_profile_id,
+        plan.target_profile,
+        "cutover",
+        target_port,
+        force_hook=force_cut,
+    )
     if cut_rc != 0 or not _wait_local_health(target_port, plan.target_profile):
         _append_slot_log(plan, f"ERROR: cutover failed for {plan.target_profile_id} (rc={cut_rc}); starting automatic rollback")
         rc = _execute_rollback(plan, started_at, target_port=target_port)

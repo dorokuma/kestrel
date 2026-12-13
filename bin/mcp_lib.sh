@@ -42,15 +42,16 @@ mcp_log() {
 }
 
 _mcp_is_transient_err_file() {
-  local ef="$1"
+  local ef="$1" tname="${2-}"
   [ -f "$ef" ] || return 1
-  "$MCP_PY" - "$ef" "$_MCP_LIB_ROOT/bin" <<'PY' 2>/dev/null
+  "$MCP_PY" - "$ef" "$_MCP_LIB_ROOT/bin" "$tname" <<'PY' 2>/dev/null
 import pathlib, re, sys
 raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").strip()
+tname = sys.argv[3] if len(sys.argv) > 3 else ""
 raw = re.sub(r"^(?:ERROR|ToolError):\s*", "", raw)
 sys.path.insert(0, sys.argv[2])
 from colab_mcp import is_reattachable_error_text
-sys.exit(0 if any(is_reattachable_error_text(re.sub(r"^(?:ERROR|ToolError):\s*", "", ln.strip())) for ln in ([raw] + raw.splitlines()) if ln.strip()) else 1)
+sys.exit(0 if any(is_reattachable_error_text(re.sub(r"^(?:ERROR|ToolError):\s*", "", ln.strip()), tool_name=tname) for ln in ([raw] + raw.splitlines()) if ln.strip()) else 1)
 PY
 }
 
@@ -173,7 +174,7 @@ mcp_call_reattach() (
     if [[ $rc -eq 130 || $rc -eq 143 ]]; then
       exit "$rc"
     fi
-    if { [[ $rc -eq 124 ]] || _mcp_is_transient_err_file "$errf"; } \
+    if { [[ $rc -eq 124 ]] || _mcp_is_transient_err_file "$errf" "$tool"; } \
        && [[ $(( $(date +%s) - t0 )) -lt 900 ]]; then
       mcp_log "mcp $tool: reattaching ($i/$attempts)"
       _mcp_run_child sleep 15 || true
@@ -212,7 +213,7 @@ PYEOF
   if [[ $rc -eq 130 || $rc -eq 143 ]]; then
     exit "$rc"
   fi
-  if [[ $rc -ne 0 ]] && { [[ $rc -eq 124 ]] || _mcp_is_transient_err_file "$errf"; }; then
+  if [[ $rc -ne 0 ]] && { [[ $rc -eq 124 ]] || _mcp_is_transient_err_file "$errf" "execute_code"; }; then
     mcp_log "mcp execute_code timed out; reattaching once with the same executionId"
     rc=0
     _mcp_run_child env COLAB_QUOTA_PROJECT="$MCP_QUOTA_PROJECT" timeout --foreground 320 "$MCP_PY" "$MCP_BIN" call execute_code "$args" >"$out_file" 2>"$errf" || rc=$?

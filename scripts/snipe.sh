@@ -1663,6 +1663,10 @@ for k, v in profs.items():
 pathlib.Path(prof_out).write_text(json.dumps(cur, ensure_ascii=False), encoding="utf-8")
 pathlib.Path(compat_out).write_text(json.dumps(compat, ensure_ascii=False), encoding="utf-8")
 PY
+mkdir -p "$KA/state/$SLOT"
+exec 8>"$KA/state/$SLOT/switch.lock"
+flock -x 8
+
 DEPLOY_RC=0
 DEPLOY_ERR_TAG=""
 if [ "$DEPLOY_ENV_RC" -ne 0 ]; then
@@ -1686,7 +1690,7 @@ else
   if grep -q "KESTREL_SUPPORTS_DEPLOY_PHASES" "$DEPLOY_PY" 2>/dev/null; then
     _EXTRA_DEPLOY_ARGS=(--profile "$PROFILE_ID" --phase full)
   fi
-  "$VENV_PY" "$DEPLOY_PY" "$RUNTIME_NAME" --account "$ACCT" --slot "$SLOT" --spec-label "$SPEC_LABEL" --local-port "$LOCAL_PORT" --log-file "$LOG" "${_EXTRA_DEPLOY_ARGS[@]}" &
+  "$VENV_PY" "$DEPLOY_PY" "$RUNTIME_NAME" --account "$ACCT" --slot "$SLOT" --spec-label "$SPEC_LABEL" --local-port "$LOCAL_PORT" --log-file "$LOG" "${_EXTRA_DEPLOY_ARGS[@]}" 8>&- &
   CHILD_PID=$!
   wait "$CHILD_PID" || DEPLOY_RC=$?
   CHILD_PID=""
@@ -1715,11 +1719,13 @@ if [ "$DEPLOY_RC" -eq 0 ]; then
   if [ -f "$KA/want/$SLOT" ]; then
     update_task_json "$SLOT" "online" "$RUNTIME_NAME"
   fi
+  exec 8>&-
   log "deployment completed and verified; sniper exiting cleanly (keepalive held by ${KEEPALIVE_UNIT})"
   exit 0
 else
   if [ -f "$KA/want/$SLOT" ]; then
     update_task_json "$SLOT" "deploy_failed" "$RUNTIME_NAME" "${DEPLOY_ERR_TAG:-rc=${DEPLOY_RC}}"
+    exec 8>&-
     log "ERROR: deployment failed (${DEPLOY_ERR_TAG:-rc=${DEPLOY_RC}})"
     LAST_ERR=$(tail -n 5 "$LOG" 2>/dev/null || true)
     LAST_ERR=$(sanitize_one_line "$LAST_ERR" 220)
@@ -1730,6 +1736,7 @@ else
       interruptible_sleep "$_fail_cd"
     fi
   else
+    exec 8>&-
     log "deployment exited after want/${SLOT} cleared (rc=${DEPLOY_RC})"
   fi
   exit "$DEPLOY_RC"

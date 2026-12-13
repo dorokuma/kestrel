@@ -610,7 +610,7 @@ try:
     d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}
 except Exception:
     sys.exit(0)
-if isinstance(d, dict) and d.get("status") == "online" and d.get("deploy_mode") == "deploy":
+if isinstance(d, dict) and d.get("status") in ("online", "deploy_failed") and d.get("deploy_mode") == "deploy":
     pt = int(d.get("local_port") or 0)
     pf = str(d.get("profile_id") or "").strip()
     if pt > 0 and pf:
@@ -620,8 +620,9 @@ PY
   [ -n "$meta" ] || return 0
   read -r _tw_port _tw_prof <<< "$meta"
   [ -n "$_tw_port" ] && [ -n "$_tw_prof" ] || return 0
-  local p_to="${KESTREL_TUNNEL_PROBE_TIMEOUT_SEC:-3}"
-  if curl -fsS --max-time "$p_to" -o /dev/null "http://127.0.0.1:${_tw_port}/health" 2>/dev/null; then
+  local p_to="${KESTREL_TUNNEL_PROBE_TIMEOUT_SEC:-3}" _tw_code
+  _tw_code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time "$p_to" "http://127.0.0.1:${_tw_port}/health" 2>/dev/null || echo "000")
+  if [ "$_tw_code" = "200" ] || [ "$_tw_code" = "503" ]; then
     rm -f "$M_STATE/tunnel-fails"
     return 0
   fi

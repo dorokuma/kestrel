@@ -45,17 +45,19 @@ _PERMANENT_NON_RATE_PREFIX_RE = re.compile(
 )
 _RESOURCE_EXHAUSTED_PREFIX_RE = re.compile(r"^RESOURCE_EXHAUSTED\s*:")
 _NON_RATE_QUOTA_RE = re.compile(
-    r"(?i)\b(?:GPU_UNAVAILABLE|TPU_UNAVAILABLE)\b|"
+    r"(?i)\b(?:GPU_UNAVAILABLE|TPU_UNAVAILABLE|accelerator|capacity|insufficient|"
+    r"concurrent|assignments?|stockout)\b|"
     r"too many (?:active |concurrent )?(?:runtimes|assignments|sessions)|"
     r"maximum .*(?:runtimes|assignments|sessions)|"
     r"(?:runtime|concurrency|session) limit|"
     r"already have the maximum|compute units"
 )
-_RATE_LIMIT_TEXT_RE = re.compile(
-    r"(?i)^HTTP\s+429\b|\b(?:quota exceeded|rate[- ]?limit(?:ed|exceeded)?|"
-    r"too many requests|per[- ]minute|requests per|execute code requests)\b"
+_EXPLICIT_RATE_FREQ_RE = re.compile(
+    r"(?i)\b(?:per[-_ ]minute|requests\s+per|rate[-_ ]?limit(?:ed|\s+exceeded)?|"
+    r"too\s+many\s+requests|execute\s+code\s+requests)\b"
 )
-_TRANSIENT_HTTP_RE = re.compile(r"^HTTP\s+(?:429|502|503|504)\b")
+_HTTP_429_HEAD_RE = re.compile(r"(?i)^HTTP\s+429\b")
+_TRANSIENT_HTTP_RE = re.compile(r"^HTTP\s+(?:502|503|504)\b")
 _DEADLINE_RE = re.compile(r"\bDEADLINE_EXCEEDED\b")
 _TRANSIENT_UNAVAILABLE_RE = re.compile(
     r"(?<!GPU_)(?<!TPU_)\bUNAVAILABLE\b|(?i:\b(?:currently|service|temporarily)\s+unavailable\b)"
@@ -75,7 +77,7 @@ def _extract_error_lead(text: str) -> str:
     return stripped
 
 
-def is_rate_limit_error_text(text: str) -> bool:
+def is_rate_limit_error_text(text: str, tool_name: str = "") -> bool:
     raw = str(text or "").strip()
     if not raw:
         return False
@@ -84,18 +86,23 @@ def is_rate_limit_error_text(text: str) -> bool:
         return False
     if _NON_RATE_QUOTA_RE.search(raw) or _NON_RATE_QUOTA_RE.search(lead):
         return False
-    return bool(_RATE_LIMIT_TEXT_RE.search(raw) or _RATE_LIMIT_TEXT_RE.search(lead))
+    has_freq = bool(_EXPLICIT_RATE_FREQ_RE.search(raw) or _EXPLICIT_RATE_FREQ_RE.search(lead))
+    if str(tool_name or "").strip() == "create_runtime":
+        return has_freq
+    return has_freq or bool(_HTTP_429_HEAD_RE.match(raw) or _HTTP_429_HEAD_RE.match(lead))
 
 
-def is_reattachable_error_text(text: str) -> bool:
+def is_reattachable_error_text(text: str, tool_name: str = "") -> bool:
     raw = str(text or "").strip()
     if not raw:
         return False
     lead = _extract_error_lead(raw)
     if _PERMANENT_NON_RATE_PREFIX_RE.match(raw) or _PERMANENT_NON_RATE_PREFIX_RE.match(lead):
         return False
-    if is_rate_limit_error_text(raw):
+    if is_rate_limit_error_text(raw, tool_name=tool_name):
         return True
+    if _HTTP_429_HEAD_RE.match(raw) or _HTTP_429_HEAD_RE.match(lead):
+        return False
     if _RESOURCE_EXHAUSTED_PREFIX_RE.match(raw) or _RESOURCE_EXHAUSTED_PREFIX_RE.match(lead):
         return False
     if _TRANSIENT_HTTP_RE.match(raw) or "no json-rpc result in sse response stream" in raw.lower():
@@ -132,10 +139,11 @@ def _quota_backoff_bounds() -> tuple[float, float, float]:
 class ToolError(RuntimeError):
     """A tool call that came back with isError, or a JSON-RPC error."""
 
-    def __init__(self, text: str, retry_after: float | None = None):
+    def __init__(self, text: str, retry_after: float | None = None, tool_name: str = ""):
         super().__init__(text)
-        self.reattach = is_reattachable_error_text(text)
-        self.rate_limited = is_rate_limit_error_text(text)
+        self.tool_name = tool_name
+        self.reattach = is_reattachable_error_text(text, tool_name=tool_name)
+        self.rate_limited = is_rate_limit_error_text(text, tool_name=tool_name)
         self.retry_after = retry_after
 
 
@@ -253,21 +261,21 @@ class ColabMCP:
             headers(token_path=self.token_file, project_override=self.quota_project, force_refresh=True)
         )
 
-    def _decode_rpc_response(self, resp: requests.Response, req_id: int) -> dict:
+    def _decode_rpc_response(self, resp: requests.Response, req_id: int, tool_name: str = "") -> dict:
         retry_after = _parse_retry_after_seconds(resp.headers.get("Retry-After"))
         if resp.status_code >= 400:
             err_body = _decode_utf8_response_body(resp)[:1000]
-            raise ToolError(f"HTTP {resp.status_code}: {err_body}", retry_after=retry_after)
+            raise ToolError(f"HTTP {resp.status_code}: {err_body}", retry_after=retry_after, tool_name=tool_name)
         ctype = str(resp.headers.get("content-type", "") or "").lower()
         if ctype.startswith("text/event-stream"):
             msg = _read_sse_terminal_message(resp, req_id)
         else:
             msg = _parse_plain_json_rpc(resp)
         if "error" in msg:
-            raise ToolError(json.dumps(msg["error"], ensure_ascii=False), retry_after=retry_after)
+            raise ToolError(json.dumps(msg["error"], ensure_ascii=False), retry_after=retry_after, tool_name=tool_name)
         return msg["result"]
 
-    def _rpc_once(self, method: str, params: dict | None = None) -> dict:
+    def _rpc_once(self, method: str, params: dict | None = None, tool_name: str = "") -> dict:
         req_id = next(self._ids)
         body: dict[str, object] = {"jsonrpc": "2.0", "id": req_id, "method": method}
         if params is not None:
@@ -277,19 +285,20 @@ class ColabMCP:
                 if resp.status_code == 401 and auth_attempt == 0:
                     self._refresh_auth_headers()
                     continue
-                return self._decode_rpc_response(resp, req_id)
-        raise ToolError("HTTP 401: authentication retry exhausted")
+                return self._decode_rpc_response(resp, req_id, tool_name=tool_name)
+        raise ToolError("HTTP 401: authentication retry exhausted", tool_name=tool_name)
 
-    def _run_with_quota_backoff(self, label: str, fn):
+    def _run_with_quota_backoff(self, label: str, fn, quota_deadline: float | None = None):
         init_s, max_s, budget_s = _quota_backoff_bounds()
-        deadline = time.monotonic() + budget_s
+        deadline = (time.monotonic() + budget_s) if quota_deadline is None else quota_deadline
         hits = 0
         while True:
             try:
                 return fn()
             except ToolError as exc:
                 rem = deadline - time.monotonic()
-                if not exc.rate_limited or budget_s <= 0.0 or rem <= 0.0:
+                is_rl = exc.rate_limited and is_rate_limit_error_text(str(exc), tool_name=label)
+                if not is_rl or budget_s <= 0.0 or rem <= 0.0:
                     raise
                 raw_wait = exc.retry_after if exc.retry_after is not None else min(max_s, init_s * (1.5**hits))
                 sleep_s = min(rem, max(0.0, raw_wait))
@@ -309,10 +318,10 @@ class ColabMCP:
         return self._rpc("tools/list")["tools"]
 
     def _call_once(self, name: str, call_args: dict) -> dict:
-        result = self._rpc_once("tools/call", {"name": name, "arguments": call_args})
+        result = self._rpc_once("tools/call", {"name": name, "arguments": call_args}, tool_name=name)
         text = "".join(c.get("text", "") for c in result.get("content", []) if c.get("type") == "text")
         if result.get("isError"):
-            raise ToolError(text or json.dumps(result, ensure_ascii=False))
+            raise ToolError(text or json.dumps(result, ensure_ascii=False), tool_name=name)
         if "structuredContent" in result:
             return result["structuredContent"]
         try:
@@ -320,9 +329,13 @@ class ColabMCP:
         except json.JSONDecodeError:
             return {"text": text}
 
-    def call(self, name: str, arguments: dict | None = None) -> dict:
+    def call(self, name: str, arguments: dict | None = None, *, quota_deadline: float | None = None) -> dict:
         call_args = self._prepare_idempotent_args(name, arguments)
-        return self._run_with_quota_backoff(name, lambda: self._call_once(name, call_args))
+        return self._run_with_quota_backoff(
+            name,
+            lambda: self._call_once(name, call_args),
+            quota_deadline=quota_deadline,
+        )
 
     def _prepare_idempotent_args(self, name: str, arguments: dict | None) -> dict:
         call_args = dict(arguments or {})
@@ -340,11 +353,14 @@ class ColabMCP:
     def call_reattaching(self, name: str, arguments: dict, attempts: int = 20) -> dict:
         """Repeat an identical call while the endpoint says the work is still in progress."""
         call_args = self._prepare_idempotent_args(name, arguments)
+        _, _, budget_s = _quota_backoff_bounds()
+        shared_deadline = time.monotonic() + budget_s
         for attempt in range(1, attempts + 1):
             try:
-                return self.call(name, call_args)
+                return self.call(name, call_args, quota_deadline=shared_deadline)
             except ToolError as exc:
-                if not exc.reattach or attempt == attempts:
+                exhausted = exc.rate_limited and time.monotonic() >= shared_deadline
+                if exhausted or not exc.reattach or attempt == attempts:
                     raise
                 print(f"  {name}: {str(exc)[:80]} -- reattaching ({attempt})", file=sys.stderr, flush=True)
                 self._sleep_before_retry(attempt)

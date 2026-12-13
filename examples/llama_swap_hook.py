@@ -396,6 +396,25 @@ def _update_dl_progress(
         prog["message"] = f"downloading {label} ({downloaded // (1024 * 1024)} MiB)"
 
 
+def _should_attach_runner_hf_token(url: str, hf_tok: str) -> bool:
+    import urllib.parse
+
+    if not hf_tok:
+        return False
+    parts = urllib.parse.urlsplit(str(url or "").strip())
+    if parts.scheme not in ("https", "http") or parts.username or parts.password or "@" in (parts.netloc or ""):
+        return False
+    host = (parts.hostname or "").strip().lower()
+    is_hf = parts.scheme == "https" and (
+        host in ("huggingface.co", "hf.co") or host.endswith(".huggingface.co") or host.endswith(".hf.co")
+    )
+    is_loopback = host in ("127.0.0.1", "localhost", "::1")
+    if not (is_hf or is_loopback):
+        return False
+    q_keys = {k.strip().lower() for k, _ in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)}
+    return not bool(q_keys & {"x-amz-signature", "signature", "sig", "x-goog-signature"})
+
+
 def _download_url_to_part(
     url: str, part_p: str, label: str, span_start: float, base_span: float, prog: dict, prog_lock: object
 ) -> str:
@@ -403,13 +422,27 @@ def _download_url_to_part(
     import urllib.error
     import urllib.request
 
+    class _RunnerAuthRedirect(urllib.request.HTTPRedirectHandler):
+        def __init__(self, tok: str) -> None:
+            super().__init__()
+            self._tok = tok
+
+        def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[no-untyped-def]
+            nreq = super().redirect_request(req, fp, code, msg, headers, newurl)
+            if nreq is not None and not _should_attach_runner_hf_token(newurl, self._tok):
+                for hk in ("Authorization", "authorization"):
+                    nreq.headers.pop(hk, None)
+                    nreq.unredirected_hdrs.pop(hk, None)
+            return nreq
+
     h = hashlib.sha256()
     downloaded = 0
     total_len = 0
     hf_tok = os.environ.get("HF_TOKEN", "").strip()
-    hdrs = {"Authorization": f"Bearer {hf_tok}"} if (hf_tok and url.startswith(("http://", "https://")) and "@" not in url.split("/", 3)[2]) else {}
+    hdrs = {"Authorization": f"Bearer {hf_tok}"} if _should_attach_runner_hf_token(url, hf_tok) else {}
+    opener = urllib.request.build_opener(_RunnerAuthRedirect(hf_tok))
     try:
-        with urllib.request.urlopen(urllib.request.Request(url, headers=hdrs), timeout=60) as resp:
+        with opener.open(urllib.request.Request(url, headers=hdrs), timeout=60) as resp:
             total_len = _expected_content_length(resp.headers)
             fd = os.open(part_p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             since_flush = 0
@@ -757,11 +790,11 @@ first_exit_p = os.environ.get("KESTREL_TUNNEL_FIRST_EXIT", "")
 restart_s = max(0.05, float(os.environ.get("KESTREL_TUNNEL_RESTART_SEC") or 3.0))
 grace_s = max(0.05, float(os.environ.get("KESTREL_TUNNEL_INIT_GRACE_SEC") or 0.45))
 stop_flag = False
+child_pgid = 0
 cur_child = None
 
 
-def _set_pdeathsig():
-    os.setsid()
+def _set_pdeathsig_only():
     try:
         libc = ctypes.CDLL("libc.so.6")
         libc.prctl(1, int(signal.SIGTERM), 0, 0, 0)
@@ -769,31 +802,15 @@ def _set_pdeathsig():
         pass
 
 
-def _kill_child(proc):
-    if proc is None or proc.poll() is not None:
-        return
-    for sig, w_s in ((signal.SIGTERM, 0.8), (signal.SIGKILL, 0.2)):
-        if proc.poll() is not None:
-            return
-        try:
-            os.killpg(proc.pid, sig)
-        except OSError:
-            try:
-                proc.send_signal(sig)
-            except OSError:
-                return
-        try:
-            proc.wait(timeout=w_s)
-            return
-        except subprocess.TimeoutExpired:
-            continue
-
-
 def _on_term(_signum, _frame):
     global stop_flag
     stop_flag = True
-    _kill_child(cur_child)
-    raise SystemExit(0)
+    pgid = child_pgid
+    if pgid > 1:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            pass
 
 
 for _sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -809,14 +826,30 @@ while not stop_flag:
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=err_fd,
-            preexec_fn=_set_pdeathsig,
+            start_new_session=True,
+            preexec_fn=_set_pdeathsig_only,
         )
+        child_pgid = int(cur_child.pid)
     finally:
         os.close(err_fd)
-    rc = cur_child.wait()
-    cur_child = None
     if stop_flag:
         break
+    rc = 0
+    while not stop_flag:
+        try:
+            wpid, wst = os.waitpid(child_pgid, os.WNOHANG)
+        except ChildProcessError:
+            rc = 0
+            break
+        except InterruptedError:
+            continue
+        if wpid == child_pgid:
+            rc = os.waitstatus_to_exitcode(wst)
+            break
+        time.sleep(0.05)
+    if stop_flag:
+        break
+    child_pgid = 0
     if first_run and (time.monotonic() - t0) < grace_s:
         if first_exit_p:
             pathlib.Path(first_exit_p).write_text(str(rc), encoding="utf-8")
@@ -824,7 +857,39 @@ while not stop_flag:
     first_run = False
     end_sleep = time.monotonic() + restart_s
     while not stop_flag and time.monotonic() < end_sleep:
-        time.sleep(min(0.1, max(0.01, end_sleep - time.monotonic())))
+        time.sleep(min(0.05, max(0.01, end_sleep - time.monotonic())))
+
+pgid = child_pgid
+if pgid > 1:
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except OSError:
+        pass
+    dl = time.monotonic() + 0.6
+    while time.monotonic() < dl:
+        try:
+            os.waitpid(pgid, os.WNOHANG)
+        except ChildProcessError:
+            pass
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            pgid = 0
+            break
+        except PermissionError:
+            pass
+        time.sleep(0.02)
+    if pgid > 1:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            os.waitpid(pgid, 0)
+        except ChildProcessError:
+            pass
+if cur_child is not None:
+    cur_child.returncode = 0
 """
 
 _REMOTE_PREPULL_WORKER_BODY = r"""# KESTREL_PREPULL_WORKER
@@ -839,6 +904,7 @@ import subprocess
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 _OCT_RE = re.compile(r"\\([0-7]{3})")
@@ -1020,9 +1086,42 @@ def _with_flock(lock_p, fn):
             fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
+def _should_attach_hf_token(u, hf_tok):
+    if not hf_tok:
+        return False
+    parts = urllib.parse.urlsplit(str(u or "").strip())
+    if parts.scheme not in ("https", "http") or parts.username or parts.password or "@" in (parts.netloc or ""):
+        return False
+    host = (parts.hostname or "").strip().lower()
+    is_hf = parts.scheme == "https" and (
+        host in ("huggingface.co", "hf.co") or host.endswith(".huggingface.co") or host.endswith(".hf.co")
+    )
+    is_loopback = host in ("127.0.0.1", "localhost", "::1")
+    if not (is_hf or is_loopback):
+        return False
+    q_keys = {k.strip().lower() for k, _ in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)}
+    if q_keys & {"x-amz-signature", "signature", "sig", "x-goog-signature"}:
+        return False
+    return True
+
+
+class _SafeAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, hf_tok):
+        super().__init__()
+        self._hf_tok = hf_tok
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and not _should_attach_hf_token(newurl, self._hf_tok):
+            for hk in ("Authorization", "authorization"):
+                new_req.headers.pop(hk, None)
+                new_req.unredirected_hdrs.pop(hk, None)
+        return new_req
+
+
 def _build_dl_headers(u, offset, hf_tok):
     hdrs = {}
-    if hf_tok and u.startswith(("http://", "https://")) and "@" not in u.split("/", 3)[2]:
+    if _should_attach_hf_token(u, hf_tok):
         hdrs["Authorization"] = f"Bearer {hf_tok}"
     if offset > 0 and u.startswith(("http://", "https://")):
         hdrs["Range"] = f"bytes={offset}-"
@@ -1033,19 +1132,28 @@ def _is_valid_206_resume(resp, offset):
     st_code = int(getattr(resp, "status", None) or resp.getcode() or 200)
     if st_code != 206 or offset <= 0:
         return False
-    cr = str(resp.headers.get("Content-Range") or "").strip()
-    return (not cr) or cr.lower().startswith(f"bytes {offset}-")
+    cr = str(resp.headers.get("Content-Range") or "").strip().lower()
+    return bool(cr) and cr.startswith(f"bytes {offset}-")
 
 
-def _stream_once_to_part(u, part_p, label, hf_tok):
+def _stream_once_to_part(u, part_p, label, hf_tok, want_h=""):
     offset = os.path.getsize(part_p) if os.path.isfile(part_p) else 0
     req = urllib.request.Request(u, headers=_build_dl_headers(u, offset, hf_tok))
+    opener = urllib.request.build_opener(_SafeAuthRedirectHandler(hf_tok))
     hasher = hashlib.sha256()
     got_new = 0
     exp_len = 0
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with opener.open(req, timeout=60) as resp:
+            st_code = int(getattr(resp, "status", None) or resp.getcode() or 200)
             resuming = _is_valid_206_resume(resp, offset)
+            if st_code == 206 and not resuming:
+                if os.path.exists(part_p):
+                    try:
+                        os.unlink(part_p)
+                    except OSError:
+                        pass
+                raise _TransientDownloadError(f"invalid 206 Content-Range for {label}")
             exp_len = _expected_cl(resp.headers)
             if resuming:
                 _update_hash_from_file(part_p, hasher, max_bytes=offset)
@@ -1073,7 +1181,9 @@ def _stream_once_to_part(u, part_p, label, hf_tok):
     except urllib.error.HTTPError as he:
         hc = int(he.code)
         he.close()
-        if hc == 416 and offset > 0 and os.path.exists(part_p):
+        if hc == 416 and offset > 0 and os.path.isfile(part_p):
+            if want_h and _hash_file(part_p) == want_h:
+                return want_h
             try:
                 os.unlink(part_p)
             except OSError:
@@ -1089,12 +1199,12 @@ def _stream_once_to_part(u, part_p, label, hf_tok):
     return hasher.hexdigest()
 
 
-def _stream_url_with_resume(u, part_p, label, hf_tok):
+def _stream_url_with_resume(u, part_p, label, hf_tok, want_h=""):
     retry_pause = max(0.01, float(os.environ.get("KESTREL_DL_RETRY_DELAY_SEC") or 1.0))
     last_err = None
     for attempt in range(1, 4):
         try:
-            return _stream_once_to_part(u, part_p, label, hf_tok)
+            return _stream_once_to_part(u, part_p, label, hf_tok, want_h=want_h)
         except _TransientDownloadError as exc:
             last_err = exc
             if attempt < 3:
@@ -1111,7 +1221,7 @@ def _download_weight_locked(p, u, want_h, mounts_txt, hf_tok):
     _check_not_ramfs(p, mounts_txt)
     _sweep_legacy_random_parts(p)
     part_p = p + ".part"
-    got_h = _stream_url_with_resume(u, part_p, os.path.basename(p), hf_tok)
+    got_h = _stream_url_with_resume(u, part_p, os.path.basename(p), hf_tok, want_h=want_h)
     if want_h and got_h != want_h:
         if os.path.exists(part_p):
             try:
@@ -2055,17 +2165,95 @@ if cfg_changed:
         awrite(bak_p, cur_txt)
     awrite(cfg_p, desired_yaml)
 
-direct_d = "/content/kestrel-direct"
-if not was_alive:
-    if os.path.isdir(direct_d) and os.path.abspath(direct_d) != os.path.abspath(root_d):
-        for fn in ("server.pid", "tunnel.pid"):
-            dp_pid, dp_st = parse_pid_record(os.path.join(direct_d, fn))
-            if dp_pid > 1:
-                terminate_pid_group(dp_pid, dp_st)
+def is_live_any_pid(pid, exp_start=""):
+    if pid <= 1 or not os.path.isfile(f"/proc/{pid}/cmdline"):
+        return False
+    state_ch, cur_start = proc_stat_info(pid)
+    if not state_ch or state_ch == "Z":
+        return False
+    if exp_start and cur_start and cur_start != exp_start:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _signal_any_pid_and_group(pid, sig):
+    my_pgid = os.getpgrp()
+    try:
+        pgid = os.getpgid(pid)
+    except OSError:
+        pgid = 0
+    if pgid > 1 and pgid != my_pgid:
+        try:
+            os.killpg(pgid, sig)
+        except OSError:
+            pass
+    try:
+        os.kill(pid, sig)
+    except OSError:
+        pass
+
+
+def terminate_any_pid_group(pid, exp_start="", wait_term=2.0):
+    for sig, wait_s in ((signal.SIGTERM, wait_term), (signal.SIGKILL, 1.5)):
+        if not is_live_any_pid(pid, exp_start):
+            return
+        _signal_any_pid_and_group(pid, sig)
+        dl = time.monotonic() + wait_s
+        while time.monotonic() < dl and is_live_any_pid(pid, exp_start):
+            time.sleep(0.05)
+
+
+def retire_legacy_direct_server(direct_d):
+    vram_grace_s = max(0.2, float(os.environ.get("KESTREL_VRAM_RELEASE_GRACE_SEC") or 8.0))
+    if direct_d and os.path.isdir(direct_d) and os.path.abspath(direct_d) != os.path.abspath(root_d):
+        spid, sst = parse_pid_record(os.path.join(direct_d, "server.pid"))
+        if spid > 1:
+            terminate_any_pid_group(spid, sst, wait_term=vram_grace_s)
+        tpid, tst = parse_pid_record(os.path.join(direct_d, "tunnel.pid"))
+        if tpid > 1:
+            terminate_any_pid_group(tpid, tst, wait_term=1.5)
+        for fn in ("server.pid", "tunnel.pid", "tunnel.spec"):
             try:
                 os.unlink(os.path.join(direct_d, fn))
             except OSError:
                 pass
+    if not os.path.isdir("/proc"):
+        return
+    my_pid = os.getpid()
+    victims = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid <= 1 or pid == my_pid or not is_live_any_pid(pid):
+            continue
+        try:
+            cmd_b = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
+        except OSError:
+            continue
+        if b"KESTREL_TUNNEL_SUPERVISOR" in cmd_b or b"KESTREL_PREPULL_WORKER" in cmd_b:
+            continue
+        if b"llama-server" in cmd_b:
+            victims.append(pid)
+            _signal_any_pid_and_group(pid, signal.SIGTERM)
+    dl = time.monotonic() + vram_grace_s
+    while victims and time.monotonic() < dl and any(is_live_any_pid(p) for p in victims):
+        time.sleep(0.05)
+    for pid in victims:
+        if is_live_any_pid(pid):
+            _signal_any_pid_and_group(pid, signal.SIGKILL)
+    dl_kill = time.monotonic() + 1.5
+    while victims and time.monotonic() < dl_kill and any(is_live_any_pid(p) for p in victims):
+        time.sleep(0.05)
+
+
+direct_d = str(P.get("legacy_direct_dir") or "/content/kestrel-direct").strip() or "/content/kestrel-direct"
+if not was_alive:
+    retire_legacy_direct_server(direct_d)
     clear_stray_listen_port(P["listen"])
     swap_log = os.path.join(root_d, "llama-swap.log")
     sw_pid, sw_st = spawn_double_fork([swap_bin, "-config", cfg_p, "-listen", P["listen"], "-watch-config"], stdout_path=swap_log, stderr_path=swap_log)
@@ -3221,6 +3409,7 @@ def _build_remote_cutover_code(
     download_url: str = "",
     specs_manifest: dict[str, dict] | None = None,
     force: bool = False,
+    legacy_direct_dir: str = "/content/kestrel-direct",
 ) -> str:
     specs_json = (
         json.dumps(specs_manifest, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
@@ -3230,6 +3419,7 @@ def _build_remote_cutover_code(
     params_json = json.dumps(
         {
             "root_dir": root_dir,
+            "legacy_direct_dir": str(legacy_direct_dir or "/content/kestrel-direct").strip() or "/content/kestrel-direct",
             "listen": listen_addr,
             "yaml": yaml_text,
             "profile": active_pid,
@@ -3376,6 +3566,9 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
 
         _emit_log(f"STAGE=start_llama_server phase={phase} profile={active_pid} model={active_mid or '-'}", ns.log_file)
+        raw_sw = active_prof.get("llama_swap")
+        sw_d = raw_sw if isinstance(raw_sw, dict) else {}
+        legacy_direct_d = str(sw_d.get("legacy_direct_dir") or active_prof.get("legacy_direct_dir") or "/content/kestrel-direct").strip() or "/content/kestrel-direct"
         cut_code = _build_remote_cutover_code(
             yaml_text,
             active_pid,
@@ -3384,6 +3577,7 @@ def main(argv: list[str] | None = None) -> int:
             tunnel_cmd,
             specs_manifest=specs_manifest,
             force=bool(ns.force),
+            legacy_direct_dir=legacy_direct_d,
         )
         out = _mcp_exec_checked(mcp, session, cut_code)
         _emit_log(f"STAGE=ready {out.strip()}", ns.log_file)
