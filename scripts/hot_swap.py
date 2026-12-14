@@ -97,25 +97,51 @@ for root_d in ("/content/kestrel-swap", "/content/kestrel-direct"):
         except OSError:
             pass
 
-self_pid = os.getpid()
-markers = (
-    b"llama-swap",
-    b"llama-server",
-    b"KESTREL_PREPULL_WORKER",
-    b"kestrel_model_runner.py",
-    b"KESTREL_TUNNEL_SUPERVISOR",
-)
-for entry in os.listdir("/proc") if os.path.isdir("/proc") else ():
+_proc_root = os.environ.get("KESTREL_PROC_ROOT") or "/proc"
+_ancestors = {os.getpid()}
+_cur_p = os.getpid()
+for _ in range(64):
+    try:
+        _st_txt = pathlib.Path(f"{_proc_root}/{_cur_p}/stat").read_text(encoding="utf-8", errors="replace")
+        _rp = _st_txt.rfind(")")
+        if _rp < 0:
+            break
+        _ppid = int(_st_txt[_rp + 2:].split()[1])
+    except Exception:
+        break
+    if _ppid <= 1 or _ppid in _ancestors:
+        break
+    _ancestors.add(_ppid)
+    _cur_p = _ppid
+
+
+def _matches_rollback_target(cmd_bytes):
+    argv = [a for a in cmd_bytes.split(b"\x00") if a]
+    if not argv:
+        return False
+    arg0 = os.path.basename(argv[0])
+    if arg0 in (b"llama-swap", b"llama-server"):
+        return True
+    if arg0.startswith(b"python") or arg0 in (b"sh", b"bash", b"dash"):
+        if any(os.path.basename(a) in (b"llama-swap", b"llama-server", b"kestrel_model_runner.py", b"run_llama_server.sh") for a in argv[1:4]):
+            return True
+    if arg0.startswith(b"python") and len(argv) >= 3 and argv[1] == b"-c":
+        if b"KESTREL_PREPULL_WORKER" in argv[2] or b"KESTREL_TUNNEL_SUPERVISOR" in argv[2]:
+            return True
+    return False
+
+
+for entry in (os.listdir(_proc_root) if os.environ.get("KESTREL_SKIP_PROC_RETIRE") != "1" and os.path.isdir(_proc_root) else ()):
     if not entry.isdigit():
         continue
     pid = int(entry)
-    if pid <= 1 or pid == self_pid or not _is_live_pid(pid):
+    if pid <= 1 or pid in _ancestors or not _is_live_pid(pid):
         continue
     try:
-        cmd_b = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
+        cmd_b = pathlib.Path(f"{_proc_root}/{pid}/cmdline").read_bytes()
     except OSError:
         continue
-    if any(tok in cmd_b for tok in markers):
+    if _matches_rollback_target(cmd_b):
         try:
             os.kill(pid, signal.SIGTERM)
             tracked.append((pid, "", False))
@@ -1099,7 +1125,7 @@ def _rollback_to_deploy_profile(plan: SwapPlan, prev_name: str, tgt_name: str, t
         if not committed:
             return EXIT_SLOT_ABORTED
         _append_slot_log(plan, f"[deploy] STAGE=ready rollback succeeded; restored {plan.prev_profile_id} on :{plan.prev_local_port}")
-        _notify_telegram(plan, f"↩️ [{plan.slot}] 换模至 {tgt_name} 失败，已自动回滚恢复原模型 {prev_name}（:{plan.prev_local_port} 在线，未退卡）")
+        _notify_telegram(plan, f"⚠️ 切换 {tgt_name} 失败，已自动恢复为 {prev_name}，服务未中断")
         return EXIT_CUTOVER_FAILED
 
     committed = _update_task_locked(
@@ -1113,7 +1139,7 @@ def _rollback_to_deploy_profile(plan: SwapPlan, prev_name: str, tgt_name: str, t
     if not committed:
         return EXIT_SLOT_ABORTED
     _append_slot_log(plan, f"ERROR: hot-swap cutover and rollback both failed; runtime {plan.runtime} kept alive")
-    _notify_telegram(plan, f"❌ [{plan.slot}] 换模至 {tgt_name} 及自动回滚均失败，实例 {plan.runtime} 仍保持保活未退卡")
+    _notify_telegram(plan, "🔴 切换模型失败且无法自动恢复，可点「硬件与日志」查看详情")
     return EXIT_CUTOVER_FAILED
 
 
@@ -1147,7 +1173,7 @@ def _execute_rollback(plan: SwapPlan, started_at: float, target_port: int = 0) -
     if not committed:
         return EXIT_SLOT_ABORTED
     _append_slot_log(plan, "[deploy] rollback restored keepalive_only state (local_port=0, runtime preserved)")
-    _notify_telegram(plan, f"↩️ [{plan.slot}] 热升级部署 {tgt_name} 失败，已回退为纯保活在线（未退卡）")
+    _notify_telegram(plan, f"⚠️ 切换 {tgt_name} 失败，已回退为保活待机（未退卡）")
     return EXIT_CUTOVER_FAILED
 
 
@@ -1299,7 +1325,7 @@ def _run_prepull_step(plan: SwapPlan, started_at: float, prev_name: str, tgt_nam
     if not _update_task_locked(plan, {"last_error": f"prepull_failed:{plan.target_profile_id}:rc={pre_rc}"}):
         return EXIT_SLOT_ABORTED
     _append_slot_log(plan, f"ERROR: hot-swap prepull failed (rc={pre_rc}); active model {prev_name} kept online")
-    _notify_telegram(plan, f"⚠️ [{plan.slot}] 预拉取模型 {tgt_name} 失败 (rc={pre_rc})，原模型 {prev_name} 继续在线未中断")
+    _notify_telegram(plan, f"⚠️ 预加载新模型 {tgt_name} 失败，当前 {prev_name} 继续可用未中断")
     return EXIT_PREPULL_FAILED
 
 
@@ -1337,8 +1363,7 @@ def _commit_cutover_success(plan: SwapPlan, target_port: int, prev_name: str, tg
         plan, f"ACTION=switch slot={plan.slot} from={plan.prev_profile_id or 'keepalive-only'} to={plan.target_profile_id} port={target_port}"
     )
     _append_slot_log(plan, f"[deploy] STAGE=ready hot-swap completed profile={plan.target_profile_id} port={target_port}")
-    port_tag = f":{target_port} · " if target_port > 0 else ""
-    _notify_telegram(plan, f"✅ [{plan.slot}] 原机换模完成：{prev_name} → {tgt_name}（{port_tag}实例未退卡）")
+    _notify_telegram(plan, f"✅ 已切换为 {tgt_name}（原：{prev_name}），直接可用")
     return EXIT_OK
 
 
