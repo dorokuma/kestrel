@@ -3657,42 +3657,92 @@ def collect_snapshot(profile: dict, token: str = "", chat_id: str = "") -> dict:
 
 
 def _format_online_panel_title(
-    short_name: str, cnt: int, degraded_online: list[dict], degraded_bound_cnt: int
+    names: list[str], degraded_online: list[dict], degraded_bound_cnt: int
 ) -> str:
+    uniq = list(dict.fromkeys(n for n in names if n))
+    primary = uniq[0] if uniq else ""
+    cnt = max(len(names), 1)
     if degraded_bound_cnt > 0:
-        return f"⚠️ <b>{esc(short_name)} · 在线 {cnt} 槽位（+{degraded_bound_cnt} 服务异常）</b>"
+        return f"⚠️ <b>{esc(primary)} · 运行中（{cnt} 台 · +{degraded_bound_cnt} 服务异常）</b>"
     if degraded_online:
         if cnt > 1:
-            return f"⚠️ <b>{esc(short_name)} · 在线 {cnt} 槽位（{len(degraded_online)} 心跳异常）</b>"
-        return f"⚠️ <b>{esc(short_name)} · 运行中（心跳异常）</b>"
-    return f"🟢 <b>{esc(short_name)} · 在线 {cnt} 槽位</b>" if cnt > 1 else f"🟢 <b>{esc(short_name)} · 运行中</b>"
+            return f"⚠️ <b>{esc(primary)} · 运行中（{len(degraded_online)} 台心跳异常）</b>"
+        return f"⚠️ <b>{esc(primary)} · 运行中（心跳异常）</b>"
+    if cnt > 1:
+        if len(uniq) > 1:
+            return f"🟢 <b>运行中 · {cnt} 个模型在线</b>"
+        return f"🟢 <b>运行中 · {esc(primary)}（{cnt} 台）</b>"
+    return f"🟢 <b>运行中 · {esc(primary)}</b>"
 
 
-def _build_panel_header(
-    short_name: str,
-    snap: dict,
-    online_slots: list[dict],
-    degraded_online: list[dict],
-    busy_slots: list[dict],
-    sniper_active: bool,
-    degraded_bound_cnt: int = 0,
-) -> tuple[str, str]:
-    if online_slots or snap.get("health_ok"):
-        title = _format_online_panel_title(short_name, max(len(online_slots), 1), degraded_online, degraded_bound_cnt)
-    elif degraded_bound_cnt > 0:
-        title = f"🟠 <b>{esc(short_name)} · 服务异常（{degraded_bound_cnt} 槽位保卡中）</b>"
-    elif sniper_active:
-        title = f"🟡 <b>{esc(short_name)} · 抢卡/部署中（{max(len(busy_slots), 1)} 槽位）</b>"
-    else:
-        title = f"⚪ <b>{esc(short_name)} · 空闲待命</b>"
+def _panel_tier_label(aid: str, accts_map: dict[str, dict]) -> str:
+    acfg = accts_map.get(aid) or {}
+    t = str(acfg.get("tier") or "").strip()
+    if not t:
+        t = str(ACCOUNT_TIER_MAP.get(aid, "") or "").strip()
+    return t or "账号"
 
-    if snap.get("ka_state") != "active":
-        ka_word = "保活异常"
-    elif degraded_online:
-        ka_word = "⚠️ 心跳异常"
-    else:
-        ka_word = "保活正常"
-    return title, ka_word
+
+def _slot_model_name(s: dict, fallback: str) -> str:
+    for key in ("running_short", "profile_short"):
+        v = str(s.get(key) or "").strip()
+        if v:
+            return v
+    return fallback
+
+
+_ALERT_SLOT_REASONS = {
+    "quota_capped": "并发上限停抢",
+    "entitlement_error": "无卡型权限停抢",
+    "deploy_failed": "部署失败（保卡中）",
+    "tunnel_down": "隧道失联（实例在线）",
+    "dead": "实例失联",
+}
+
+
+def _slot_needs_detail_line(s: dict) -> bool:
+    """单槽位面板在存在热切进度或心跳异常时退回详情行展示。"""
+    ea = s.get("exec_alert")
+    sw = s.get("switch_state")
+    return bool(isinstance(ea, dict) and ea) or bool(isinstance(sw, dict) and sw.get("to_profile"))
+
+
+def _format_panel_slot_line(s: dict, fallback_name: str) -> str:
+    name = esc(_slot_model_name(s, fallback_name))
+    tier = str(s.get("tier") or "").strip()
+    spec = str(s.get("spec_short") or "GPU").strip()
+    cfg = f"（{esc(tier)} · <b>{esc(spec)}</b>）" if tier else f"（<b>{esc(spec)}</b>）"
+    ea = s.get("exec_alert")
+    if isinstance(ea, dict) and ea:
+        fails = int(ea.get("fails") or 0)
+        cnt = f"，连续 {fails} 次" if fails > 0 else ""
+        return f"• ⚠️ 异常 · {name}{cfg} · 心跳异常{cnt}"
+    st = str(s.get("state") or "")
+    sw = s.get("switch_state")
+    if isinstance(sw, dict) and sw.get("to_profile"):
+        to_lbl = str(sw.get("to_name") or sw["to_profile"])
+        ph_lbl = str(sw.get("phase_label") or sw.get("phase") or "换模中")
+        return f"• 🟢 {name}{cfg} [🔄 热切 → {esc(to_lbl)} · {esc(ph_lbl)}]"
+    if st in ("sniping", "deploying"):
+        return f"• ⏳ 启动中 · {name}{cfg}"
+    reason = _ALERT_SLOT_REASONS.get(st, "")
+    if reason:
+        return f"• ⚠️ 异常 · {name}{cfg} — {esc(reason)}"
+    return f"• 🟢 {name}{cfg}"
+
+
+def _estimate_pool_hours(snap: dict) -> int | None:
+    cu_by_acct = snap.get("cu_by_acct")
+    if not isinstance(cu_by_acct, dict):
+        return None
+    vals: list[int] = []
+    for info in cu_by_acct.values():
+        if not isinstance(info, dict) or not info.get("ok"):
+            continue
+        rate, hours = estimate_remaining_hours(info.get("balance"), info.get("rate"))
+        if rate is not None and rate > 0 and hours is not None:
+            vals.append(int(hours))
+    return min(vals) if vals else None
 
 
 def _render_panel_cu_lines(snap: dict, accts_map: dict[str, dict]) -> list[str]:
@@ -3702,7 +3752,7 @@ def _render_panel_cu_lines(snap: dict, accts_map: dict[str, dict]) -> list[str]:
         if not cu_keys:
             return ["• ⚠️ 尚未在 <code>profiles.json</code> 配置 Colab 账号"]
         return [
-            format_cu_line(_account_display_label(aid, accts_map), cu_by_acct.get(aid, {"ok": False, "error": "unavailable"}))
+            format_cu_line(_panel_tier_label(aid, accts_map), cu_by_acct.get(aid, {"ok": False, "error": "unavailable"}))
             for aid in cu_keys
         ]
     return [
@@ -3712,151 +3762,12 @@ def _render_panel_cu_lines(snap: dict, accts_map: dict[str, dict]) -> list[str]:
     ]
 
 
-def _format_slot_model_suffix(s: dict) -> str:
-    sw = s.get("switch_state")
-    if isinstance(sw, dict) and sw.get("to_profile"):
-        to_lbl = str(sw.get("to_name") or sw["to_profile"])
-        ph_lbl = str(sw.get("phase_label") or sw.get("phase") or "换模中")
-        return f" [🔄 热切 → {esc(to_lbl)} · {esc(ph_lbl)}]"
-    badge = str(s.get("display_badge") or s.get("profile_short") or "").strip()
-    return f" [{esc(badge)}]" if badge else ""
-
-
-def _render_single_online_slot_line(s: dict, token: str, chat_id: str) -> str:
-    p_lbl = f":{s['local_port']}" if s.get("local_port", 0) > 0 else "纯保活"
-    rt_short = shorten_runtime_id(s.get("runtime", ""))
-    rt_part = f" · <code>{esc(rt_short)}</code>" if rt_short else ""
-    m_part = _format_slot_model_suffix(s)
-    ea = s.get("exec_alert")
-    if isinstance(ea, dict) and ea:
-        ea_fails = int(ea.get("fails") or 0)
-        ea_err = sanitize(str(ea.get("last_error") or ""), token, chat_id, 72, plain_text=True)
-        cnt_part = f"（连续 {ea_fails} 次）" if ea_fails > 0 else ""
-        err_part = f"：<code>{esc(ea_err)}</code>" if ea_err else ""
-        return (
-            f"• ⚠️ <code>{esc(s['slot'])}</code> {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> "
-            f"({esc(p_lbl)}){m_part}{rt_part} — ⚠️ 心跳异常{esc(cnt_part)}{err_part}"
-        )
-    return f"• 🟢 <code>{esc(s['slot'])}</code> {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> ({esc(p_lbl)}){m_part}{rt_part}"
-
-
-def _render_single_alert_slot_line(s: dict, token: str, chat_id: str) -> str:
-    st = str(s.get("state") or "")
-    if st in ("deploy_failed", "tunnel_down") and s.get("runtime"):
-        p_lbl = f":{s['local_port']}" if s.get("local_port", 0) > 0 else "无隧道"
-        m_part = _format_slot_model_suffix(s)
-        rt_short = shorten_runtime_id(s.get("runtime", ""))
-        rt_part = f" · <code>{esc(rt_short)}</code>" if rt_short else ""
-        reason = "🟠 部署失败（保卡中）" if st == "deploy_failed" else "🟠 隧道失联（实例在线）"
-        raw_err = sanitize(str(s.get("last_error") or ""), token, chat_id, 64, plain_text=True) if st == "deploy_failed" else ""
-        err_part = f"：<code>{esc(raw_err)}</code>" if raw_err else ""
-        return (
-            f"• 🟠 <code>{esc(s['slot'])}</code> {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> "
-            f"({esc(p_lbl)}){m_part}{rt_part} — {reason}{err_part}"
-        )
-    st_map = {
-        "quota_capped": "并发上限停抢",
-        "entitlement_error": "无卡型权限停抢",
-        "deploy_failed": "部署失败",
-        "tunnel_down": "隧道失联",
-        "dead": "实例失联",
-    }
-    return f"• ⚠️ <code>{esc(s['slot'])}</code> {esc(s['tier'])}·{esc(s['spec_short'])} — {st_map.get(st, st)}"
-
-
-def _render_busy_and_alert_slot_lines(
-    busy_slots: list[dict], alert_slots: list[dict], progress_text: str, token: str, chat_id: str
-) -> list[str]:
-    out: list[str] = []
-    for s in busy_slots:
-        r_tag = " · 🏁竞速" if s.get("race_id") else ""
-        p_lbl = f":{s['local_port']}" if s.get("local_port", 0) > 0 else "纯保活"
-        m_part = _format_slot_model_suffix(s)
-        prog = s.get("progress") or progress_text or ("部署中" if s["state"] == "deploying" else "抢卡中")
-        out.append(
-            f"• 🟡 <code>{esc(s['slot'])}</code> {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> "
-            f"({esc(p_lbl)}{r_tag}){m_part} — {esc(sanitize(prog, token, chat_id, 60, plain_text=True))}"
-        )
-    for s in alert_slots:
-        out.append(_render_single_alert_slot_line(s, token, chat_id))
-    return out
-
-
-def _resolve_panel_rts_by_acct(snap: dict, profile: dict, accts_map: dict[str, dict]) -> dict:
-    if isinstance(snap.get("rts_by_acct"), dict):
-        return snap["rts_by_acct"]
-    def_a = str(profile.get("account") or next(iter(accts_map), ""))
-    if not def_a:
-        return {}
-    return {def_a: (snap.get("rt_ok", True), snap.get("runtimes") or [], "")}
-
-
-def _render_unbound_runtime_lines(rts_by_acct: dict, accts_map: dict[str, dict], bound_rt_set: set[str], cat_map: dict) -> list[str]:
-    out: list[str] = []
-    for aid, (rok, rlist, _) in rts_by_acct.items():
-        t_lbl = _account_display_label(aid, accts_map)
-        if not rok:
-            out.append(f"• ⚠️ {esc(t_lbl)} 实例查询失败")
-            continue
-        for rt in rlist:
-            rn = str(rt.get("name") or "")
-            if rn and rn not in bound_rt_set:
-                sp_lbl = match_runtime_spec_short(rt, cat_map)
-                out.append(f"• 🟢 {esc(t_lbl)} 未绑槽在线 <b>{esc(sp_lbl)}</b> · <code>{esc(shorten_runtime_id(rn))}</code>")
-    return out
-
-
-def _render_empty_panel_fallback(
-    profile: dict, snap: dict, sniper_active: bool, progress_text: str, any_rts: bool, token: str, chat_id: str
-) -> list[str]:
-    eff_port = _resolve_explicit_port(profile, 18090)
-    if snap.get("health_ok") and eff_port > 0:
-        return [f"• 🟢 本地主端口 :{eff_port} 在线"]
-    if any_rts:
-        return []
-    if sniper_active:
-        return [f"• 🟡 进度：{esc(sanitize(progress_text or '正在抢卡 / 部署中', token, chat_id, 120, plain_text=True))}"]
-    return ["• ⚪ 当前无活跃槽位或抢卡任务"]
-
-
 def _partition_panel_slots(slot_states: list[dict]) -> tuple[list[dict], list[dict], list[dict], list[dict]]:
     online = [s for s in slot_states if s["state"] == "online"]
     degraded = [s for s in online if s.get("exec_alert")]
     busy = [s for s in slot_states if s["state"] in ("sniping", "deploying")]
     alerts = [s for s in slot_states if s["state"] in ("quota_capped", "entitlement_error", "deploy_failed", "tunnel_down", "dead")]
     return online, degraded, busy, alerts
-
-
-def _format_panel_subtitle(profile: dict) -> str:
-    spec_short = str(profile.get("spec_short") or profile.get("gpu") or "L4").strip()
-    tier = get_account_tier(profile)
-    recipe = get_short_recipe(profile)
-    sub_base = f"默认：{esc(tier)} · {esc(spec_short)}"
-    return f"{sub_base} · {esc(recipe)}" if recipe else sub_base
-
-
-def _render_panel_slot_overview_body(
-    profile: dict,
-    snap: dict,
-    accts_map: dict[str, dict],
-    online_slots: list[dict],
-    busy_slots: list[dict],
-    alert_slots: list[dict],
-    sniper_active: bool,
-    progress_text: str,
-    token: str,
-    chat_id: str,
-) -> list[str]:
-    lines: list[str] = [_render_single_online_slot_line(s, token, chat_id) for s in online_slots]
-    lines.extend(_render_busy_and_alert_slot_lines(busy_slots, alert_slots, progress_text, token, chat_id))
-    bound_rt_set = {s["runtime"] for s in (*online_slots, *busy_slots, *alert_slots) if s.get("runtime")}
-    rts_by_acct = _resolve_panel_rts_by_acct(snap, profile, accts_map)
-    cat_map = snap.get("catalog") or DEFAULT_HARDWARE_CATALOG
-    lines.extend(_render_unbound_runtime_lines(rts_by_acct, accts_map, bound_rt_set, cat_map))
-    if not any((online_slots, busy_slots, alert_slots)):
-        any_rts = any(bool(rlist) for _, (_, rlist, _) in rts_by_acct.items())
-        lines.extend(_render_empty_panel_fallback(profile, snap, sniper_active, progress_text, any_rts, token, chat_id))
-    return lines
 
 
 def render_panel_text(
@@ -3873,32 +3784,46 @@ def render_panel_text(
         1 for s in alert_slots if s.get("state") in ("deploy_failed", "tunnel_down") and s.get("runtime")
     )
     sniper_active = bool(busy_slots) or (snap.get("sniper_state") in SNIPER_BUSY_STATES)
-    title, ka_word = _build_panel_header(
-        get_model_short_name(profile),
-        snap,
-        online_slots,
-        degraded_online,
-        busy_slots,
-        sniper_active,
-        degraded_bound_cnt=degraded_bound_cnt,
-    )
+    template_name = get_model_short_name(profile)
     accts_map = snap["accounts"] if isinstance(snap.get("accounts"), dict) else _safe_load_accounts(profile)
 
-    lines = [
-        title,
-        _format_panel_subtitle(profile),
-        "",
-        "<b>💳 余额与计费</b>",
-        *_render_panel_cu_lines(snap, accts_map),
-        "",
-        f"<b>🖥️ 多槽位总览</b>（{ka_word}）",
-        *_render_panel_slot_overview_body(
-            profile, snap, accts_map, online_slots, busy_slots, alert_slots, sniper_active, progress_text, token, chat_id
-        ),
-    ]
+    online_names = [_slot_model_name(s, template_name) for s in online_slots]
+    if online_slots:
+        title = _format_online_panel_title(online_names, degraded_online, degraded_bound_cnt)
+    elif degraded_bound_cnt > 0:
+        title = f"🟠 <b>{esc(template_name)} · 启动异常（{degraded_bound_cnt} 台待处理）</b>"
+    elif sniper_active:
+        title = f"🟡 <b>抢卡 / 部署中 · {esc(template_name)}</b>"
+    elif snap.get("health_ok"):
+        title = f"🟢 <b>运行中 · {esc(template_name)}</b>"
+    else:
+        title = "⚪ <b>当前未开机（不扣费）</b>"
+
+    lines: list[str] = [title]
+    if not online_slots and not busy_slots and not alert_slots and not sniper_active:
+        gpu = str(profile.get("spec_short") or profile.get("gpu") or "L4").strip()
+        tier = get_account_tier(profile)
+        lines.append(f"默认开机：{esc(template_name)} · {esc(gpu)} · {esc(tier)}")
+    elif len(online_slots) == 1 and not busy_slots and not alert_slots and not _slot_needs_detail_line(online_slots[0]):
+        s0 = online_slots[0]
+        gpu = str(s0.get("spec_short") or "GPU").strip()
+        tier = str(s0.get("tier") or "").strip()
+        gpu_lbl = f"显卡：{esc(gpu)}" + (f"（{esc(tier)}）" if tier else "")
+        hours = _estimate_pool_hours(snap)
+        if hours is not None:
+            gpu_lbl += f" · 预计可用约 {hours}h"
+        lines.append(gpu_lbl)
+    else:
+        lines.extend(_format_panel_slot_line(s, template_name) for s in online_slots)
+        lines.extend(_format_panel_slot_line(s, template_name) for s in busy_slots)
+        lines.extend(_format_panel_slot_line(s, template_name) for s in alert_slots)
+        if sniper_active and not (online_slots or busy_slots or alert_slots):
+            prog = progress_text or "正在抢卡 / 部署中"
+            lines.append(f"• ⏳ {esc(sanitize(prog, token, chat_id, 60, plain_text=True))}")
+    lines.extend(["", "<b>💳 账号余量</b>", *_render_panel_cu_lines(snap, accts_map)])
     if note:
         lines.append(f"• 📌 操作：{esc(sanitize(note, token, chat_id, limit=180, plain_text=True))}")
-    ts = now_str if now_str is not None else time.strftime("%H:%M:%S")
+    ts = now_str if now_str is not None else time.strftime("%H:%M")
     lines.extend(["", f"🕒 更新于 {esc(ts)}"])
     return sanitize("\n".join(lines), token, chat_id, limit=MAX_MSG_LEN)
 
@@ -3924,37 +3849,130 @@ def build_panel_text(profile: dict, token: str = "", chat_id: str = "", note: st
     return build_panel_card(profile, token=token, chat_id=chat_id, note=note)[0]
 
 
+def _panel_states_active(slot_states: list[dict]) -> bool:
+    return any(
+        isinstance(s, dict) and str(s.get("state") or "") in ("online", "sniping", "deploying", "deploy_failed", "tunnel_down")
+        for s in slot_states
+    )
+
+
 def build_panel_markup(profile: dict, slot_states: list[dict] | None = None) -> dict:
-    tier = get_account_tier(profile)
-    spec_short = str(profile.get("spec_short") or profile.get("gpu") or "L4").strip()
-    bottom_row = [{"text": "🔄 原机换模", "callback_data": "sw_menu"}]
-    deg_slots = _degraded_bound_slots(slot_states)
+    states = slot_states
+    if states is None:
+        try:
+            states = discover_slot_states(profile)
+        except Exception:
+            states = []
+    if not _panel_states_active(states):
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "🚀 一键开机", "callback_data": "up"},
+                    {"text": "⚙️ 开机配置", "callback_data": "prefs"},
+                ],
+                [
+                    {"text": "🔁 刷新余额", "callback_data": "refresh"},
+                    {"text": "📊 硬件与日志", "callback_data": "hwlogs"},
+                ],
+            ]
+        }
+    rows: list[list[dict[str, str]]] = [
+        [
+            {"text": "🔄 切换模型", "callback_data": "sw_menu"},
+            {"text": "🛑 关机停费", "callback_data": "down_menu"},
+        ],
+        [
+            {"text": "🔁 刷新状态", "callback_data": "refresh"},
+            {"text": "➕ 再开一台", "callback_data": "launch_menu"},
+        ],
+        [
+            {"text": "📊 硬件与日志", "callback_data": "hwlogs"},
+            {"text": "⚙️ 偏好设置", "callback_data": "prefs"},
+        ],
+    ]
+    deg_slots = _degraded_bound_slots(states)
     if len(deg_slots) == 1:
         sl = str(deg_slots[0]["slot"])
-        bottom_row.append({"text": f"🩹 原机重部署 [{sl}]"[:60], "callback_data": f"rd_slot:{sl}"})
+        rows.append([{"text": f"🩹 原机重部署 [{sl}] 服务异常"[:60], "callback_data": f"rd_slot:{sl}"}])
     elif len(deg_slots) > 1:
-        bottom_row.append({"text": f"🩹 原机重部署 ({len(deg_slots)})", "callback_data": "rd_menu"})
+        rows.append([{"text": f"🩹 原机重部署 ({len(deg_slots)}) 服务异常", "callback_data": "rd_menu"}])
+    return {"inline_keyboard": rows}
+
+
+def build_prefs_text(profile: dict) -> str:
+    short_name = get_model_short_name(profile)
+    gpu = str(profile.get("spec_short") or profile.get("gpu") or "L4").strip()
+    tier = get_account_tier(profile)
+    return (
+        "⚙️ <b>偏好 / 开机配置</b>\n\n"
+        f"当前默认：{esc(short_name)} · {esc(tier)} · {esc(gpu)}\n\n"
+        "点击下方按钮进入对应配置页。"
+    )
+
+
+def build_prefs_markup(profile: dict) -> dict:
+    spec_short = str(profile.get("spec_short") or profile.get("gpu") or "L4").strip()
+    tier = get_account_tier(profile)
     return {
         "inline_keyboard": [
-            [
-                {"text": "🚀 新增 / 组合抢卡", "callback_data": "launch_menu"},
-                {"text": "🛑 停卡 / 关机管理", "callback_data": "down_menu"},
-            ],
-            [
-                {"text": "🔄 刷新状态 & 余额", "callback_data": "refresh"},
-                {"text": "📊 硬件占用 (多卡)", "callback_data": "hw"},
-            ],
-            [
-                {"text": "📜 运行记录", "callback_data": "logs"},
-                {"text": f"🎛 默认卡型：{spec_short}", "callback_data": "specs"},
-            ],
-            [
-                {"text": f"👤 默认账号：{tier}", "callback_data": "accounts"},
-                {"text": "🧩 模型配置", "callback_data": "profiles"},
-            ],
-            bottom_row,
+            [{"text": f"🎛 默认卡型：{spec_short}", "callback_data": "specs"}],
+            [{"text": f"👤 默认账号：{tier}", "callback_data": "accounts"}],
+            [{"text": "🧩 模型配置", "callback_data": "profiles"}],
+            [{"text": "🚀 组合 / 竞速抢卡", "callback_data": "launch_menu"}],
+            [{"text": "⬅️ 返回主面板", "callback_data": "refresh"}],
         ]
     }
+
+
+def build_hwlogs_tech_lines(slot_states: list[dict]) -> list[str]:
+    profiles_map = _safe_load_raw_profiles_map()
+    out: list[str] = []
+    for s in slot_states:
+        slot = str(s.get("slot") or "")
+        port = int(s.get("local_port") or 0)
+        rt = str(s.get("runtime") or "—")
+        aid = str(s.get("account") or "—")
+        prof_id = str(s.get("profile_id") or "")
+        p_entry = profiles_map.get(prof_id)
+        p_entry = p_entry if isinstance(p_entry, dict) else {}
+        p_short = get_model_short_name(p_entry) if p_entry else (prof_id or "—")
+        p_desc = str(p_entry.get("desc") or "")
+        out.append(
+            f"• <code>{esc(slot)}</code> · 端口 :{port or '无'} · 运行时 <code>{esc(rt)}</code> · "
+            f"账号 <code>{esc(aid)}</code> · 模型 {esc(p_short)}"
+            + (f"（{esc(p_desc)}）" if p_desc else "")
+            + f" · 状态 {esc(str(s.get('state') or ''))}"
+        )
+    return out or ["• ⚪ 当前无槽位"]
+
+
+def build_hwlogs_text(profile: dict, stats: dict, slot_states: list[dict], token: str = "", chat_id: str = "") -> str:
+    parts = [
+        build_hw_text(profile, stats, token, chat_id),
+        "",
+        "📜 <b>运行记录</b>",
+        build_timeline_text(profile, token=token, chat_id=chat_id),
+        "",
+        "🔧 <b>技术详情（运维排障）</b>",
+        *build_hwlogs_tech_lines(slot_states),
+    ]
+    return sanitize("\n".join(parts), token, chat_id, limit=MAX_MSG_LEN)
+
+
+def build_hwlogs_markup(slot_states: list[dict] | None = None) -> dict:
+    rows: list[list[dict[str, str]]] = [
+        [
+            {"text": "🔄 刷新", "callback_data": "hwlogs"},
+            {"text": "⬅️ 返回主面板", "callback_data": "refresh"},
+        ]
+    ]
+    deg_slots = _degraded_bound_slots(slot_states or [])
+    if len(deg_slots) == 1:
+        sl = str(deg_slots[0]["slot"])
+        rows.append([{"text": f"🩹 原机重部署 [{sl}]", "callback_data": f"rd_slot:{sl}"}])
+    elif len(deg_slots) > 1:
+        rows.append([{"text": f"🩹 原机重部署 ({len(deg_slots)})", "callback_data": "rd_menu"}])
+    return {"inline_keyboard": rows}
 
 
 def build_down_confirm_text(profile: dict) -> str:
@@ -6848,6 +6866,22 @@ def _handle_hw_or_logs_callback(action: str, msg_id: object, cb_id: str, token: 
     answer_callback_query(None, token, chat_id, cb_id, text="📜 已更新运行记录")
 
 
+def _handle_hwlogs_or_prefs_callback(action: str, msg_id: object, cb_id: str, token: str, chat_id: str) -> None:
+    _, profile, _ = get_active_profile()
+    if action == "prefs":
+        answer_callback_query(None, token, chat_id, cb_id, text="⚙️ 偏好 / 开机配置")
+        _edit_or_send(msg_id, token, chat_id, build_prefs_text(profile), build_prefs_markup(profile))
+        return
+    answer_callback_query(None, token, chat_id, cb_id, text="📊 正在采集硬件与运行记录...")
+    stats = fetch_all_hw_stats(profile, token=token, chat_id=chat_id)
+    slot_states = discover_slot_states(profile)
+    _edit_or_send(
+        msg_id, token, chat_id,
+        build_hwlogs_text(profile, stats, slot_states, token, chat_id),
+        build_hwlogs_markup(slot_states),
+    )
+
+
 def _handle_profile_callback(action: str, msg_id: object, cb_id: str, token: str, chat_id: str) -> None:
     if action == "profiles":
         current_id, _, all_profiles = get_active_profile()
@@ -6878,6 +6912,7 @@ _CALLBACK_EXACT_GROUPS = (
     ({"profiles"}, ("use:",), _handle_profile_callback),
     ({"accounts"}, ("acct:", "acct_down:", "acct_up:"), _handle_account_callback),
     ({"hw", "logs"}, (), _handle_hw_or_logs_callback),
+    ({"hwlogs", "prefs"}, (), _handle_hwlogs_or_prefs_callback),
 )
 
 
@@ -7053,7 +7088,7 @@ def _is_readonly_text(stripped: str) -> bool:
 
 _READONLY_CB_EXACT = frozenset({
     "refresh", "hw", "logs", "specs", "launch_menu", "sw_menu", "sw_slots",
-    "rd_menu", "profiles", "accounts",
+    "rd_menu", "profiles", "accounts", "hwlogs", "prefs",
 })
 _READONLY_CB_PREFIXES = ("ln_sp:", "ln_sp_h:", "sw_slot:")
 

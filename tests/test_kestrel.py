@@ -228,16 +228,20 @@ class TimelineAndNoiseTest(unittest.TestCase):
             self.assertIn("🛑 已手动关机释放", timeline)
 
     def test_hw_button_added_to_panel_row3(self) -> None:
-        panel_markup = tg_bot.build_panel_markup({})
+        online_slot = {"slot": "pro-slot-01", "tier": "Pro", "spec_short": "L4", "local_port": 18090, "state": "online"}
+        panel_markup = tg_bot.build_panel_markup({}, slot_states=[online_slot])
         rows = panel_markup["inline_keyboard"]
-        self.assertEqual(len(rows), 5)
-        self.assertEqual([b["callback_data"] for b in rows[0]], ["launch_menu", "down_menu"])
-        self.assertEqual([b["callback_data"] for b in rows[1]], ["refresh", "hw"])
-        self.assertEqual(rows[1][1]["text"], "📊 硬件占用 (多卡)")
-        self.assertEqual([b["callback_data"] for b in rows[2]], ["logs", "specs"])
-        self.assertEqual([b["callback_data"] for b in rows[3]], ["accounts", "profiles"])
-        self.assertEqual(rows[3][0]["text"], "👤 默认账号：Pro")
-        self.assertEqual([b["callback_data"] for b in rows[4]], ["sw_menu"])
+        self.assertEqual(len(rows), 3)
+        self.assertEqual([b["callback_data"] for b in rows[0]], ["sw_menu", "down_menu"])
+        self.assertEqual([b["callback_data"] for b in rows[1]], ["refresh", "launch_menu"])
+        self.assertEqual([b["callback_data"] for b in rows[2]], ["hwlogs", "prefs"])
+        self.assertEqual(rows[0][0]["text"], "🔄 切换模型")
+
+        idle_markup = tg_bot.build_panel_markup({}, slot_states=[])
+        idle_rows = idle_markup["inline_keyboard"]
+        self.assertEqual(len(idle_rows), 2)
+        self.assertEqual([b["callback_data"] for b in idle_rows[0]], ["up", "prefs"])
+        self.assertEqual([b["callback_data"] for b in idle_rows[1]], ["refresh", "hwlogs"])
 
         hw_markup = tg_bot.build_hw_markup()
         hw_texts = [btn["text"] for row in hw_markup["inline_keyboard"] for btn in row]
@@ -332,10 +336,11 @@ class TimelineAndNoiseTest(unittest.TestCase):
         self.assertEqual(calls, ["list_sessions", "execute_code"])
 
     def test_button_labels_updated(self) -> None:
-        panel_markup = tg_bot.build_panel_markup({})
+        panel_markup = tg_bot.build_panel_markup({}, slot_states=[])
         panel_texts = [btn["text"] for row in panel_markup["inline_keyboard"] for btn in row]
-        self.assertIn("📜 运行记录", panel_texts)
+        self.assertNotIn("📜 运行记录", panel_texts)
         self.assertNotIn("📜 最近日志", panel_texts)
+        self.assertIn("📊 硬件与日志", panel_texts)
 
         logs_markup = tg_bot.build_logs_markup()
         logs_texts = [btn["text"] for row in logs_markup["inline_keyboard"] for btn in row]
@@ -3385,7 +3390,7 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                 _, prof_deg, _ = tg_bot.get_active_profile()
                 deg_panel = tg_bot.build_panel_text(prof_deg)
                 self.assertNotIn("保活正常", deg_panel)
-                self.assertIn("⚠️ 心跳异常", deg_panel)
+                self.assertIn("心跳异常", deg_panel)
                 self.assertIn("连续 3 次", deg_panel)
 
             # Round 4: initial probe fails + list_runtimes transiently omits runtime -> confirm_gone probe_exec succeeds (rc=3) -> clears exec-alert & sends recovery notice!
@@ -3408,7 +3413,7 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                 mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "90.0", "rate": "2.00/hr"}),
             ):
                 ok_panel = tg_bot.build_panel_text(prof_deg)
-                self.assertIn("保活正常", ok_panel)
+                self.assertNotIn("心跳异常", ok_panel)
 
     def test_hot_swap_three_phase_prepull_cutover_rollback_and_keepalive_port_upgrade(self) -> None:
         import http.server
@@ -3815,7 +3820,7 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             try:
                 c_res = sp.run(
                     [sys.executable, "-c", cut_code],
-                    env=dict(os.environ, LLAMA_SWAP_BIN=fake_swap_bin),
+                    env=dict(os.environ, LLAMA_SWAP_BIN=fake_swap_bin, KESTREL_SKIP_PROC_RETIRE="1"),
                     capture_output=True,
                     text=True,
                     check=True,
@@ -4105,7 +4110,7 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                 mock.patch.object(tg_bot, "answer_callback_query") as m_ans,
             ):
                 _, prof, _ = tg_bot.get_active_profile()
-                self.assertIn("[Qwen-Coder]", tg_bot.build_panel_text(prof))
+                self.assertIn("Qwen-Coder", tg_bot.build_panel_text(prof))
 
                 # 1 bound slot: sw_menu jumps straight to compatible profile picker (h100-only hidden)
                 tg_bot.handle_callback_action({"id": "c1", "data": "sw_menu", "message": {"message_id": 11}}, "tok", "1")
@@ -4616,9 +4621,9 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                     ):
                         _, prof, _ = tg_bot.get_active_profile()
                         # 1) Match + multi-model sidecar (any(m in def_mids)) + HTTP 405 non-llama-swap fallback are all no-op
-                        self.assertIn("[Qwen-Coder]", tg_bot.build_panel_text(prof))
+                        self.assertIn("Qwen-Coder", tg_bot.build_panel_text(prof))
                         router_state["running_mids"] = ["embed-sidecar", "qwen-coder"]
-                        self.assertIn("[Qwen-Coder]", tg_bot.build_panel_text(prof))
+                        self.assertIn("Qwen-Coder", tg_bot.build_panel_text(prof))
                         router_state["status_code"] = 405
                         self.assertEqual(hot_swap.main(["--slot", "pro-slot-01", "--profile", "p-coder", "--ka-dir", tmpdir]), 0)
                         router_state["status_code"] = 200
@@ -4629,7 +4634,7 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                         # 2) Simulate API client auto-switching llama-swap VRAM to r1-reason without /switch
                         router_state["running_mids"] = ["r1-reason"]
                         panel_drifted = tg_bot.build_panel_text(prof)
-                        self.assertIn("[默认:Qwen-Coder · 在跑:R1-Distill]", panel_drifted)
+                        self.assertIn("R1-Distill", panel_drifted)
                         sw_txt, sw_mk, _ = tg_bot._build_swap_entry_card(prof)
                         self.assertIn("📌 默认路由", sw_txt)
                         self.assertIn("🟢 当前在跑", sw_txt)
@@ -4650,7 +4655,7 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                         self.assertEqual(rc_back, 0)
                         calls = [json.loads(ln) for ln in pathlib.Path(hook_log).read_text(encoding="utf-8").splitlines()]
                         self.assertIn(["cutover", "p-coder"], calls)
-                        self.assertIn("[Qwen-Coder]", tg_bot.build_panel_text(prof))
+                        self.assertIn("Qwen-Coder", tg_bot.build_panel_text(prof))
             finally:
                 httpd.shutdown()
 
@@ -5625,7 +5630,7 @@ def _v025_start_range_and_mcp_server(tc: unittest.TestCase, payload: bytes, rang
 
 
 def _v025_write_direct_fakes(tmp: str) -> tuple[str, str]:
-    fake_srv = os.path.join(tmp, "bin", "fake-llama-server.py")
+    fake_srv = os.path.join(tmp, "bin", "llama-server")
     pathlib.Path(fake_srv).write_text(
         "import http.server, json, sys\n"
         "args = sys.argv[1:]\n"
@@ -7698,6 +7703,200 @@ class SimplifyCommonLocksUpgradeRegressionTest(unittest.TestCase):
                 os.symlink(os.path.join(_REPO_ROOT, "examples", hook), link)
                 res = sp.run(["python3", link, "--help"], capture_output=True, text=True, timeout=60, env=env)
                 self.assertEqual(res.returncode, 0, f"{hook}: {res.stdout}{res.stderr}")
+
+
+class PanelUxRefactorTest(unittest.TestCase):
+    """主面板 UX 重构回归：标题跟随实际在线模型、主面板去技术黑话、二级菜单收纳。"""
+
+    @staticmethod
+    def _snap(slot_states, cu=None, accounts=None, health_ok=True, sniper_state="inactive"):
+        return {
+            "health_ok": health_ok, "health_info": "ok", "sniper_state": sniper_state, "ka_state": "active",
+            "rt_ok": True, "runtimes": [], "rt_err": "", "rts_by_acct": {}, "slot_states": slot_states,
+            "cu_by_acct": cu or {}, "catalog": {}, "accounts": accounts or {},
+        }
+
+    def test_title_follows_running_slot_model_not_default_profile(self) -> None:
+        # 默认模板为 qwen4-l4-abliterated，实际在线槽位运行的是 qwen4-l4 → 标题必须显示 Qwen4
+        profile = {
+            "id": "qwen4-l4-abliterated", "name": "Qwen4-35B-A3B-abliterated",
+            "short_name": "Qwen4 Abliterated", "gpu": "L4", "tier": "Pro", "account": "acct_x",
+        }
+        slot = {
+            "slot": "pro-slot-01", "tier": "Pro", "spec_short": "L4", "local_port": 18090, "state": "online",
+            "profile_id": "qwen4-l4", "profile_short": "Qwen4", "running_short": "Qwen4",
+            "runtime": "runtimes/r-demo0001", "exec_alert": None, "account": "acct_x",
+        }
+        text = tg_bot.render_panel_text(profile, self._snap([slot], accounts={"acct_x": {"tier": "Pro"}}), now_str="12:00")
+        self.assertIn("🟢 <b>运行中 · Qwen4</b>", text)
+        self.assertNotIn("Qwen4 Abliterated", text)
+
+    def test_main_panel_has_no_internal_identifiers(self) -> None:
+        profile = {
+            "id": "qwen4-l4", "short_name": "Qwen4", "gpu": "L4", "tier": "Pro", "account": "acct_demo",
+            "desc": "Q4_K_M · 128K", "short_desc": "Q4_K_M · 128K",
+        }
+        slot = {
+            "slot": "pro-slot-01", "tier": "Pro", "spec_short": "L4", "local_port": 18090, "state": "online",
+            "profile_id": "qwen4-l4", "profile_short": "Qwen4", "running_short": "Qwen4",
+            "desc": "Q4_K_M · 128K", "short_desc": "Q4_K_M · 128K",
+            "runtime": "runtimes/r-demo0001", "exec_alert": None, "account": "acct_demo",
+        }
+        snap = self._snap(
+            [slot],
+            cu={"acct_demo": {"ok": True, "balance": "100.0", "rate": "0.5/hr"}},
+            accounts={"acct_demo": {"tier": "Pro"}},
+        )
+        text = tg_bot.render_panel_text(profile, snap, now_str="12:34")
+        for banned in ("pro-slot-01", ":18090", "r-demo0001", "acct_demo", "Q4_K_M · 128K", "保活正常"):
+            self.assertNotIn(banned, text)
+        self.assertIn("🟢 <b>运行中 · Qwen4</b>", text)
+        self.assertIn("显卡：L4（Pro）", text)
+        self.assertIn("预计可用约 190h", text)
+        self.assertIn("💳 账号余量", text)
+        self.assertIn("🕒 更新于 12:34", text)
+
+    def test_idle_panel_subtitle_and_secondary_menus(self) -> None:
+        profile = {"id": "qwen4-l4", "short_name": "Qwen4", "gpu": "L4", "tier": "Pro"}
+        snap = self._snap([], accounts={"acct_demo": {"tier": "Pro"}}, health_ok=False)
+        text = tg_bot.render_panel_text(profile, snap, now_str="09:00")
+        self.assertIn("⚪ <b>当前未开机（不扣费）</b>", text)
+        self.assertIn("默认开机：Qwen4 · L4 · Pro", text)
+
+        idle_markup = tg_bot.build_panel_markup(profile, slot_states=[])
+        self.assertEqual(
+            [b["callback_data"] for r in idle_markup["inline_keyboard"] for b in r],
+            ["up", "prefs", "refresh", "hwlogs"],
+        )
+        prefs_markup = tg_bot.build_prefs_markup(profile)
+        self.assertEqual(
+            [b["callback_data"] for r in prefs_markup["inline_keyboard"] for b in r],
+            ["specs", "accounts", "profiles", "launch_menu", "refresh"],
+        )
+        launch_btns = [b for r in prefs_markup["inline_keyboard"] for b in r if b["callback_data"] == "launch_menu"]
+        self.assertTrue(launch_btns)
+        self.assertIn("竞速", launch_btns[0]["text"])
+        hwlogs_markup = tg_bot.build_hwlogs_markup([])
+        back_btns = [b for r in hwlogs_markup["inline_keyboard"] for b in r if b["callback_data"] == "refresh"]
+        self.assertTrue(back_btns)
+        self.assertEqual(back_btns[0]["text"], "⬅️ 返回主面板")
+
+    def test_multi_online_and_multi_state_titles(self) -> None:
+        base = {"slot": "x", "tier": "Pro", "spec_short": "L4", "local_port": 18090, "state": "online", "exec_alert": None}
+        same = tg_bot.render_panel_text(
+            {"short_name": "Qwen4"},
+            self._snap([dict(base, slot="a", running_short="Qwen4"), dict(base, slot="b", running_short="Qwen4")]),
+            now_str="10:00",
+        )
+        self.assertIn("🟢 <b>运行中 · Qwen4（2 台）</b>", same)
+        diff = tg_bot.render_panel_text(
+            {"short_name": "Qwen4"},
+            self._snap([dict(base, slot="a", running_short="Qwen4"), dict(base, slot="b", running_short="Qwen4 Abliterated")]),
+            now_str="10:00",
+        )
+        self.assertIn("🟢 <b>运行中 · 2 个模型在线</b>", diff)
+
+        mixed = tg_bot.render_panel_text(
+            {"short_name": "Qwen4"},
+            self._snap([
+                {"slot": "a", "tier": "Pro", "spec_short": "L4", "state": "online", "running_short": "Qwen4", "exec_alert": None},
+                {"slot": "b", "tier": "Pro", "spec_short": "L4", "state": "deploying", "profile_short": "Qwen4"},
+                {"slot": "c", "tier": "Pro", "spec_short": "L4", "state": "tunnel_down", "runtime": "runtimes/r-x", "profile_short": "Qwen4"},
+            ]),
+            now_str="11:00",
+        )
+        self.assertIn("• 🟢 Qwen4（Pro · <b>L4</b>）", mixed)
+        self.assertIn("• ⏳ 启动中 · Qwen4（Pro · <b>L4</b>）", mixed)
+        self.assertIn("• ⚠️ 异常 · Qwen4（Pro · <b>L4</b>） — 隧道失联（实例在线）", mixed)
+
+    def test_readonly_callbacks_cover_hwlogs_and_prefs(self) -> None:
+        # hwlogs / prefs 属只读查询，不得与写操作争抢全局 cmd_lock。
+        for data in ("hwlogs", "prefs", "cb:hwlogs", "cb:prefs", "refresh", "hw", "logs"):
+            self.assertTrue(tg_bot._is_readonly_callback(data), data)
+
+    def test_single_slot_shows_hot_swap_and_heartbeat_alert(self) -> None:
+        base = {"slot": "demo-slot-01", "tier": "Pro", "spec_short": "L4", "local_port": 18090, "state": "online", "exec_alert": None}
+        swap_slot = dict(
+            base, running_short="Qwen4",
+            switch_state={"to_profile": "qwen4-l4-m2", "to_name": "Qwen4-M2", "phase": "cutover", "phase_label": "切流中"},
+        )
+        text = tg_bot.render_panel_text(
+            {"short_name": "Qwen4"},
+            self._snap([swap_slot], accounts={"acct_demo": {"tier": "Pro"}}),
+            now_str="13:00",
+        )
+        self.assertIn("[🔄 热切 → Qwen4-M2 · 切流中]", text)
+
+        alert_slot = dict(base, running_short="Qwen4", exec_alert={"fails": 3, "last_error": "heartbeat failed"})
+        text2 = tg_bot.render_panel_text(
+            {"short_name": "Qwen4"},
+            self._snap([alert_slot], accounts={"acct_demo": {"tier": "Pro"}}),
+            now_str="13:05",
+        )
+        self.assertIn("心跳异常，连续 3 次", text2)
+        self.assertNotIn("显卡：L4（Pro）", text2)
+
+    def test_push_scripts_syntax(self) -> None:
+        import subprocess as sp
+
+        r_snipe = sp.run(["bash", "-n", os.path.join(_REPO_ROOT, "scripts", "snipe.sh")], capture_output=True, text=True)
+        self.assertEqual(r_snipe.returncode, 0, r_snipe.stderr)
+        r_py = sp.run(
+            [sys.executable, "-m", "py_compile",
+             os.path.join(_REPO_ROOT, "scripts", "tg_bot.py"), os.path.join(_REPO_ROOT, "scripts", "hot_swap.py")],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(r_py.returncode, 0, r_py.stderr)
+        # 仓库不携带 profiles.json（凭证零落盘），语法校验以 profiles.example.json 为准。
+        r_json = sp.run([sys.executable, "-m", "json.tool", os.path.join(_REPO_ROOT, "profiles.example.json")], capture_output=True, text=True)
+        self.assertEqual(r_json.returncode, 0, r_json.stderr)
+
+    def test_proc_retire_matches_only_target_argv_not_prompt_args(self) -> None:
+        import ast
+        import textwrap
+
+        def _extract_fn(src: str, fn_name: str):
+            def _find_in(code_txt: str):
+                try:
+                    t = ast.parse(code_txt)
+                except SyntaxError:
+                    return None
+                for n in ast.walk(t):
+                    if isinstance(n, ast.FunctionDef) and n.name == fn_name:
+                        seg = ast.get_source_segment(code_txt, n)
+                        ns: dict = {"os": os}
+                        exec(textwrap.dedent(seg), ns)
+                        return ns[fn_name]
+                return None
+
+            fn = _find_in(src)
+            if fn is not None:
+                return fn
+            for node in ast.walk(ast.parse(src)):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str) and f"def {fn_name}(" in node.value:
+                    fn = _find_in(node.value)
+                    if fn is not None:
+                        return fn
+            self.fail(f"{fn_name} not found")
+
+        swap_src = pathlib.Path(_REPO_ROOT, "examples", "llama_swap_hook.py").read_text(encoding="utf-8")
+        srv_src = pathlib.Path(_REPO_ROOT, "examples", "llama_server_hook.py").read_text(encoding="utf-8")
+        hs_src = pathlib.Path(_REPO_ROOT, "scripts", "hot_swap.py").read_text(encoding="utf-8")
+        fn_direct = _extract_fn(swap_src, "_matches_direct_server")
+        fn_legacy = _extract_fn(srv_src, "_matches_legacy_server")
+        fn_rb = _extract_fn(hs_src, "_matches_rollback_target")
+
+        agent_cmd = b"/usr/local/bin/agent\x00--prompt\x00do not touch llama-server, llama-swap, kestrel_model_runner.py or KESTREL_TUNNEL_SUPERVISOR\x00"
+        self.assertFalse(fn_direct(agent_cmd))
+        self.assertFalse(fn_legacy(agent_cmd))
+        self.assertFalse(fn_rb(agent_cmd))
+
+        self.assertTrue(fn_direct(b"/content/llama-bin/llama-server\x00-m\x00model.gguf\x00"))
+        self.assertTrue(fn_direct(b"/bin/bash\x00/content/kestrel-direct/bin/run_llama_server.sh\x00-m\x00m.gguf\x00"))
+        self.assertTrue(fn_legacy(b"/content/bin/llama-swap\x00-config\x00c.yaml\x00"))
+        self.assertTrue(fn_legacy(b"/usr/bin/python3\x00/content/kestrel_model_runner.py\x00"))
+        self.assertTrue(fn_rb(b"/content/llama-bin/llama-server\x00-m\x00m.gguf\x00"))
+        self.assertTrue(fn_rb(b"/usr/bin/python3\x00-c\x00# KESTREL_TUNNEL_SUPERVISOR\npass\x00"))
 
 
 if __name__ == "__main__":

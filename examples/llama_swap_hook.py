@@ -1419,23 +1419,52 @@ def retire_legacy_direct_server(direct_d):
                 os.unlink(os.path.join(direct_d, fn))
             except OSError:
                 pass
-    if not os.path.isdir("/proc"):
+    if os.environ.get("KESTREL_SKIP_PROC_RETIRE") == "1":
         return
-    my_pid = os.getpid()
+    proc_root = os.environ.get("KESTREL_PROC_ROOT") or "/proc"
+    if not os.path.isdir(proc_root):
+        return
+    ancestors = {os.getpid()}
+    cur_p = os.getpid()
+    for _ in range(64):
+        try:
+            st_txt = pathlib.Path(f"{proc_root}/{cur_p}/stat").read_text(encoding="utf-8", errors="replace")
+            rp = st_txt.rfind(")")
+            if rp < 0:
+                break
+            ppid = int(st_txt[rp + 2:].split()[1])
+        except Exception:
+            break
+        if ppid <= 1 or ppid in ancestors:
+            break
+        ancestors.add(ppid)
+        cur_p = ppid
+
+    def _matches_direct_server(cmd_bytes):
+        argv = [a for a in cmd_bytes.split(b"\x00") if a]
+        if not argv:
+            return False
+        arg0 = os.path.basename(argv[0])
+        if arg0 == b"llama-server":
+            return True
+        if arg0.startswith(b"python") or arg0 in (b"sh", b"bash", b"dash"):
+            return any(os.path.basename(a) in (b"llama-server", b"run_llama_server.sh") for a in argv[1:4])
+        return False
+
     victims = []
-    for entry in os.listdir("/proc"):
+    for entry in os.listdir(proc_root):
         if not entry.isdigit():
             continue
         pid = int(entry)
-        if pid <= 1 or pid == my_pid or not is_live_any_pid(pid):
+        if pid <= 1 or pid in ancestors or not is_live_any_pid(pid):
             continue
         try:
-            cmd_b = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
+            cmd_b = pathlib.Path(f"{proc_root}/{pid}/cmdline").read_bytes()
         except OSError:
             continue
         if b"KESTREL_TUNNEL_SUPERVISOR" in cmd_b or b"KESTREL_PREPULL_WORKER" in cmd_b:
             continue
-        if b"llama-server" in cmd_b:
+        if _matches_direct_server(cmd_b):
             victims.append(pid)
             _signal_any_pid_and_group(pid, signal.SIGTERM)
     dl = time.monotonic() + vram_grace_s

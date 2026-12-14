@@ -471,6 +471,21 @@ notify_tg() {
   [ -x "$TG_NOTIFY" ] && "$TG_NOTIFY" "$1" >/dev/null 2>&1 || true
 }
 
+# User-facing short model name for Telegram pushes (full technical detail stays in $LOG).
+profile_short_name() {
+  "$VENV_PY" - "$KA/profiles.json" "${PROFILE_ID:-}" <<'PY' 2>/dev/null || true
+import json, sys
+try:
+    raw = json.load(open(sys.argv[1], encoding="utf-8")) or {}
+    profs = raw.get("profiles") if isinstance(raw.get("profiles"), dict) else {}
+    p = profs.get(sys.argv[2]) or {}
+    v = str(p.get("short_name") or p.get("name") or "").strip()
+    print(v or (sys.argv[2] or "模型"))
+except Exception:
+    print(sys.argv[2] or "模型")
+PY
+}
+
 format_deploy_port_suffix() {
   if [ "${LOCAL_PORT:-0}" -gt 0 ] 2>/dev/null; then
     printf ' · :%s' "$LOCAL_PORT"
@@ -1483,7 +1498,7 @@ PY
                 rm -f "$INFLIGHT_FILE"
                 update_task_json "$SLOT" "stopped" "" "low_cu_guard:${_bal}<${CU_MIN}"
                 log "LOW_CU_GUARD (${ACCT}/${TIER}): balance ${_bal} < ${CU_MIN} for spec=${SPEC_ID}; aborting snipe"
-                notify_tg "🛑 [${SLOT}] ${TIER} (${ACCT}) 当前 CU 余额 ${_bal} 低于保护阈值 ${CU_MIN}，已拦截抢卡 ${SPEC_LABEL}"
+                notify_tg "🛑 ${TIER} 账号余额不足（低于保护阈值 ${CU_MIN}），已暂停抢卡 ${SPEC_LABEL}；可点「硬件与日志」查看详情"
                 exit 75
               fi
             fi
@@ -1547,14 +1562,14 @@ except Exception:
         rm -f "$INFLIGHT_FILE"
         update_task_json "$SLOT" "quota_capped" "" "$ERR_LINE"
         log "QUOTA_CAPPED (${ACCT}/${TIER} ${SPEC_LABEL}): ${ERR_LINE}"
-        notify_tg "⚠️ [${SLOT}] ${TIER} (${ACCT}) 已触及 Colab 并发实例上限，已自动停抢 ${SPEC_LABEL}（不影响其他已在线槽位）"
+        notify_tg "⚠️ 已达 Colab 并发上限，已暂停抢卡 ${SPEC_LABEL}（不影响其它在线实例）"
         exit 75
       elif printf "%s" "$CREATE_OUT" | grep -qiE "PERMISSION_DENIED|not eligible|ineligible"; then
         PENDING_REQ_ID=""
         rm -f "$INFLIGHT_FILE"
         update_task_json "$SLOT" "entitlement_error" "" "$ERR_LINE"
         log "ENTITLEMENT_ERROR (${ACCT}/${TIER} ${SPEC_LABEL}): ${ERR_LINE}"
-        notify_tg "🚫 [${SLOT}] ${TIER} (${ACCT}) 无 ${SPEC_LABEL} 卡型权限，已自动熔断停抢"
+        notify_tg "⚠️ 当前账号无 ${SPEC_LABEL} 卡型权限，已停止抢卡"
         exit 75
       elif [ "$CREATE_RC" -eq 124 ] || printf "%s" "$CREATE_OUT" | grep -qE "DEADLINE_EXCEEDED|UNAVAILABLE"; then
         PENDING_REQ_ID="$REQ_ID"
@@ -1700,14 +1715,14 @@ if [ "$DEPLOY_MODE" = "keepalive_only" ] || [ "$SUPPORTS_DEPLOY" = "0" ]; then
   update_task_json "$SLOT" "online" "$RUNTIME_NAME"
   log "keepalive-only runtime ready (${SPEC_LABEL}); skipping model deploy"
   if [ "$REBOUND_SAME_RUNTIME" -eq 0 ]; then
-    notify_tg "✅ [${SLOT}] 抢到 Colab ${SPEC_LABEL}（${ACCT} · ${TIER} · 纯保活），已接入心跳保活：${RUNTIME_NAME}"
+    notify_tg "✅ 已拿到 ${SPEC_LABEL} 显卡（${TIER}），当前为保活待机（未加载模型）"
   fi
   exit 0
 fi
 
 update_task_json "$SLOT" "deploying" "$RUNTIME_NAME"
 if [ "$REBOUND_SAME_RUNTIME" -eq 0 ]; then
-  notify_tg "✅ [${SLOT}] 抢到 Colab ${SPEC_LABEL}（${ACCT} · ${TIER}$(format_deploy_port_suffix)），已接入保活并开始自动部署：${RUNTIME_NAME}"
+  notify_tg "⏳ 已拿到 ${SPEC_LABEL} 显卡（${TIER}），正在启动 $(profile_short_name)，预计 2–3 分钟后可用…"
 fi
 
 check_race_lost_or_stop
@@ -1800,20 +1815,23 @@ fi
 
 if [ "$DEPLOY_RC" -eq 0 ]; then
   rm -f "$KA/state/$SLOT/tunnel-fails"
+  _DEPLOY_READY=0
   if [ -f "$KA/want/$SLOT" ]; then
     update_task_json "$SLOT" "online" "$RUNTIME_NAME"
+    _DEPLOY_READY=1
   fi
   exec 8>&-
   log "deployment completed and verified; sniper exiting cleanly (keepalive held by ${KEEPALIVE_UNIT})"
+  if [ "$_DEPLOY_READY" -eq 1 ]; then
+    notify_tg "✅ $(profile_short_name) 已就绪，现在可以直接开始对话"
+  fi
   exit 0
 else
   if [ -f "$KA/want/$SLOT" ]; then
     update_task_json "$SLOT" "deploy_failed" "$RUNTIME_NAME" "${DEPLOY_ERR_TAG:-rc=${DEPLOY_RC}}"
     exec 8>&-
     log "ERROR: deployment failed (${DEPLOY_ERR_TAG:-rc=${DEPLOY_RC}})"
-    LAST_ERR=$(tail -n 5 "$LOG" 2>/dev/null || true)
-    LAST_ERR=$(sanitize_one_line "$LAST_ERR" 220)
-    notify_tg "❌ [${SLOT}] ${PROFILE_ID} (${TIER} · ${SPEC_LABEL}$(format_deploy_port_suffix)) 自动部署失败 (${DEPLOY_ERR_TAG:-rc=${DEPLOY_RC}})：${LAST_ERR:-see $(basename "$LOG")}"
+    notify_tg "🔴 $(profile_short_name) 部署失败，实例仍保留未退卡；可点「硬件与日志」查看详情"
     _fail_cd="${KESTREL_DEPLOY_FAIL_COOLDOWN_SEC:-45}"
     if ! [[ "$_fail_cd" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
       log "WARN: invalid KESTREL_DEPLOY_FAIL_COOLDOWN_SEC '${_fail_cd}'; falling back to 45"
