@@ -7898,6 +7898,106 @@ class PanelUxRefactorTest(unittest.TestCase):
         self.assertTrue(fn_rb(b"/content/llama-bin/llama-server\x00-m\x00m.gguf\x00"))
         self.assertTrue(fn_rb(b"/usr/bin/python3\x00-c\x00# KESTREL_TUNNEL_SUPERVISOR\npass\x00"))
 
+    def test_shutdown_ghost_tunnel_never_flips_idle_panel_and_unbound_runtime_warns(self) -> None:
+        tg_bot.invalidate_read_cache()
+        with tempfile.TemporaryDirectory() as tmp:
+            for d in ("want", "bound", "dead", "logs", "state/tasks", "state/ultra-slot-01"):
+                os.makedirs(os.path.join(tmp, d), exist_ok=True)
+            pf = os.path.join(tmp, "profiles.json")
+            base_profs = {"qwen4-l4": {"short_name": "Qwen4", "gpu": "L4", "local_port": 18090, "deploy_script": "examples/llama_server_hook.py", "compatible_specs": ["l4"]}}
+            pathlib.Path(pf).write_text(json.dumps({
+                "default": "qwen4-l4", "default_account": "acct_ultra",
+                "accounts": {"acct_ultra": {"tier": "Ultra", "slot_prefix": "ultra-slot", "slot": "ultra-slot-01", "quota_project": "p"}},
+                "profiles": base_profs,
+            }), encoding="utf-8")
+            pathlib.Path(tmp, "want", "ultra-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmp, "bound", "ultra-slot-01").write_text("runtimes/r-ghost99\n", encoding="utf-8")
+            pathlib.Path(tmp, "state", "tasks", "ultra-slot-01.json").write_text(json.dumps({
+                "slot": "ultra-slot-01", "account": "acct_ultra", "spec_id": "l4", "spec_label": "L4",
+                "deploy_mode": "deploy", "local_port": 18090, "status": "online", "profile_id": "qwen4-l4",
+            }), encoding="utf-8")
+            fake_mcp = os.path.join(tmp, "mcp_acct.sh")
+            pathlib.Path(fake_mcp).write_text('#!/bin/bash\necho "{}"\n', encoding="utf-8")
+            os.chmod(fake_mcp, 0o755)
+            cu_burn = {"ok": True, "balance": "120.0", "rate": "2.15/hr", "assignments": "1"}
+            cu_idle = {"ok": True, "balance": "119.8", "rate": "0/hr", "assignments": "0"}
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmp), mock.patch.object(tg_bot, "PROFILES_FILE", pf),
+                mock.patch.object(tg_bot, "MCP_ACCT", fake_mcp),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive") as m_sys,
+                mock.patch.object(tg_bot, "_stop_systemd_unit", return_value=""),
+                mock.patch.object(tg_bot, "cleanup_relay_port"),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")) as m_rts,
+                mock.patch.object(tg_bot, "_get_cu_usage_uncached", return_value=cu_burn) as m_cu_raw,
+                mock.patch.object(tg_bot, "check_health", side_effect=lambda p, timeout=3.0: (p == 18090, "ok")) as m_h,
+            ):
+                _, prof, _ = tg_bot.get_active_profile()
+                self.assertEqual(tg_bot.get_cu_usage("acct_ultra")["rate"], "2.15/hr")
+                m_cu_raw.return_value = cu_idle
+                tg_bot.execute_slot_down("ultra-slot-01", profile=prof)
+                td = tg_bot.read_slot_task("ultra-slot-01")
+                self.assertEqual((td.get("status"), td.get("local_port")), ("stopped", 18090))
+                m_h.reset_mock()
+                snap = tg_bot.collect_snapshot(prof)
+                m_h.assert_not_called()
+                self.assertFalse(snap["health_ok"])
+                txt, mk = tg_bot.build_panel_card(prof)
+                self.assertIn("⚪ <b>当前未开机（不扣费）</b>", txt)
+                self.assertIn("默认开机：", txt)
+                self.assertIn("（空闲）", txt)
+                self.assertNotIn("2.15", txt)
+                self.assertNotIn("🟢 <b>运行中", txt)
+                self.assertEqual([b["callback_data"] for r in mk["inline_keyboard"] for b in r], ["up", "prefs", "refresh", "hwlogs"])
+                self.assertIn("⚪ <b>当前未开机（不扣费）</b>", tg_bot.render_panel_text(prof, self._snap([], health_ok=True), now_str="14:00"))
+
+                # Canonical runtime ID matching + sniping pending slot deduction
+                sn_pref = self._snap(
+                    [{"slot": "ultra-slot-01", "account": "acct_ultra", "tier": "Ultra", "spec_short": "L4", "state": "online", "runtime": "r-same1", "running_short": "Qwen4"}],
+                    accounts={"acct_ultra": {"tier": "Ultra"}},
+                )
+                sn_pref["rts_by_acct"] = {"acct_ultra": (True, [{"name": "runtimes/r-same1", "accelerator": "L4"}], "")}
+                self.assertEqual(tg_bot._collect_unbound_account_runtimes(sn_pref, sn_pref["accounts"]), [])
+                sn_pend = self._snap(
+                    [{"slot": "ultra-slot-01", "account": "acct_ultra", "tier": "Ultra", "spec_short": "L4", "state": "sniping", "runtime": ""}],
+                    accounts={"acct_ultra": {"tier": "Ultra"}},
+                )
+                sn_pend["rts_by_acct"] = {"acct_ultra": (True, [{"name": "runtimes/r-new1", "accelerator": "L4"}], "")}
+                self.assertEqual(tg_bot._collect_unbound_account_runtimes(sn_pend, sn_pend["accounts"]), [])
+                sn_pend["rts_by_acct"] = {"acct_ultra": (True, [{"name": "runtimes/r-new1", "accelerator": "L4"}, {"name": "r-extra2", "accelerator": "A100"}], "")}
+                self.assertEqual(tg_bot._collect_unbound_account_runtimes(sn_pend, sn_pend["accounts"]), [("Ultra", "A100")])
+
+                # Unbound runtime warning + omitted 'tier' sanitization + standalone legacy sniper markup
+                pathlib.Path(pf).write_text(json.dumps({
+                    "default": "qwen4-l4", "default_account": "acct_corp_secret",
+                    "accounts": {"acct_corp_secret": {"slot_prefix": "corp-slot", "slot": "corp-slot-01", "quota_project": "p"}},
+                    "profiles": base_profs,
+                }), encoding="utf-8")
+                _, corp_prof, _ = tg_bot.get_active_profile()
+                idle_corp_txt, _ = tg_bot.build_panel_card(corp_prof)
+                self.assertIn("默认开机：Qwen4 · L4 · 账号", idle_corp_txt)
+                self.assertNotIn("acct_corp_secret", idle_corp_txt)
+                corp_online = tg_bot.render_panel_text(
+                    corp_prof,
+                    self._snap(
+                        [{"slot": "corp-slot-01", "account": "acct_corp_secret", "tier": "acct_corp_secret", "spec_short": "L4", "state": "online", "running_short": "Qwen4"}],
+                        accounts={"acct_corp_secret": {"tier": "acct_corp_secret"}},
+                    ),
+                )
+                self.assertIn("显卡：L4（账号）", corp_online)
+                self.assertNotIn("acct_corp_secret", corp_online)
+                m_rts.return_value = (True, [{"name": "runtimes/r-leak777", "accelerator": "L4"}], "")
+                tg_bot.invalidate_read_cache()
+                u_txt, u_mk = tg_bot.build_panel_card(corp_prof)
+                self.assertIn("🟠 <b>发现未纳管实例（1 台计费中）</b>", u_txt)
+                self.assertIn("未纳管实例（账号 · <b>L4</b>）", u_txt)
+                for secret_id in ("r-leak777", "acct_corp_secret"):
+                    self.assertNotIn(secret_id, u_txt)
+                self.assertIn("down_menu", [b["callback_data"] for r in u_mk["inline_keyboard"] for b in r])
+                m_sys.return_value = "active"
+                leg_mk = tg_bot.build_panel_markup({"sniper_service": "kestrel-legacy.service"}, slot_states=[])
+                self.assertIn("down_menu", [b["callback_data"] for r in leg_mk["inline_keyboard"] for b in r])
+        tg_bot.invalidate_read_cache()
+
 
 if __name__ == "__main__":
     unittest.main()
