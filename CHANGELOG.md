@@ -4,6 +4,14 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.8] - 2026-12-16
+
+### Changed
+- Simplified the Telegram main console (`scripts/tg_bot.py`, `scripts/snipe.sh`, `scripts/hot_swap.py`) to focus on live model names, tier/accelerator summary, and remaining CU hours while moving secondary controls and diagnostics into dedicated `⚙️ 偏好 / 开机配置` (`prefs`) and `📊 硬件与日志` (`hwlogs`) views, and tightened remote `/proc/<pid>/cmdline` retirement filters across `examples/llama_server_hook.py`, `examples/llama_swap_hook.py`, and `scripts/hot_swap.py` to match target `argv[0..3]` binaries and scripts rather than arbitrary prompt arguments.
+
+### Fixed
+- Eliminated a post-shutdown ghost-online panel regression in `scripts/tg_bot.py` (`_resolve_snapshot_primary_port`, `render_panel_text`, `build_panel_card`, `build_panel_markup`) where `collect_snapshot` probed `:18090/health` on stopped slots and a dying Colab container's `KESTREL_TUNNEL_SUPERVISOR` briefly reconnected `ssh -R 127.0.0.1:18090` during container teardown: stopped slots without active liveness flags or legacy sniper units now skip health probing (`port = 0`), panel title/body/keyboard transitions derive strictly from discovered slot states, sniper activity, and live Colab account runtimes, and unmanaged live Colab runtimes surface an explicit billing warning (`🟠 发现未纳管实例`) with `🛑 关机停费` (`down_menu`) access without exposing internal runtime or account IDs.
+
 ## [0.2.7] - 2026-12-13
 
 ### Changed
