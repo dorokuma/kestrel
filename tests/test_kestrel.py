@@ -8290,15 +8290,16 @@ class HostHealthProbePathTest(unittest.TestCase):
         self.assertEqual(hits, [(port, "/ready")])
 
         # Stopped legacy slot (enumerated first, same port, /health) must not mask the active slot's /ready probe path.
-        tg_bot.write_slot_task("pro-slot-01", {
-            "slot": "pro-slot-01", "account": "primary_pro", "profile_id": "hooked-l4",
-            "deploy_mode": "deploy", "local_port": port, "status": "stopped",
-        })
-        tg_bot.write_slot_task("pro-slot-02", {
-            "slot": "pro-slot-02", "account": "primary_pro", "profile_id": "slot-probe", "tier": "Pro",
-            "spec_label": "L4", "deploy_mode": "deploy", "local_port": port, "status": "online",
-            "runtime_name": "runtimes/r-probe2",
-        })
+        with mock.patch.object(tg_bot, "KA_DIR", tmp), mock.patch.object(tg_bot, "PROFILES_FILE", f"{tmp}/profiles.json"):
+            tg_bot.write_slot_task("pro-slot-01", {
+                "slot": "pro-slot-01", "account": "primary_pro", "profile_id": "hooked-l4",
+                "deploy_mode": "deploy", "local_port": port, "status": "stopped",
+            })
+            tg_bot.write_slot_task("pro-slot-02", {
+                "slot": "pro-slot-02", "account": "primary_pro", "profile_id": "slot-probe", "tier": "Pro",
+                "spec_label": "L4", "deploy_mode": "deploy", "local_port": port, "status": "online",
+                "runtime_name": "runtimes/r-probe2",
+            })
         tg_bot.invalidate_read_cache()
         prof2 = dict(prof, slot="pro-slot-02")
         hits.clear()
