@@ -744,14 +744,23 @@ resolve_slot_tunnel_probe_path(){
   "${MCP_PY:-python3}" - "$KA/profiles.json" "$KA/state/tasks/$M.json" "$1" <<'PY' 2>/dev/null
 import json, pathlib, sys
 config_path, task_path, profile_id = sys.argv[1:]
-config = json.loads(pathlib.Path(config_path).read_text(encoding="utf-8")) if pathlib.Path(config_path).is_file() else {}
+
+def _load_dict(p):
+    try:
+        d = json.loads(pathlib.Path(p).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return d if isinstance(d, dict) else {}
+
+config = _load_dict(config_path) if pathlib.Path(config_path).is_file() else {}
 profiles = config.get("profiles") if isinstance(config.get("profiles"), dict) else {}
 prof = profiles.get(profile_id)
 if not isinstance(prof, dict):
-    task = json.loads(pathlib.Path(task_path).read_text(encoding="utf-8"))
-    prof = task.get("profile_snapshot") or {}
+    prof = _load_dict(task_path).get("profile_snapshot") or {}
 ls = prof.get("llama_server") if isinstance(prof, dict) else None
-path = str((ls.get("health_path") or ls.get("check_endpoint") or "") if isinstance(ls, dict) else "").strip() or "/health"
+hp = str(ls.get("health_path") or "").strip() if isinstance(ls, dict) else ""
+ce = str(ls.get("check_endpoint") or "").strip() if isinstance(ls, dict) else ""
+path = hp or ce or "/health"
 print(path if path.startswith("/") else "/" + path)
 PY
 }
@@ -762,7 +771,7 @@ check_slot_tunnel_watchdog(){
   read -r _tw_port _tw_prof <<< "$meta"
   [ -n "$_tw_port" ] && [ -n "$_tw_prof" ] || return 0
   if [ -z "$_tw_path" ]; then
-    _tw_path=$(resolve_slot_tunnel_probe_path "$_tw_prof") || return 0
+    _tw_path=$(resolve_slot_tunnel_probe_path "$_tw_prof") || _tw_path="/health"
   fi
   _tw_path="${_tw_path:-/health}"
   [[ "$_tw_path" == /* ]] || _tw_path="/$_tw_path"

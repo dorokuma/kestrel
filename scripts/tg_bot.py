@@ -1293,7 +1293,9 @@ def run_cmd(cmd: list[str], env: dict[str, str] | None = None, timeout: int = 30
 
 def _resolve_profile_health_path(profile: dict | None) -> str:
     ls = profile.get("llama_server") if isinstance(profile, dict) else None
-    path = str((ls.get("health_path") or ls.get("check_endpoint") or "") if isinstance(ls, dict) else "").strip() or "/health"
+    hp = str(ls.get("health_path") or "").strip() if isinstance(ls, dict) else ""
+    ce = str(ls.get("check_endpoint") or "").strip() if isinstance(ls, dict) else ""
+    path = hp or ce or "/health"
     return path if path.startswith("/") else f"/{path}"
 
 
@@ -4902,8 +4904,13 @@ def check_account_busy(cur_profile: dict, token: str = "", chat_id: str = "") ->
     wanted_alive = any(os.path.isfile(f"{KA_DIR}/want/{s}") and not os.path.isfile(f"{KA_DIR}/dead/{s}") for s in acct_slots)
     owned_ports = _collect_owned_ports_for_accounts([cur_acct], {cur_acct: acct_slots}, cur_profile, all_accts)
     health_ok, health_info = False, "no_owned_port"
+    port_health_path: dict[int, str] = {}
+    for s in acct_slots:
+        pt = _resolve_explicit_port(read_slot_task(s), 0)
+        if pt > 0 and pt not in port_health_path:
+            port_health_path[pt] = _resolve_slot_health_path(s, cur_profile)
     for pt in owned_ports:
-        hok, hinfo = check_health(pt)
+        hok, hinfo = check_health(pt, path=port_health_path.get(pt, "/health"))
         if hok:
             health_ok, health_info = True, hinfo
             break

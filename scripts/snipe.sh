@@ -401,7 +401,9 @@ if any(c in acct_tf for c in "\n\r\0"):
     sys.exit("invalid token_file")
 
 ls = prof.get("llama_server")
-health_path = str((ls.get("health_path") or ls.get("check_endpoint") or "") if isinstance(ls, dict) else "").strip() or "/health"
+hp = str(ls.get("health_path") or "").strip() if isinstance(ls, dict) else ""
+ce = str(ls.get("check_endpoint") or "").strip() if isinstance(ls, dict) else ""
+health_path = hp or ce or "/health"
 if not health_path.startswith("/"):
     health_path = "/" + health_path
 if any(c in health_path for c in "\n\r\0"):
