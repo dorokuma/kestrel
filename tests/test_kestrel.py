@@ -8289,6 +8289,29 @@ class HostHealthProbePathTest(unittest.TestCase):
         self.assertIn("ready", busy["health_info"])
         self.assertEqual(hits, [(port, "/ready")])
 
+        # Stopped legacy slot (enumerated first, same port, /health) must not mask the active slot's /ready probe path.
+        tg_bot.write_slot_task("pro-slot-01", {
+            "slot": "pro-slot-01", "account": "primary_pro", "profile_id": "hooked-l4",
+            "deploy_mode": "deploy", "local_port": port, "status": "stopped",
+        })
+        tg_bot.write_slot_task("pro-slot-02", {
+            "slot": "pro-slot-02", "account": "primary_pro", "profile_id": "slot-probe", "tier": "Pro",
+            "spec_label": "L4", "deploy_mode": "deploy", "local_port": port, "status": "online",
+            "runtime_name": "runtimes/r-probe2",
+        })
+        tg_bot.invalidate_read_cache()
+        prof2 = dict(prof, slot="pro-slot-02")
+        hits.clear()
+        with (
+            mock.patch.object(tg_bot, "KA_DIR", tmp),
+            mock.patch.object(tg_bot, "PROFILES_FILE", f"{tmp}/profiles.json"),
+            mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+            mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+        ):
+            busy2 = tg_bot.check_account_busy(prof2)
+        self.assertTrue(busy2["health_ok"], busy2)
+        self.assertEqual(hits, [(port, "/ready")])
+
 
 if __name__ == "__main__":
     unittest.main()

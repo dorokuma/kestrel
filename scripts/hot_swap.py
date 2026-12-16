@@ -839,7 +839,7 @@ def _normalize_probe_path(raw_path: object) -> str:
 def _resolve_llama_server_probe_path(prof: dict) -> str:
     ls = prof.get("llama_server")
     if isinstance(ls, dict):
-        ls_hp = _normalize_probe_path(ls.get("health_path") or ls.get("check_endpoint"))
+        ls_hp = _normalize_probe_path(ls.get("health_path")) or _normalize_probe_path(ls.get("check_endpoint"))
         if ls_hp:
             return ls_hp
     return "/health"

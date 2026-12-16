@@ -4906,11 +4906,19 @@ def check_account_busy(cur_profile: dict, token: str = "", chat_id: str = "") ->
     health_ok, health_info = False, "no_owned_port"
     port_health_path: dict[int, str] = {}
     for s in acct_slots:
-        pt = _resolve_explicit_port(read_slot_task(s), 0)
-        if pt > 0 and pt not in port_health_path:
+        td = read_slot_task(s)
+        if not td:
+            continue
+        active_m = (
+            td.get("status") in ("sniping", "deploying", "online", "deploy_failed", "tunnel_down")
+            or os.path.isfile(f"{KA_DIR}/want/{s}")
+            or _has_fresh_create_inflight(s)
+        )
+        pt = _resolve_explicit_port(td, 0)
+        if pt > 0 and active_m and pt not in port_health_path:
             port_health_path[pt] = _resolve_slot_health_path(s, cur_profile)
     for pt in owned_ports:
-        hok, hinfo = check_health(pt, path=port_health_path.get(pt, "/health"))
+        hok, hinfo = check_health(pt, path=port_health_path.get(pt, _resolve_profile_health_path(cur_profile)))
         if hok:
             health_ok, health_info = True, hinfo
             break
