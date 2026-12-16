@@ -166,10 +166,21 @@ def is_live_tunnel_pid(pid, exp_start=""):
         cmd_b = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes()
     except OSError:
         return False
-    return bool(cmd_b) and not any(
-        name in cmd_b
-        for name in (b"llama-server", b"llama-swap", b"flyx", b"flyx-server", b"run_flyx.sh", b"run_flyx_server.sh")
+    if b"KESTREL_TUNNEL_SUPERVISOR" in cmd_b:
+        return True
+    argv = [a for a in cmd_b.split(b"\x00") if a]
+    if not argv:
+        return False
+    server_names = (
+        b"llama-swap", b"llama-server", b"kestrel_model_runner.py", b"run_llama_server.sh",
+        b"flyx", b"flyx-server", b"run_flyx.sh", b"run_flyx_server.sh",
     )
+    arg0 = os.path.basename(argv[0])
+    if arg0 in server_names:
+        return False
+    if arg0.startswith(b"python") or arg0 in (b"sh", b"bash", b"dash"):
+        return not any(os.path.basename(a) in server_names for a in argv[1:4])
+    return True
 
 
 def _signal_pid_and_group(pid, sig):

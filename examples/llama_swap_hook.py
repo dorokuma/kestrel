@@ -1445,10 +1445,10 @@ def retire_legacy_direct_server(direct_d):
         if not argv:
             return False
         arg0 = os.path.basename(argv[0])
-        if arg0 == b"llama-server":
+        if arg0 in (b"llama-server", b"flyx", b"flyx-server", b"run_flyx.sh", b"run_flyx_server.sh"):
             return True
         if arg0.startswith(b"python") or arg0 in (b"sh", b"bash", b"dash"):
-            return any(os.path.basename(a) in (b"llama-server", b"run_llama_server.sh") for a in argv[1:4])
+            return any(os.path.basename(a) in (b"llama-server", b"run_llama_server.sh", b"flyx", b"flyx-server", b"run_flyx.sh", b"run_flyx_server.sh") for a in argv[1:4])
         return False
 
     victims = []
