@@ -1291,15 +1291,32 @@ def run_cmd(cmd: list[str], env: dict[str, str] | None = None, timeout: int = 30
         return 1, f"{type(exc).__name__}: {exc}"
 
 
-def check_health(port: int, timeout: float = 3.0) -> tuple[bool, str]:
-    url = f"http://127.0.0.1:{int(port)}/health"
+def _resolve_profile_health_path(profile: dict | None) -> str:
+    ls = profile.get("llama_server") if isinstance(profile, dict) else None
+    path = str((ls.get("health_path") or ls.get("check_endpoint") or "") if isinstance(ls, dict) else "").strip() or "/health"
+    return path if path.startswith("/") else f"/{path}"
+
+
+def _resolve_slot_health_path(slot: str, profile: dict) -> str:
+    td = read_slot_task(slot) if slot else {}
+    pid = str(td.get("profile_id") or "").strip()
+    snapshot = td.get("profile_snapshot")
+    bound_profile = _safe_load_raw_profiles_map().get(pid) if pid else None
+    return _resolve_profile_health_path(bound_profile or (snapshot if isinstance(snapshot, dict) else None) or profile)
+
+
+def check_health(port: int, timeout: float = 3.0, path: str = "/health") -> tuple[bool, str]:
+    path = str(path or "").strip() or "/health"
+    if not path.startswith("/"):
+        path = f"/{path}"
+    url = f"http://127.0.0.1:{int(port)}{path}"
     try:
         r = requests.get(url, timeout=timeout)
     except Exception as exc:
         return False, f"{type(exc).__name__}: {exc}"
     try:
         body = r.text.strip()
-        if r.status_code == 200 and "ok" in body.lower():
+        if r.status_code == 200:
             return True, body
         return False, f"HTTP {r.status_code}: {body[:120]}"
     finally:
@@ -3011,7 +3028,7 @@ def fetch_hw_stats(profile: dict, token: str = "", chat_id: str = "") -> dict:
         return {"ok": False, "offline": True, "error": "no active instance"}
     port = _resolve_hw_probe_port(slot, profile)
     if os.path.isfile(f"{KA_DIR}/dead/{slot}") or (
-        not os.path.isfile(f"{KA_DIR}/want/{slot}") and not (port > 0 and check_health(port)[0])
+        not os.path.isfile(f"{KA_DIR}/want/{slot}") and not (port > 0 and check_health(port, path=_resolve_slot_health_path(slot, profile))[0])
     ):
         return {"ok": False, "offline": True, "error": "no active instance"}
 
@@ -3420,16 +3437,16 @@ def _resolve_discovered_slot_account(
 
 
 def _classify_bound_slot_state(
-    dep_mode: str, port: int, t_status: str, unit_busy: bool, sw_active: bool = False
+    dep_mode: str, port: int, t_status: str, unit_busy: bool, sw_active: bool = False, path: str = "/health"
 ) -> tuple[str, bool]:
     if sw_active:
-        hok = check_health(port, timeout=1.5)[0] if (dep_mode == "deploy" and port > 0) else False
+        hok = check_health(port, timeout=1.5, path=path)[0] if (dep_mode == "deploy" and port > 0) else False
         return "online", hok
     if t_status == "deploy_failed" and not unit_busy:
         return "deploy_failed", False
     if dep_mode == "keepalive_only" or port <= 0:
         return "online", False
-    health_ok = check_health(port, timeout=1.5)[0]
+    health_ok = check_health(port, timeout=1.5, path=path)[0]
     if health_ok:
         return "online", True
     if unit_busy or t_status == "deploying":
@@ -3447,9 +3464,10 @@ def _classify_discovered_slot_state(
     port: int,
     t_status: str,
     sw_active: bool = False,
+    path: str = "/health",
 ) -> tuple[str, bool]:
     if bound_rt and wanted and not dead:
-        return _classify_bound_slot_state(dep_mode, port, t_status, unit_busy, sw_active=sw_active)
+        return _classify_bound_slot_state(dep_mode, port, t_status, unit_busy, sw_active=sw_active, path=path)
     if unit_busy or inflight:
         return ("deploying" if (bound_rt and t_status == "deploying") else "sniping"), False
     if dead and wanted:
@@ -3504,10 +3522,13 @@ def _build_discovered_slot_record(
     aid = str(acfg["id"])
     tier = str(acfg.get("tier") or ACCOUNT_TIER_MAP.get(aid, aid))
     slot_prof = profiles_map.get(str(td.get("profile_id") or "").strip()) or profile
+    snapshot = td.get("profile_snapshot")
+    health_prof = profiles_map.get(str(td.get("profile_id") or "").strip()) or (snapshot if isinstance(snapshot, dict) else None) or profile
     spec_id, spec_short, dep_mode, port = _resolve_slot_spec_and_port(slot, td, cat, slot_prof)
     sw_state = _read_slot_switch_state(slot)
     state, health_ok = _classify_discovered_slot_state(
-        bound_rt, wanted, dead, inflight, unit_busy, dep_mode, port, str(td.get("status", "")), sw_active=(sw_state is not None)
+        bound_rt, wanted, dead, inflight, unit_busy, dep_mode, port, str(td.get("status", "")),
+        sw_active=(sw_state is not None), path=_resolve_profile_health_path(health_prof)
     )
     if not state:
         return None
@@ -3650,7 +3671,7 @@ def collect_snapshot(profile: dict, token: str = "", chat_id: str = "") -> dict:
     _, catalog = load_hardware_catalog()
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
-        f_health = pool.submit(check_health, port) if port > 0 else None
+        f_health = pool.submit(check_health, port, path=_resolve_slot_health_path(str(profile.get("slot") or ""), profile)) if port > 0 else None
         f_sniper = pool.submit(systemctl_is_active, sniper)
         f_ka = pool.submit(systemctl_is_active, KEEPALIVE_SERVICE)
         f_slots = pool.submit(discover_slot_states, profile, all_accts, catalog)
@@ -5188,7 +5209,7 @@ def _start_legacy_profile_sniper(profile: dict, token: str, chat_id: str) -> tup
     short_name = get_model_short_name(profile)
     sniper = str(profile.get("sniper_service") or "").strip()
     gpu = str(profile.get("gpu") or "L4")
-    if port > 0 and check_health(port)[0]:
+    if port > 0 and check_health(port, path=_resolve_profile_health_path(profile))[0]:
         return f"✅ <b>{esc(short_name)}</b> 已在线运行，无需重复开机", f"✅ {short_name} 已在线"
     if systemctl_is_active(sniper) in SNIPER_BUSY_STATES:
         return f"⏳ <b>{esc(short_name)}</b> 正在启动中", "⏳ 抢卡部署运行中"
