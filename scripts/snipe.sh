@@ -400,7 +400,16 @@ else:
 if any(c in acct_tf for c in "\n\r\0"):
     sys.exit("invalid token_file")
 
-for x in (pid, acct, tier, slot, spec_id, spec_label, variant, gpu, shape, "1" if sup_dep else "0", dep_mode, str(port), race_id, " ".join(peers), deploy_py, log_f, acct_tf):
+ls = prof.get("llama_server")
+hp = str(ls.get("health_path") or "").strip() if isinstance(ls, dict) else ""
+ce = str(ls.get("check_endpoint") or "").strip() if isinstance(ls, dict) else ""
+health_path = hp or ce or "/health"
+if not health_path.startswith("/"):
+    health_path = "/" + health_path
+if any(c in health_path for c in "\n\r\0"):
+    sys.exit("invalid HEALTH_PATH")
+
+for x in (pid, acct, tier, slot, spec_id, spec_label, variant, gpu, shape, "1" if sup_dep else "0", dep_mode, str(port), race_id, " ".join(peers), deploy_py, log_f, acct_tf, health_path):
     print(x)
 PY
 )
@@ -431,8 +440,10 @@ RACE_PEERS="${_CFG[13]}"
 DEPLOY_PY="${_CFG[14]}"
 LOG="${_CFG[15]}"
 ACCT_TOKEN_FILE="${_CFG[16]:-$KA/accounts/$ACCT/.config/colab-cli/token.json}"
+HEALTH_PATH="${_CFG[17]:-/health}"
 
 if [ "$PRINT_CONFIG" -eq 1 ]; then
+  printf 'HEALTH_PATH=%s\n' "$HEALTH_PATH"
   printf "PROFILE_ID=%s\nACCT=%s\nTIER=%s\nSLOT=%s\nSPEC_ID=%s\nSPEC_LABEL=%s\nVARIANT=%s\nGPU=%s\nSHAPE=%s\nSUPPORTS_DEPLOY=%s\nDEPLOY_MODE=%s\nLOCAL_PORT=%s\nRACE_ID=%s\nRACE_PEERS=%s\nDEPLOY_PY=%s\nLOG=%s\nSYSTEMD_SCOPE=%s\n" \
     "$PROFILE_ID" "$ACCT" "$TIER" "$SLOT" "$SPEC_ID" "$SPEC_LABEL" "$VARIANT" "$GPU" "$SHAPE" "$SUPPORTS_DEPLOY" "$DEPLOY_MODE" "$LOCAL_PORT" "$RACE_ID" "$RACE_PEERS" "$DEPLOY_PY" "$LOG" "$SYSTEMD_SCOPE"
   exit 0
@@ -830,9 +841,10 @@ PY
 }
 
 probe_local_http_health() {
-  local p="${1:-0}" max_t="${2:-3}"
+  local p="${1:-0}" max_t="${2:-3}" path="${3:-/health}"
+  [[ "$path" == /* ]] || path="/$path"
   [ "$p" -gt 0 ] 2>/dev/null || return 1
-  curl -fsS --max-time "$max_t" -o /dev/null "http://127.0.0.1:${p}/health" 2>/dev/null
+  curl -fsS --max-time "$max_t" -o /dev/null "http://127.0.0.1:${p}${path}" 2>/dev/null
 }
 
 is_local_tunnel_http_responsive() {
@@ -878,13 +890,13 @@ should_force_rebound_tunnel_heal() {
 guard_race_shared_port_ready() {
   [ -n "$RACE_ID" ] || return 0
   [ "${LOCAL_PORT:-0}" -gt 0 ] 2>/dev/null || return 0
-  probe_local_http_health "$LOCAL_PORT" 3 || return 0
+  probe_local_http_health "$LOCAL_PORT" 3 "$HEALTH_PATH" || return 0
   local win_slot=""
   [ -f "$KA/state/races/${RACE_ID}.winner" ] && win_slot=$(tr -d '[:space:]' < "$KA/state/races/${RACE_ID}.winner" 2>/dev/null || true)
   if [ "$win_slot" != "$SLOT" ] || [ ! -s "$KA/bound/$SLOT" ]; then
     [ "${CREATED_BY_SELF:-0}" -eq 0 ] && rm -f "$INFLIGHT_FILE"
     update_task_json "$SLOT" "stopped"
-    log "共享端口 127.0.0.1:${LOCAL_PORT}/health 已由其他槽位就绪，本竞速槽位停止退出"
+    log "共享端口 127.0.0.1:${LOCAL_PORT}${HEALTH_PATH} 已由其他槽位就绪，本竞速槽位停止退出"
     exit 0
   fi
 }
@@ -894,8 +906,8 @@ guard_existing_service() {
   if [ "$DEPLOY_MODE" = "deploy" ] && [ "${LOCAL_PORT:-0}" -gt 0 ]; then
     guard_race_shared_port_ready
     if [ -s "$KA/bound/$SLOT" ] && [ "${CREATED_BY_SELF:-0}" -eq 0 ] && ! is_port_claimed_by_other_slot "$LOCAL_PORT"; then
-      if probe_local_http_health "$LOCAL_PORT" 3; then
-        log "已检测到 127.0.0.1:${LOCAL_PORT}/health 正常，跳过重复抢机/部署"
+      if probe_local_http_health "$LOCAL_PORT" 3 "$HEALTH_PATH"; then
+        log "已检测到 127.0.0.1:${LOCAL_PORT}${HEALTH_PATH} 正常，跳过重复抢机/部署"
         update_task_json "$SLOT" "online"
         exit 0
       fi
@@ -1799,7 +1811,7 @@ if [ "$DEPLOY_RC" -eq 0 ] && [ "${LOCAL_PORT:-0}" -gt 0 ] 2>/dev/null && [ "${KE
   _hw_dead_ms=$(( $(date +%s%3N) + _hw_sec * 1000 ))
   _hw_ok=0
   while true; do
-    if probe_local_http_health "$LOCAL_PORT" 3; then
+    if probe_local_http_health "$LOCAL_PORT" 3 "$HEALTH_PATH"; then
       _hw_ok=1
       break
     fi
@@ -1809,7 +1821,7 @@ if [ "$DEPLOY_RC" -eq 0 ] && [ "${LOCAL_PORT:-0}" -gt 0 ] 2>/dev/null && [ "${KE
   if [ "$_hw_ok" -ne 1 ]; then
     DEPLOY_RC=69
     DEPLOY_ERR_TAG="local_health_unreachable:${LOCAL_PORT}"
-    log "ERROR: deploy script exited 0 but local tunnel 127.0.0.1:${LOCAL_PORT}/health failed within ${_hw_sec}s"
+    log "ERROR: deploy script exited 0 but local tunnel 127.0.0.1:${LOCAL_PORT}${HEALTH_PATH} failed within ${_hw_sec}s"
   fi
 fi
 

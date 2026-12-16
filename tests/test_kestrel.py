@@ -1294,7 +1294,7 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
             with (
                 mock.patch.object(tg_bot, "KA_DIR", tmpdir),
                 mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
-                mock.patch.object(tg_bot, "check_health", side_effect=lambda pt, timeout=3.0: (pt == 18090, "ok")),
+                mock.patch.object(tg_bot, "check_health", side_effect=lambda pt, timeout=3.0, path="/health": (pt == 18090, "ok")),
                 mock.patch.object(tg_bot, "list_account_runtimes", side_effect=lambda a, *_: (True, [] if a == "primary_pro" else [{"name": "runtimes/r-ult-18090"}], "")),
                 mock.patch.object(tg_bot, "cleanup_relay_port", side_effect=lambda pt: cleaned_ports.append(pt) or []),
             ):
@@ -1315,7 +1315,7 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
             with (
                 mock.patch.object(tg_bot, "KA_DIR", tmpdir),
                 mock.patch.object(tg_bot, "systemctl_is_active", side_effect=lambda u: "active" if "pro-slot-02" in u else "inactive"),
-                mock.patch.object(tg_bot, "check_health", side_effect=lambda pt, timeout=3.0: (pt == 18090, "ok")),
+                mock.patch.object(tg_bot, "check_health", side_effect=lambda pt, timeout=3.0, path="/health": (pt == 18090, "ok")),
                 mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
             ):
                 tg_bot.set_active_account("primary_pro")
@@ -1329,7 +1329,7 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
             with (
                 mock.patch.object(tg_bot, "KA_DIR", tmpdir),
                 mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
-                mock.patch.object(tg_bot, "check_health", side_effect=lambda pt, timeout=3.0: (pt == 18090, "ok")),
+                mock.patch.object(tg_bot, "check_health", side_effect=lambda pt, timeout=3.0, path="/health": (pt == 18090, "ok")),
                 mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
                 mock.patch.object(tg_bot, "run_cmd", return_value=(0, "")),
                 mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": "88.0"}),
@@ -7974,7 +7974,7 @@ class PanelUxRefactorTest(unittest.TestCase):
                 mock.patch.object(tg_bot, "cleanup_relay_port"),
                 mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")) as m_rts,
                 mock.patch.object(tg_bot, "_get_cu_usage_uncached", return_value=cu_burn) as m_cu_raw,
-                mock.patch.object(tg_bot, "check_health", side_effect=lambda p, timeout=3.0: (p == 18090, "ok")) as m_h,
+                mock.patch.object(tg_bot, "check_health", side_effect=lambda p, timeout=3.0, path="/health": (p == 18090, "ok")) as m_h,
             ):
                 _, prof, _ = tg_bot.get_active_profile()
                 self.assertEqual(tg_bot.get_cu_usage("acct_ultra")["rate"], "2.15/hr")
@@ -8042,6 +8042,276 @@ class PanelUxRefactorTest(unittest.TestCase):
                 leg_mk = tg_bot.build_panel_markup({"sniper_service": "kestrel-legacy.service"}, slot_states=[])
                 self.assertIn("down_menu", [b["callback_data"] for r in leg_mk["inline_keyboard"] for b in r])
         tg_bot.invalidate_read_cache()
+
+
+class HostHealthProbePathTest(unittest.TestCase):
+    def test_host_probes_honor_slot_path_and_http_status(self) -> None:
+        import http.server
+        import subprocess as sp
+        import threading
+
+        hits: list[str] = []
+        reply = {"path": "/health", "status": 200}
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                hits.append(self.path)
+                self.send_response(reply["status"] if self.path == reply["path"] else 404)
+                self.end_headers()
+                self.wfile.write(b'{"status":"ready","service":"flyx"}')
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.addCleanup(srv.server_close)
+        worker = threading.Thread(target=srv.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(worker.join)
+        self.addCleanup(srv.shutdown)
+        port = int(srv.server_address[1])
+        for path, status in (("/health", 200), ("ready", 200), ("/ready", 404), ("/ready", 503)):
+            with self.subTest(probe="telegram", path=path, status=status):
+                reply.update(path="/" + path.lstrip("/"), status=status)
+                hits.clear()
+                args = {} if path == "/health" else {"path": path}
+                ok, info = tg_bot.check_health(port, **args)
+                self.assertEqual(hits, [reply["path"]])
+                self.assertEqual(ok, status == 200, info)
+                if status != 200:
+                    self.assertTrue(info.startswith(f"HTTP {status}:"), info)
+
+        snipe_source = pathlib.Path(_REPO_ROOT, "scripts", "snipe.sh").read_text(encoding="utf-8")
+        probe_fn = snipe_source.split("probe_local_http_health() {", 1)[1].split("\n}\n", 1)[0]
+        probe_fn = "probe_local_http_health() {" + probe_fn + "\n}\n"
+        ka_source = pathlib.Path(_REPO_ROOT, "keepalive.sh").read_text(encoding="utf-8")
+        watchdog_fns = ka_source.split("resolve_slot_tunnel_target(){", 1)[1].split("\nprobe_exec(){", 1)[0]
+        watchdog_fns = "resolve_slot_tunnel_target(){" + watchdog_fns
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        state = pathlib.Path(tmp, "state", "pro-slot-01")
+        state.mkdir(parents=True)
+        pathlib.Path(tmp, "state", "tasks").mkdir()
+        task_path = pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json")
+        config_path = pathlib.Path(tmp, "profiles.json")
+        cases = (
+            ({"llama_server": {"health_path": " ready ", "check_endpoint": "/wrong"}}, "/ready"),
+            ({"llama_server": {"check_endpoint": "ready"}}, "/ready"),
+            ({"llama_server": {"health_path": ""}}, "/health"),
+            ({}, "/health"),
+            ({"llama_swap": {"health_path": "/upstream/model/health"}}, "/health"),
+        )
+        for extra, expected_path in cases:
+            prof = {"name": "Probe", "gpu": "L4", "local_port": port, "deploy_script": "examples/post_boot_hook.py", **extra}
+            cfg = _build_two_account_fixture()
+            cfg["profiles"]["slot-probe"] = prof
+            config_path.write_text(json.dumps(cfg), encoding="utf-8")
+            td = {"slot": "pro-slot-01", "account": "primary_pro", "profile_id": "slot-probe", "status": "online", "deploy_mode": "deploy", "local_port": port}
+            task_path.write_text(json.dumps(td), encoding="utf-8")
+            reply.update(path=expected_path, status=200)
+            env = dict(os.environ, KESTREL_HOME=tmp, COLAB_PROFILE="", COLAB_ACCOUNT="", COLAB_SLOT="")
+            with self.subTest(probe="sniper-config", profile=extra):
+                result = sp.run(["bash", os.path.join(_REPO_ROOT, "scripts", "snipe.sh"), "--slot", "pro-slot-01", "--print-config"], env=env, capture_output=True, text=True, timeout=10)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                config = dict(line.split("=", 1) for line in result.stdout.splitlines())
+                self.assertEqual(config.get("HEALTH_PATH"), expected_path)
+            with self.subTest(probe="sniper-http", profile=extra):
+                hits.clear()
+                path_arg = "" if expected_path == "/health" else expected_path.lstrip("/")
+                result = sp.run(["bash", "-c", probe_fn + 'probe_local_http_health "$1" 3 "$2"', "probe", str(port), path_arg], capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(hits, [expected_path])
+            with self.subTest(probe="watchdog", profile=extra):
+                fails = state / "tunnel-fails"
+                for status in (200, 503, 404):
+                    reply["status"] = status
+                    fails.write_text("1\n", encoding="utf-8")
+                    hits.clear()
+                    script = watchdog_fns + '\n_slot_swap_active(){ return 1; }\n_clear_stale_swap_markers(){ :; }\nlog(){ :; }\ntrigger_slot_tunnel_self_heal(){ echo heal; }\nKA="$1"; M=pro-slot-01; M_STATE="$KA/state/$M"; check_slot_tunnel_watchdog\n'
+                    result = sp.run(["bash", "-c", script, "watchdog", tmp], capture_output=True, text=True, timeout=5)
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertEqual(hits, [expected_path])
+                    self.assertEqual(fails.exists(), status == 404)
+                    self.assertEqual(result.stdout.strip(), "heal" if status == 404 else "")
+            with self.subTest(probe="slot-state", profile=extra):
+                reply["status"] = 200
+                hits.clear()
+                with (
+                    mock.patch.object(tg_bot, "KA_DIR", tmp),
+                    mock.patch.object(tg_bot, "_read_slot_liveness_flags", return_value=("runtimes/probe", True, False, False, False)),
+                    mock.patch.object(tg_bot, "_read_slot_switch_state", return_value=None),
+                    mock.patch.object(tg_bot, "_resolve_slot_live_model_meta", return_value={"display_badge": "Probe", "is_llama_swap": False, "running_models": [], "running_profile_id": "", "running_short": ""}),
+                ):
+                    acct = {"id": "primary_pro", "tier": "Pro", "slot": "pro-slot-01", "token_file": "", "quota_project": ""}
+                    record = tg_bot._build_discovered_slot_record("pro-slot-01", {"primary_pro": acct}, cfg["hardware_catalog"], cfg["profiles"][cfg["default"]], cfg["profiles"])
+                    self.assertEqual(hits, [expected_path])
+                    self.assertEqual((record["state"], record["health_ok"]), ("online", True))
+
+    def test_watchdog_probe_falls_back_when_profiles_json_corrupt(self) -> None:
+        import http.server
+        import subprocess as sp
+        import threading
+
+        hits: list[str] = []
+        reply = {"path": "/ready", "status": 200}
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                hits.append(self.path)
+                self.send_response(reply["status"] if self.path == reply["path"] else 404)
+                self.end_headers()
+                self.wfile.write(b'{"status":"ready"}')
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.addCleanup(srv.server_close)
+        worker = threading.Thread(target=srv.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(worker.join)
+        self.addCleanup(srv.shutdown)
+        port = int(srv.server_address[1])
+
+        ka_source = pathlib.Path(_REPO_ROOT, "keepalive.sh").read_text(encoding="utf-8")
+        watchdog_fns = ka_source.split("resolve_slot_tunnel_target(){", 1)[1].split("\nprobe_exec(){", 1)[0]
+        watchdog_fns = "resolve_slot_tunnel_target(){" + watchdog_fns
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        state = pathlib.Path(tmp, "state", "pro-slot-01")
+        state.mkdir(parents=True)
+        pathlib.Path(tmp, "state", "tasks").mkdir()
+        task_path = pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json")
+        config_path = pathlib.Path(tmp, "profiles.json")
+        td = {"slot": "pro-slot-01", "account": "primary_pro", "profile_id": "slot-probe", "status": "online", "deploy_mode": "deploy", "local_port": port}
+        task_path.write_text(json.dumps(td), encoding="utf-8")
+
+        # Corrupt profiles.json: watchdog must not bail out silently; it falls back to
+        # profile_snapshot (/ready) and keeps probing + self-healing.
+        config_path.write_text("{corrupt", encoding="utf-8")
+        task_path.write_text(json.dumps({**td, "profile_snapshot": {"llama_server": {"health_path": "ready"}}}), encoding="utf-8")
+        reply.update(path="/ready", status=200)
+        for status, expect_heal in ((200, False), (404, True)):
+            with self.subTest(probe="corrupt-profiles-snapshot", status=status):
+                reply["status"] = status
+                fails = state / "tunnel-fails"
+                fails.write_text("1\n", encoding="utf-8")
+                hits.clear()
+                script = watchdog_fns + '\n_slot_swap_active(){ return 1; }\n_clear_stale_swap_markers(){ :; }\nlog(){ :; }\ntrigger_slot_tunnel_self_heal(){ echo heal; }\nKA="$1"; M=pro-slot-01; M_STATE="$KA/state/$M"; check_slot_tunnel_watchdog\n'
+                result = sp.run(["bash", "-c", script, "watchdog", tmp], capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(hits, ["/ready"])
+                self.assertEqual(fails.exists(), expect_heal)
+                self.assertEqual(result.stdout.strip(), "heal" if expect_heal else "")
+
+        # Both sources unusable (corrupt / non-dict): fall back to /health, never exit silently.
+        for content in ("{corrupt", "[]"):
+            config_path.write_text(content, encoding="utf-8")
+            task_path.write_text(json.dumps(td), encoding="utf-8")
+            reply.update(path="/health", status=200)
+            with self.subTest(probe="corrupt-profiles-default-health", content=content):
+                fails = state / "tunnel-fails"
+                fails.write_text("1\n", encoding="utf-8")
+                hits.clear()
+                script = watchdog_fns + '\n_slot_swap_active(){ return 1; }\n_clear_stale_swap_markers(){ :; }\nlog(){ :; }\ntrigger_slot_tunnel_self_heal(){ echo heal; }\nKA="$1"; M=pro-slot-01; M_STATE="$KA/state/$M"; check_slot_tunnel_watchdog\n'
+                result = sp.run(["bash", "-c", script, "watchdog", tmp], capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(hits, ["/health"])
+                self.assertFalse(fails.exists())
+                self.assertEqual(result.stdout.strip(), "")
+
+        # Whitespace-only health_path must not mask a valid check_endpoint.
+        config_path.write_text(json.dumps({"profiles": {"slot-probe": {"llama_server": {"health_path": "  ", "check_endpoint": "ready"}}}}), encoding="utf-8")
+        reply.update(path="/ready", status=200)
+        with self.subTest(probe="blank-health-path-check-endpoint"):
+            fails = state / "tunnel-fails"
+            fails.write_text("1\n", encoding="utf-8")
+            hits.clear()
+            script = watchdog_fns + '\n_slot_swap_active(){ return 1; }\n_clear_stale_swap_markers(){ :; }\nlog(){ :; }\ntrigger_slot_tunnel_self_heal(){ echo heal; }\nKA="$1"; M=pro-slot-01; M_STATE="$KA/state/$M"; check_slot_tunnel_watchdog\n'
+            result = sp.run(["bash", "-c", script, "watchdog", tmp], capture_output=True, text=True, timeout=5)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(hits, ["/ready"])
+            self.assertFalse(fails.exists())
+            self.assertEqual(result.stdout.strip(), "")
+
+    def test_check_account_busy_honors_custom_slot_probe_path(self) -> None:
+        import http.server
+        import threading
+
+        hits: list[tuple[int, str]] = []
+        reply = {"path": "/ready", "status": 200}
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                hits.append((self.server.server_port, self.path))
+                self.send_response(reply["status"] if self.path == reply["path"] else 404)
+                self.end_headers()
+                self.wfile.write(b'{"status":"ready"}')
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+        self.addCleanup(srv.server_close)
+        worker = threading.Thread(target=srv.serve_forever, daemon=True)
+        worker.start()
+        self.addCleanup(worker.join)
+        self.addCleanup(srv.shutdown)
+        port = int(srv.server_address[1])
+
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        for sub in ("want", "bound", "dead", "logs", "state", "state/tasks"):
+            os.makedirs(os.path.join(tmp, sub), exist_ok=True)
+        cfg = _build_two_account_fixture()
+        cfg["profiles"]["slot-probe"] = {"name": "Probe", "gpu": "L4", "local_port": port, "llama_server": {"health_path": "ready"}}
+        pathlib.Path(tmp, "profiles.json").write_text(json.dumps(cfg), encoding="utf-8")
+        with mock.patch.object(tg_bot, "KA_DIR", tmp), mock.patch.object(tg_bot, "PROFILES_FILE", f"{tmp}/profiles.json"):
+            tg_bot.write_slot_task("pro-slot-01", {
+                "slot": "pro-slot-01", "account": "primary_pro", "profile_id": "slot-probe", "tier": "Pro",
+                "spec_label": "L4", "deploy_mode": "deploy", "local_port": port, "status": "online",
+                "runtime_name": "runtimes/r-probe",
+            })
+        prof = {
+            "id": "slot-probe", "name": "Probe", "account": "primary_pro", "tier": "Pro",
+            "slot": "pro-slot-01", "gpu": "L4", "local_port": port,
+            "sniper_service": "kestrel-sniper@pro-slot-01.service",
+            "log_file": os.path.join(tmp, "logs", "snipe.log"),
+        }
+        tg_bot.invalidate_read_cache()
+        self.addCleanup(tg_bot.invalidate_read_cache)
+        hits.clear()
+        with (
+            mock.patch.object(tg_bot, "KA_DIR", tmp),
+            mock.patch.object(tg_bot, "PROFILES_FILE", f"{tmp}/profiles.json"),
+            mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+            mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+        ):
+            busy = tg_bot.check_account_busy(prof)
+        self.assertTrue(busy["health_ok"], busy)
+        self.assertIn("ready", busy["health_info"])
+        self.assertEqual(hits, [(port, "/ready")])
+
+        # Stopped legacy slot (enumerated first, same port, /health) must not mask the active slot's /ready probe path.
+        with mock.patch.object(tg_bot, "KA_DIR", tmp), mock.patch.object(tg_bot, "PROFILES_FILE", f"{tmp}/profiles.json"):
+            tg_bot.write_slot_task("pro-slot-01", {
+                "slot": "pro-slot-01", "account": "primary_pro", "profile_id": "hooked-l4",
+                "deploy_mode": "deploy", "local_port": port, "status": "stopped",
+            })
+            tg_bot.write_slot_task("pro-slot-02", {
+                "slot": "pro-slot-02", "account": "primary_pro", "profile_id": "slot-probe", "tier": "Pro",
+                "spec_label": "L4", "deploy_mode": "deploy", "local_port": port, "status": "online",
+                "runtime_name": "runtimes/r-probe2",
+            })
+        tg_bot.invalidate_read_cache()
+        prof2 = dict(prof, slot="pro-slot-02")
+        hits.clear()
+        with (
+            mock.patch.object(tg_bot, "KA_DIR", tmp),
+            mock.patch.object(tg_bot, "PROFILES_FILE", f"{tmp}/profiles.json"),
+            mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+            mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [], "")),
+        ):
+            busy2 = tg_bot.check_account_busy(prof2)
+        self.assertTrue(busy2["health_ok"], busy2)
+        self.assertEqual(hits, [(port, "/ready")])
 
 
 if __name__ == "__main__":

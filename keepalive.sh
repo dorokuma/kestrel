@@ -740,13 +740,43 @@ trigger_slot_tunnel_self_heal(){
   ( exec 9>&-; "$MCP_PY" "$hs_py" --slot "$M" --profile "$_tw_prof" --ka-dir "$KA" --force --notify-tg </dev/null >/dev/null 2>&1 & )
 }
 
+resolve_slot_tunnel_probe_path(){
+  "${MCP_PY:-python3}" - "$KA/profiles.json" "$KA/state/tasks/$M.json" "$1" <<'PY' 2>/dev/null
+import json, pathlib, sys
+config_path, task_path, profile_id = sys.argv[1:]
+
+def _load_dict(p):
+    try:
+        d = json.loads(pathlib.Path(p).read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    return d if isinstance(d, dict) else {}
+
+config = _load_dict(config_path) if pathlib.Path(config_path).is_file() else {}
+profiles = config.get("profiles") if isinstance(config.get("profiles"), dict) else {}
+prof = profiles.get(profile_id)
+if not isinstance(prof, dict):
+    prof = _load_dict(task_path).get("profile_snapshot") or {}
+ls = prof.get("llama_server") if isinstance(prof, dict) else None
+hp = str(ls.get("health_path") or "").strip() if isinstance(ls, dict) else ""
+ce = str(ls.get("check_endpoint") or "").strip() if isinstance(ls, dict) else ""
+path = hp or ce or "/health"
+print(path if path.startswith("/") else "/" + path)
+PY
+}
+
 check_slot_tunnel_watchdog(){
-  local meta="" _tw_port="" _tw_prof=""
+  local meta="" _tw_port="" _tw_prof="" _tw_path="${1:-}"
   meta=$(resolve_slot_tunnel_target) || return 0
   read -r _tw_port _tw_prof <<< "$meta"
   [ -n "$_tw_port" ] && [ -n "$_tw_prof" ] || return 0
+  if [ -z "$_tw_path" ]; then
+    _tw_path=$(resolve_slot_tunnel_probe_path "$_tw_prof") || _tw_path="/health"
+  fi
+  _tw_path="${_tw_path:-/health}"
+  [[ "$_tw_path" == /* ]] || _tw_path="/$_tw_path"
   local p_to="${KESTREL_TUNNEL_PROBE_TIMEOUT_SEC:-3}" _tw_code
-  _tw_code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time "$p_to" "http://127.0.0.1:${_tw_port}/health" 2>/dev/null || echo "000")
+  _tw_code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time "$p_to" "http://127.0.0.1:${_tw_port}${_tw_path}" 2>/dev/null || echo "000")
   if [ "$_tw_code" = "200" ] || [ "$_tw_code" = "503" ]; then
     rm -f "$M_STATE/tunnel-fails"
     return 0
@@ -758,7 +788,7 @@ check_slot_tunnel_watchdog(){
   cur_tf=$(( ${cur_tf:-0} + 1 ))
   printf '%s\n' "$cur_tf" > "$tf_p"
   chmod 600 "$tf_p" 2>/dev/null || true
-  log "[$M] local tunnel health failed (${cur_tf}/${need}) on 127.0.0.1:${_tw_port}/health while remote runtime is alive"
+  log "[$M] local tunnel health failed (${cur_tf}/${need}) on 127.0.0.1:${_tw_port}${_tw_path} while remote runtime is alive"
   if [ "$cur_tf" -ge "$need" ]; then
     trigger_slot_tunnel_self_heal "$_tw_port" "$_tw_prof"
   fi
