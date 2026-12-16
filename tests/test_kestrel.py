@@ -7885,8 +7885,9 @@ class PanelUxRefactorTest(unittest.TestCase):
         fn_direct = _extract_fn(swap_src, "_matches_direct_server")
         fn_legacy = _extract_fn(srv_src, "_matches_legacy_server")
         fn_rb = _extract_fn(hs_src, "_matches_rollback_target")
+        fn_tunnel = _extract_fn(srv_src, "is_live_tunnel_pid")
 
-        agent_cmd = b"/usr/local/bin/agent\x00--prompt\x00do not touch llama-server, llama-swap, kestrel_model_runner.py or KESTREL_TUNNEL_SUPERVISOR\x00"
+        agent_cmd = b"/usr/local/bin/agent\x00--prompt\x00do not touch llama-server, llama-swap, kestrel_model_runner.py, flyx, flyx-server, run_flyx.sh, run_flyx_server.sh or KESTREL_TUNNEL_SUPERVISOR\x00"
         self.assertFalse(fn_direct(agent_cmd))
         self.assertFalse(fn_legacy(agent_cmd))
         self.assertFalse(fn_rb(agent_cmd))
@@ -7897,6 +7898,50 @@ class PanelUxRefactorTest(unittest.TestCase):
         self.assertTrue(fn_legacy(b"/usr/bin/python3\x00/content/kestrel_model_runner.py\x00"))
         self.assertTrue(fn_rb(b"/content/llama-bin/llama-server\x00-m\x00m.gguf\x00"))
         self.assertTrue(fn_rb(b"/usr/bin/python3\x00-c\x00# KESTREL_TUNNEL_SUPERVISOR\npass\x00"))
+
+        server_cmds = tuple(
+            b"/content/bin/" + name + b"\x00--port\x0018080\x00"
+            for name in (b"flyx", b"flyx-server", b"run_flyx.sh", b"run_flyx_server.sh")
+        ) + (
+            b"/bin/sh\x00/content/bin/run_flyx.sh\x00",
+            b"/bin/bash\x00/content/bin/run_flyx_server.sh\x00",
+            b"/usr/bin/python3\x00/content/bin/flyx-server\x00",
+        )
+        for cmd in server_cmds:
+            for fn in (fn_direct, fn_legacy, fn_rb):
+                with self.subTest(matcher=fn.__name__, server_cmd=cmd):
+                    self.assertTrue(fn(cmd))
+            with self.subTest(matcher=fn_tunnel.__name__, server_cmd=cmd):
+                live_pid = mock.Mock(return_value=True)
+                with (
+                    mock.patch.dict(fn_tunnel.__globals__, {"pathlib": pathlib, "is_live_pid": live_pid}),
+                    mock.patch.object(pathlib.Path, "read_bytes", return_value=cmd) as read_cmd,
+                ):
+                    self.assertFalse(fn_tunnel(4242, "123"))
+                    live_pid.assert_called_once_with(4242, "123")
+                    read_cmd.assert_called_once_with()
+
+        for cmd in (
+            b"/bin/bash\x00-c\x00echo flyx\x00",
+            b"/content/bin/not-flyx-server\x00",
+        ):
+            for fn in (fn_direct, fn_legacy, fn_rb):
+                with self.subTest(matcher=fn.__name__, unrelated_cmd=cmd):
+                    self.assertFalse(fn(cmd))
+        for cmd in (
+            b"/usr/bin/ssh\x00-N\x00-R\x0018080:localhost:8080\x00",
+            b"/usr/bin/ssh\x00-i\x00/home/flyx/.ssh/id_rsa\x00-N\x00-R\x0018090:127.0.0.1:18080\x00relay@host\x00",
+            b"/content/flyx-venv/bin/python3\x00-c\x00# KESTREL_TUNNEL_SUPERVISOR\x00",
+        ):
+            with self.subTest(matcher=fn_tunnel.__name__, tunnel_cmd=cmd):
+                live_pid = mock.Mock(return_value=True)
+                with (
+                    mock.patch.dict(fn_tunnel.__globals__, {"pathlib": pathlib, "is_live_pid": live_pid}),
+                    mock.patch.object(pathlib.Path, "read_bytes", return_value=cmd) as read_cmd,
+                ):
+                    self.assertTrue(fn_tunnel(4242, "123"))
+                    live_pid.assert_called_once_with(4242, "123")
+                    read_cmd.assert_called_once_with()
 
     def test_shutdown_ghost_tunnel_never_flips_idle_panel_and_unbound_runtime_warns(self) -> None:
         tg_bot.invalidate_read_cache()

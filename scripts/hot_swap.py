@@ -120,10 +120,10 @@ def _matches_rollback_target(cmd_bytes):
     if not argv:
         return False
     arg0 = os.path.basename(argv[0])
-    if arg0 in (b"llama-swap", b"llama-server"):
+    if arg0 in (b"llama-swap", b"llama-server", b"flyx", b"flyx-server", b"run_flyx.sh", b"run_flyx_server.sh"):
         return True
     if arg0.startswith(b"python") or arg0 in (b"sh", b"bash", b"dash"):
-        if any(os.path.basename(a) in (b"llama-swap", b"llama-server", b"kestrel_model_runner.py", b"run_llama_server.sh") for a in argv[1:4]):
+        if any(os.path.basename(a) in (b"llama-swap", b"llama-server", b"kestrel_model_runner.py", b"run_llama_server.sh", b"flyx", b"flyx-server", b"run_flyx.sh", b"run_flyx_server.sh") for a in argv[1:4]):
             return True
     if arg0.startswith(b"python") and len(argv) >= 3 and argv[1] == b"-c":
         if b"KESTREL_PREPULL_WORKER" in argv[2] or b"KESTREL_TUNNEL_SUPERVISOR" in argv[2]:
