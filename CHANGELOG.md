@@ -4,6 +4,14 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
+## [0.2.9] - 2026-12-17
+
+### Changed
+- Extended remote `/proc/<pid>/cmdline` retirement and rollback-target filters across `examples/llama_server_hook.py`, `examples/llama_swap_hook.py`, and `scripts/hot_swap.py` to recognize `flyx` / `flyx-server` serving processes (including `run_flyx.sh` / `run_flyx_server.sh` wrapper scripts and interpreter-invoked scripts matched via target `argv[0..3]`), so stale Flyx processes are retired during legacy cleanup, tunnel heals, and swap cutover/rollback.
+
+### Fixed
+- Unified host-side health probing across `scripts/snipe.sh`, `keepalive.sh`, `scripts/tg_bot.py`, and `scripts/hot_swap.py` to honor profile-defined `llama_server.health_path` / `check_endpoint` (preferring a non-empty `health_path`, falling back to `/health`), accept any HTTP `200` JSON response without requiring an `"ok"` body marker, harden the `keepalive.sh` tunnel watchdog probe against malformed profile/task JSON, and restrict `scripts/tg_bot.py` `check_account_busy` port probing to active slots with per-slot resolved probe paths.
+
 ## [0.2.8] - 2026-12-16
 
 ### Changed
