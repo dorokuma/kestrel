@@ -725,6 +725,14 @@ def _invoke_hook_phase(
     if has_phases:
         cmd.extend(["--phase", phase])
 
+    compat_json = json.dumps(plan.compat_profiles, ensure_ascii=False)
+    compat_file = ""
+    if len(compat_json.encode("utf-8")) > 120000:
+        # A single env string is capped at 128 KiB (MAX_ARG_STRLEN); overflow it to a
+        # slot-local 0600 file and hand the hook the path instead.
+        compat_dir = os.path.join(plan.ka_dir, "state", plan.slot)
+        os.makedirs(compat_dir, exist_ok=True)
+        compat_file = os.path.join(compat_dir, "compat-profiles.json")
     env = dict(
         os.environ,
         KESTREL_HOME=plan.ka_dir,
@@ -736,14 +744,34 @@ def _invoke_hook_phase(
         KESTREL_SPEC_ID=plan.spec_id,
         KESTREL_MCP_SESSION_ID=plan.swap_session_id,
         KESTREL_PROFILE_JSON=json.dumps(phase_profile, ensure_ascii=False),
-        KESTREL_COMPATIBLE_PROFILES_JSON=json.dumps(plan.compat_profiles, ensure_ascii=False),
+        KESTREL_COMPATIBLE_PROFILES_JSON="" if compat_file else compat_json,
+        KESTREL_COMPATIBLE_PROFILES_FILE=compat_file,
     )
-    proc = subprocess.Popen(cmd, env=env, start_new_session=True, stdin=subprocess.DEVNULL)
+    # Creation, write AND Popen live in one try/finally so ANY failure (including
+    # a spawn error) still removes the secret-carrying spill file. os.open gives
+    # the file 0600 from the very first instant instead of a 0644-then-chmod window.
     try:
-        return int(proc.wait())
+        if compat_file:
+            compat_fd = os.open(compat_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+            try:
+                with os.fdopen(compat_fd, "w", encoding="utf-8") as cf:
+                    cf.write(compat_json)
+            except BaseException:
+                with contextlib.suppress(OSError):
+                    os.close(compat_fd)
+                raise
+        proc = subprocess.Popen(cmd, env=env, start_new_session=True, stdin=subprocess.DEVNULL)
+        try:
+            return int(proc.wait())
+        finally:
+            if proc.poll() is None:
+                _terminate_child_proc_group(proc)
     finally:
-        if proc.poll() is None:
-            _terminate_child_proc_group(proc)
+        if compat_file:
+            # The compat JSON carries tunnel material; never leave a third secret copy
+            # lying around in state/<slot>/ after the hook has consumed it.
+            with contextlib.suppress(OSError):
+                os.unlink(compat_file)
 
 
 def _get_listening_tcp_ports() -> set[int]:
@@ -861,22 +889,100 @@ def _resolve_health_probe_path(prof: dict) -> str:
     return f"/upstream/{urllib.parse.quote(mid, safe='')}/health" if mid else "/health"
 
 
+def _profile_extra_local_ports(prof: dict) -> list[int]:
+    """Optional extra host-side tunnel ports (e.g. dual-model M2) to health-probe."""
+    blocks = [prof]
+    ls = prof.get("llama_server")
+    if isinstance(ls, dict):
+        blocks.append(ls)
+    out: list[int] = []
+    for blk in blocks:
+        raw = blk.get("extra_local_ports")
+        if not isinstance(raw, (list, tuple)):
+            continue
+        for item in raw:
+            try:
+                p = int(item)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= p <= 65535 and p not in out:
+                out.append(p)
+    return out
+
+
+def _profile_defers_health(prof: dict) -> bool:
+    if bool(prof.get("deferred_health")):
+        return True
+    ls = prof.get("llama_server")
+    return isinstance(ls, dict) and bool(ls.get("deferred_health"))
+
+
+def _resolve_swap_health_timeout(prof: dict) -> float:
+    """Host-side cutover health budget.
+
+    Deferred-health profiles return from the hook as soon as the process survives
+    spawn; the real readiness wait happens here. A 15s default is shorter than any
+    realistic cold engine load, so deferred profiles default to max(1200s, their
+    own configured startup/health timeout). Everything else keeps the 15s default.
+    An explicit KESTREL_SWAP_HEALTH_TIMEOUT always wins.
+    """
+    raw = str(os.environ.get("KESTREL_SWAP_HEALTH_TIMEOUT") or "").strip()
+    if raw:
+        try:
+            return max(0.5, float(raw))
+        except ValueError:
+            pass
+    if _profile_defers_health(prof):
+        blocks = [prof]
+        ls = prof.get("llama_server")
+        if isinstance(ls, dict):
+            blocks.append(ls)
+        base = 0.0
+        for blk in blocks:
+            for key in ("health_timeout_sec", "startup_timeout_sec"):
+                try:
+                    base = max(base, float(blk.get(key) or 0.0))
+                except (TypeError, ValueError):
+                    continue
+        return max(1200.0, base)
+    return 15.0
+
+
+def _probe_local_health_once(url: str) -> bool:
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            if int(resp.status) != 200:
+                return False
+            body = resp.read(4096)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        return False
+    except (urllib.error.URLError, OSError, ValueError):
+        return False
+    text = body.decode("utf-8", errors="replace").strip()
+    if not text:
+        return True
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return True
+    if isinstance(parsed, dict) and "loaded" in parsed:
+        return parsed["loaded"] is True
+    return True
+
+
 def _wait_local_health(port: int, prof: dict) -> bool:
     if port <= 0 or bool(prof.get("skip_local_health_check")) or os.environ.get("KESTREL_SKIP_LOCAL_HEALTH") == "1":
         return True
-    timeout_s = max(0.5, float(os.environ.get("KESTREL_SWAP_HEALTH_TIMEOUT") or 15.0))
+    timeout_s = _resolve_swap_health_timeout(prof)
     deadline = time.monotonic() + timeout_s
-    url = f"http://127.0.0.1:{port}{_resolve_health_probe_path(prof)}"
+    probe_path = _resolve_health_probe_path(prof)
+    ports = [port] + [p for p in _profile_extra_local_ports(prof) if p != port]
+    urls = [f"http://127.0.0.1:{p}{probe_path}" for p in ports]
     while True:
-        try:
-            req = urllib.request.Request(url, method="GET")
-            with urllib.request.urlopen(req, timeout=2.0) as resp:
-                if resp.status == 200:
-                    return True
-        except urllib.error.HTTPError as exc:
-            exc.close()
-        except (urllib.error.URLError, OSError, ValueError):
-            pass
+        if all(_probe_local_health_once(u) for u in urls):
+            return True
         if time.monotonic() >= deadline:
             return False
         time.sleep(0.35)
@@ -1117,6 +1223,7 @@ def _rollback_to_deploy_profile(plan: SwapPlan, prev_name: str, tgt_name: str, t
                 "deploy_mode": "deploy",
                 "deploy_script": plan.prev_raw_script,
                 "local_port": plan.prev_local_port,
+                "extra_local_ports": _profile_extra_local_ports(plan.prev_profile),
                 "status": "online",
                 "runtime_name": plan.runtime,
                 "last_error": f"hot_swap_rolled_back:{plan.target_profile_id}",
@@ -1350,6 +1457,7 @@ def _commit_cutover_success(plan: SwapPlan, target_port: int, prev_name: str, tg
             "deploy_mode": "deploy",
             "deploy_script": plan.target_raw_script,
             "local_port": target_port,
+            "extra_local_ports": _profile_extra_local_ports(plan.target_profile),
             "status": "online",
             "runtime_name": plan.runtime,
             "last_error": "",
@@ -1359,6 +1467,8 @@ def _commit_cutover_success(plan: SwapPlan, target_port: int, prev_name: str, tg
         return EXIT_SLOT_ABORTED
     with contextlib.suppress(OSError):
         os.unlink(os.path.join(plan.ka_dir, "state", plan.slot, "tunnel-fails"))
+    with contextlib.suppress(OSError):
+        os.unlink(os.path.join(plan.ka_dir, "state", plan.slot, "tunnel-loading-since"))
     _append_slot_log(
         plan, f"ACTION=switch slot={plan.slot} from={plan.prev_profile_id or 'keepalive-only'} to={plan.target_profile_id} port={target_port}"
     )

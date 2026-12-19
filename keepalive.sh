@@ -531,6 +531,7 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
         os.path.join(ka, "state", slot, "exec-alert"),
         os.path.join(ka, "state", slot, "exec-fails"),
         os.path.join(ka, "state", slot, "tunnel-fails"),
+        os.path.join(ka, "state", slot, "tunnel-loading-since"),
         os.path.join(ka, "state", slot, "tunnel-heal.cooldown"),
         os.path.join(ka, "state", slot, "mcp_session"),
         os.path.join(ka, "state", slot, "connection.json"),
@@ -705,7 +706,14 @@ if isinstance(d, dict) and d.get("status") in ("online", "deploy_failed") and d.
     pt = int(d.get("local_port") or 0)
     pf = str(d.get("profile_id") or "").strip()
     if pt > 0 and pf:
-        print(f"{pt} {pf}")
+        extras = d.get("extra_local_ports")
+        ex = ""
+        if isinstance(extras, list):
+            try:
+                ex = ",".join(str(int(x)) for x in extras if int(x) > 0 and int(x) != pt)
+            except (TypeError, ValueError):
+                ex = ""
+        print(f"{pt} {pf}" + (f" {ex}" if ex else ""))
         sys.exit(0)
 sys.exit(1)
 PY
@@ -733,10 +741,16 @@ trigger_slot_tunnel_self_heal(){
   printf '%s\n' "$now_ts" > "$cd_p"
   chmod 600 "$cd_p" 2>/dev/null || true
   rm -f "$tf_p"
+  rm -f "$M_STATE/tunnel-loading-since"
   log "[$M] triggering background tunnel/service self-heal via hot_swap.py --force (profile=${_tw_prof}, port=${_tw_port})"
   # Double fork: the inner subshell exits immediately after spawning, so the
   # long-running hot_swap never lingers as a zombie. The outer subshell is not
   # our direct child's job, so there is nothing to wait on here.
+  # KESTREL_SWAP_HEALTH_TIMEOUT is passed through ONLY when the operator already
+  # exported it; hot_swap.py:_resolve_swap_health_timeout computes the per-profile
+  # budget itself (deferred-health profiles get max(1200s, their configured
+  # timeout), plain profiles 15s, and an operator value above 1200s is never
+  # truncated), so no unconditional :-1200 override may be baked in here.
   ( exec 9>&-; "$MCP_PY" "$hs_py" --slot "$M" --profile "$_tw_prof" --ka-dir "$KA" --force --notify-tg </dev/null >/dev/null 2>&1 & )
 }
 
@@ -766,20 +780,118 @@ PY
 }
 
 check_slot_tunnel_watchdog(){
-  local meta="" _tw_port="" _tw_prof="" _tw_path="${1:-}"
+  local meta="" _tw_port="" _tw_prof="" _tw_extra="" _tw_path="${1:-}"
   meta=$(resolve_slot_tunnel_target) || return 0
-  read -r _tw_port _tw_prof <<< "$meta"
+  read -r _tw_port _tw_prof _tw_extra <<< "$meta"
   [ -n "$_tw_port" ] && [ -n "$_tw_prof" ] || return 0
   if [ -z "$_tw_path" ]; then
     _tw_path=$(resolve_slot_tunnel_probe_path "$_tw_prof") || _tw_path="/health"
   fi
   _tw_path="${_tw_path:-/health}"
   [[ "$_tw_path" == /* ]] || _tw_path="/$_tw_path"
-  local p_to="${KESTREL_TUNNEL_PROBE_TIMEOUT_SEC:-3}" _tw_code
-  _tw_code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time "$p_to" "http://127.0.0.1:${_tw_port}${_tw_path}" 2>/dev/null || echo "000")
-  if [ "$_tw_code" = "200" ] || [ "$_tw_code" = "503" ]; then
-    rm -f "$M_STATE/tunnel-fails"
+  local p_to="${KESTREL_TUNNEL_PROBE_TIMEOUT_SEC:-3}"
+  local all_ports="$_tw_port" p _tw_verdicts _tw_v _tw_i=0 any_bad=0 any_loading=0 primary_loading=0 first=1
+  local -a _tw_v_arr=()
+  if [ -n "$_tw_extra" ]; then
+    all_ports="$_tw_port $(printf '%s' "$_tw_extra" | tr ',' ' ')"
+  fi
+  # One code+body probe per port: H=healthy 200, L=loading (503, or 200 whose JSON
+  # body reports {"loaded": false}), 0=connection refused (port not bound yet),
+  # B=hard failure. During sequential dual-engine startup the secondary port is
+  # legitimately unbound (curl 000) while the primary is still loading; that must
+  # ride the same grace window instead of striking immediately. A hard primary
+  # (000/4xx/5xx-other) strikes right away regardless of the extra ports.
+  _tw_verdicts=$("${MCP_PY:-python3}" - "$_tw_path" "$p_to" $all_ports <<'PY' 2>/dev/null
+import json, sys, urllib.error, urllib.request
+path, to_s = sys.argv[1], float(sys.argv[2])
+ports = []
+for x in sys.argv[3:]:
+    try:
+        ports.append(int(x))
+    except ValueError:
+        pass
+out = []
+for p in ports:
+    verdict = "B"
+    try:
+        req = urllib.request.Request(f"http://127.0.0.1:{p}{path}", method="GET")
+        with urllib.request.urlopen(req, timeout=to_s) as resp:
+            code = int(resp.status)
+            if code == 200:
+                try:
+                    parsed = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
+                except Exception:
+                    parsed = None
+                verdict = "L" if isinstance(parsed, dict) and parsed.get("loaded") is False else "H"
+            elif code == 503:
+                verdict = "L"
+            else:
+                verdict = "B"
+    except urllib.error.HTTPError as he:
+        verdict = "L" if he.code == 503 else "B"
+        he.close()
+    except Exception:
+        verdict = "0"
+    out.append(verdict)
+print(" ".join(out))
+PY
+)
+  read -r -a _tw_v_arr <<< "$_tw_verdicts"
+  for p in $all_ports; do
+    [ -n "$p" ] || continue
+    _tw_v="${_tw_v_arr[$_tw_i]:-B}"
+    _tw_i=$((_tw_i + 1))
+    if [ "$first" -eq 1 ]; then
+      first=0
+      [ "$_tw_v" = "L" ] && primary_loading=1
+    fi
+    case "$_tw_v" in
+      H) : ;;
+      L) any_loading=1 ;;
+      0)
+        if [ "$primary_loading" -eq 1 ] && [ "$_tw_i" -gt 1 ]; then
+          any_loading=1
+        else
+          any_bad=1
+        fi
+        ;;
+      *) any_bad=1 ;;
+    esac
+  done
+  if [ "$any_bad" -eq 0 ] && [ "$any_loading" -eq 0 ]; then
+    rm -f "$M_STATE/tunnel-fails" "$M_STATE/tunnel-loading-since"
     return 0
+  fi
+  if [ "$any_bad" -eq 0 ]; then
+    # Only a healthy 200 counts as ready; 503 (dual engines run --health-loading
+    # 503), 200 with {"loaded": false}, and — while the primary port is loading —
+    # an unbound secondary port (000) all mean "engine still loading". Tolerate
+    # them inside a bounded startup grace window, but a stuck loading state past
+    # the grace must still trip the failure counter.
+    local ls_p="$M_STATE/tunnel-loading-since" grace="${KESTREL_TUNNEL_LOADING_GRACE_SEC:-600}" now_ts first_ts
+    now_ts=$(date +%s)
+    first_ts=""
+    if [ -f "$ls_p" ]; then
+      first_ts=$(tr -dc '0-9' < "$ls_p" 2>/dev/null || echo "")
+    fi
+    if [ -z "$first_ts" ]; then
+      printf '%s\n' "$now_ts" > "$ls_p"
+      chmod 600 "$ls_p" 2>/dev/null || true
+      log "[$M] tunnel still loading (503/loaded:false/unbound secondary); ${grace}s grace window started"
+      return 0
+    fi
+    if [ $((now_ts - ${first_ts:-0})) -le "$grace" ] 2>/dev/null; then
+      log "[$M] tunnel loading within grace ($((now_ts - ${first_ts:-0}))s/${grace}s)"
+      return 0
+    fi
+  fi
+  # Grace-expired loading strikes must KEEP the stamp: every subsequent
+  # still-loading probe then keeps advancing the failure counter on its own
+  # beat until self-heal trips, instead of re-arming a full grace window on
+  # the very next probe. Hard failures still clear it (self-heal, a 200 and
+  # a slot reset clear it too).
+  if [ "$any_bad" -eq 1 ]; then
+    rm -f "$M_STATE/tunnel-loading-since"
   fi
   local tf_p="$M_STATE/tunnel-fails" need="${KESTREL_TUNNEL_FAIL_THRESHOLD:-2}" cur_tf=0
   if [ -f "$tf_p" ]; then
@@ -788,7 +900,7 @@ check_slot_tunnel_watchdog(){
   cur_tf=$(( ${cur_tf:-0} + 1 ))
   printf '%s\n' "$cur_tf" > "$tf_p"
   chmod 600 "$tf_p" 2>/dev/null || true
-  log "[$M] local tunnel health failed (${cur_tf}/${need}) on 127.0.0.1:${_tw_port}${_tw_path} while remote runtime is alive"
+  log "[$M] local tunnel health failed (${cur_tf}/${need}) on 127.0.0.1:${all_ports// /,}${_tw_path} while remote runtime is alive"
   if [ "$cur_tf" -ge "$need" ]; then
     trigger_slot_tunnel_self_heal "$_tw_port" "$_tw_prof"
   fi
@@ -987,7 +1099,7 @@ mark_dead(){
   fi
   if declare -p FAILS 2>/dev/null | grep -q 'declare -A'; then FAILS[$M]=0; fi
   touch "$M_DEAD"
-  rm -f "${M_EXEC_ALERT:-$M_STATE/exec-alert}" "${M_EXEC_FAILS:-$M_STATE/exec-fails}" "$M_STATE/tunnel-fails" "$M_STATE/tunnel-heal.cooldown" "$M_STATE/mcp_session" "$M_STATE/connection.json"
+  rm -f "${M_EXEC_ALERT:-$M_STATE/exec-alert}" "${M_EXEC_FAILS:-$M_STATE/exec-fails}" "$M_STATE/tunnel-fails" "$M_STATE/tunnel-loading-since" "$M_STATE/tunnel-heal.cooldown" "$M_STATE/mcp_session" "$M_STATE/connection.json"
   if [ -f "$KA/state/tasks/$M.json" ]; then
     python3 - "$KA" "$M" <<'PY' >/dev/null 2>&1 || true
 import fcntl, json, os, sys, tempfile, time
