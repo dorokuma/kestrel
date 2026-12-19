@@ -6106,18 +6106,34 @@ def _run_v025_mcp_quota_and_watchdog_suite(tc: unittest.TestCase) -> None:
         sp.run(["bash", os.path.join(tmp, "keepalive.sh"), "--once"], env=ka_env, capture_output=True, text=True, timeout=15, check=True)
         tc.assertTrue(os.path.isfile(sess_f), "mcp_session must NEVER be deleted on HTTP 429 rate limit")
 
-        # HTTP 503 counts as alive tunnel and clears tunnel-fails; deploy_failed slots also self-heal after 2 strikes
+        # HTTP 503 = engine still loading: tolerated inside the bounded startup grace
+        # window (no strike, no heal, tunnel-fails untouched); only 200 clears failures.
         mode["step"] = 3
         ka_env["KESTREL_QUOTA_RETRY_BUDGET_SEC"] = "5"
         tf_file = os.path.join(tmp, "state", "pro-slot-01", "tunnel-fails")
+        loading_p = os.path.join(tmp, "state", "pro-slot-01", "tunnel-loading-since")
         pathlib.Path(tf_file).write_text("1\n", encoding="utf-8")
         pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(
             json.dumps({"slot": "pro-slot-01", "account": "primary_pro", "spec_id": "l4", "deploy_mode": "deploy", "local_port": port_503, "status": "online", "profile_id": "p-direct"}),
             encoding="utf-8",
         )
         sp.run(["bash", os.path.join(tmp, "keepalive.sh"), "--once"], env=ka_env, capture_output=True, text=True, timeout=15, check=True)
-        tc.assertFalse(os.path.exists(tf_file), "HTTP 503 must count as alive TCP tunnel and clear tunnel-fails")
+        tc.assertTrue(os.path.exists(tf_file), "503 within loading grace must not clear tunnel-fails (only 200 does)")
+        tc.assertTrue(os.path.isfile(loading_p), "first 503 must open the loading-grace window")
         tc.assertFalse(os.path.isfile(heal_log))
+        # Stuck 503 past the grace window strikes like any other failure: 2 strikes self-heal.
+        pathlib.Path(loading_p).write_text(str(int(time.time()) - 4096) + "\n", encoding="utf-8")
+        sp.run(["bash", os.path.join(tmp, "keepalive.sh"), "--once"], env=dict(ka_env, KESTREL_TUNNEL_LOADING_GRACE_SEC="600"), capture_output=True, text=True, timeout=15, check=True)
+        for _ in range(20):
+            if os.path.isfile(heal_log):
+                break
+            time.sleep(0.05)
+        tc.assertTrue(os.path.isfile(heal_log))
+        tc.assertIn("--force", pathlib.Path(heal_log).read_text(encoding="utf-8"))
+        os.unlink(heal_log)
+        # the strike-heal just armed the 180s cooldown; clear it so the
+        # deploy_failed section below can exercise its own heal trigger
+        os.unlink(os.path.join(tmp, "state", "pro-slot-01", "tunnel-heal.cooldown"))
 
         pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(
             json.dumps({"slot": "pro-slot-01", "account": "primary_pro", "spec_id": "l4", "deploy_mode": "deploy", "local_port": dead_port, "status": "deploy_failed", "profile_id": "p-direct"}),
@@ -8204,8 +8220,10 @@ class HostHealthProbePathTest(unittest.TestCase):
                     result = sp.run(["bash", "-c", script, "watchdog", tmp], capture_output=True, text=True, timeout=5)
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(hits, [expected_path])
-                    self.assertEqual(fails.exists(), status == 404)
+                    self.assertEqual(fails.exists(), status != 200)
                     self.assertEqual(result.stdout.strip(), "heal" if status == 404 else "")
+                    if status == 503:
+                        self.assertTrue((state / "tunnel-loading-since").exists())
             with self.subTest(probe="slot-state", profile=extra):
                 reply["status"] = 200
                 hits.clear()
@@ -8696,6 +8714,2109 @@ class SnipeProbeRoundHelperTest(unittest.TestCase):
             self.assertEqual(task["status"], "quota_capped")
             self.assertIn("QUOTA_CAPPED",
                           pathlib.Path(tmpdir, "logs", "sniper_pro-slot-01.log").read_text(encoding="utf-8"))
+
+
+class DualModelHardeningRegressionTest(unittest.TestCase):
+    """Red-team audit P0-1/P0-2/P1-1/P1-2/P2-1 regressions for the dual-Basalt G4 stack."""
+
+    @staticmethod
+    def _load_bootstrap_mod():
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "kestrel_dual_bootstrap",
+            os.path.join(_REPO_ROOT, "scripts", "bootstrap_qwen4_g4_basalt_dual.py"),
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    # ---------------- P0-1: setsid descendants survive same-spec --force retire ----------------
+
+    def test_p01_is_preserved_server_pid_walks_ppid_ancestors(self):
+        import subprocess as sp
+        import time
+
+        import llama_server_hook
+
+        cut_body = llama_server_hook._REMOTE_DIRECT_CUTOVER_BODY
+        defs = (
+            "import os\ndef _is_preserved_server_pid("
+            + cut_body.split("\ndef retire_legacy_llama_swap(", 1)[0].split("\ndef _is_preserved_server_pid(", 1)[1]
+        )
+        ns: dict[str, object] = {}
+        exec(defs, ns)
+        pres_fn = ns["_is_preserved_server_pid"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pidf = os.path.join(tmp, "engine.pid")
+            # wrapper W in its own session; engine E = setsid child (fresh pgid, ppid = W)
+            wrapper = sp.Popen(
+                ["/bin/bash", "-c", f'setsid sleep 20 & echo $! > {pidf!r}; wait'],
+                start_new_session=True,
+            )
+            self.addCleanup(lambda: wrapper.kill() if wrapper.poll() is None else None)
+            e_pid = 0
+            for _ in range(60):
+                if os.path.isfile(pidf):
+                    e_pid = int(pathlib.Path(pidf).read_text(encoding="utf-8").strip())
+                    break
+                time.sleep(0.05)
+            self.assertGreater(e_pid, 1)
+            w_pid = wrapper.pid
+            # old rule (pid or pgid match) failed E: setsid gave it a fresh pgid
+            self.assertNotEqual(os.getpgid(e_pid), os.getpgid(w_pid))
+            self.assertTrue(pres_fn(e_pid, w_pid, os.getpgid(w_pid)))
+            self.assertTrue(pres_fn(w_pid, w_pid, os.getpgid(w_pid)))
+            # unrelated setsid session reparented to init is NOT preserved
+            orphan = sp.Popen(["setsid", "sleep", "20"], start_new_session=True)
+            self.addCleanup(lambda: orphan.kill() if orphan.poll() is None else None)
+            self.assertFalse(pres_fn(orphan.pid, w_pid, os.getpgid(w_pid)))
+            # preserve_spid<=0 disables preservation entirely
+            self.assertFalse(pres_fn(e_pid, 0, 0))
+
+    def test_p01_same_spec_force_keeps_setsid_engine_and_kills_orphans(self):
+        import shutil
+        import socket
+        import subprocess as sp
+        import threading
+        import time
+        import urllib.request
+
+        import llama_server_hook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for sub in ("bin", "accounts/primary_pro/.config/colab-cli", "want", "bound", "state/tasks", "remote/direct", "remote/swap"):
+                os.makedirs(os.path.join(tmp, sub), exist_ok=True)
+            shutil.copytree(os.path.join(_REPO_ROOT, "bin"), os.path.join(tmp, "repo_bin"), dirs_exist_ok=True)
+            pathlib.Path(tmp, "accounts/primary_pro/.config/colab-cli/token.json").write_text(
+                json.dumps({
+                    "token": "mock-access-token-dual",
+                    "refresh_token": "1//mock-refresh",
+                    "token_uri": "https://oauth2.googleapis.com/token",
+                    "client_id": "mock-client.apps.googleusercontent.com",
+                    "client_secret": "mock-secret",
+                    "scopes": ["https://www.googleapis.com/auth/colaboratory"],
+                    "expiry": "2035-01-01T00:00:00Z",
+                }),
+                encoding="utf-8",
+            )
+
+            def _free_port() -> int:
+                with socket.socket() as s:
+                    s.bind(("127.0.0.1", 0))
+                    return int(s.getsockname()[1])
+
+            l_port = _free_port()
+            l_port2 = _free_port()
+            r_listen = _free_port()
+            r_listen2 = _free_port()
+            o_port = _free_port()
+
+            pathlib.Path(tmp, "bin/fake_engine.py").write_text(
+                "import http.server, sys\n"
+                "port = int(sys.argv[1])\n"
+                "class H(http.server.BaseHTTPRequestHandler):\n"
+                "    def log_message(self, *a): pass\n"
+                "    def do_GET(self):\n"
+                "        b = b'{\"loaded\": true}'\n"
+                "        self.send_response(200); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)\n"
+                "s = http.server.ThreadingHTTPServer(('127.0.0.1', port), H)\n"
+                "s.allow_reuse_address = True\n"
+                "s.serve_forever()\n",
+                encoding="utf-8",
+            )
+            pathlib.Path(tmp, "bin/fake_tunnel.py").write_text(
+                "import http.server, os, pathlib, sys, threading, urllib.request\n"
+                "ports = [int(x) for x in sys.argv[1:5]]\n"
+                "pidf = sys.argv[5]\n"
+                "pathlib.Path(pidf).write_text(str(os.getpid()))\n"
+                "class H(http.server.BaseHTTPRequestHandler):\n"
+                "    def log_message(self, *a): pass\n"
+                "    def do_GET(self):\n"
+                "        with urllib.request.urlopen(f'http://127.0.0.1:{sys.argv[0] and self.server.rport}{self.path}', timeout=3) as r:\n"
+                "            b = r.read(); self.send_response(r.status); self.end_headers(); self.wfile.write(b)\n"
+                "servers = []\n"
+                "for lp, rp in ((ports[0], ports[1]), (ports[2], ports[3])):\n"
+                "    s = http.server.ThreadingHTTPServer(('127.0.0.1', lp), H)\n"
+                "    s.allow_reuse_address = True\n"
+                "    s.rport = rp\n"
+                "    servers.append(s)\n"
+                "    threading.Thread(target=s.serve_forever, daemon=True).start()\n"
+                "threading.Event().wait()\n",
+                encoding="utf-8",
+            )
+            pathlib.Path(tmp, "bin/basalt").write_text(
+                '#!/bin/bash\n'
+                'PIDF="${2:-/dev/null}"\n'
+                'echo $$ > "$PIDF"\n'
+                'DIR="$(dirname "$0")"\n'
+                'python3 "$DIR/fake_engine.py" "$1" &\n'
+                'wait\n',
+                encoding="utf-8",
+            )
+            os.chmod(os.path.join(tmp, "bin/basalt"), 0o755)
+            pathlib.Path(tmp, "bin/dual_wrap.sh").write_text(
+                '#!/bin/bash\n'
+                'HPORT="$1"\n'
+                'PIDF="$2"\n'
+                'EPORT="$3"\n'
+                'setsid "$(dirname "$0")/basalt" "$HPORT" "$PIDF" &\n'
+                'setsid "$(dirname "$0")/basalt" "$EPORT" /dev/null &\n'
+                'wait\n',
+                encoding="utf-8",
+            )
+            os.chmod(os.path.join(tmp, "bin/dual_wrap.sh"), 0o755)
+
+            engine_pid_f = os.path.join(tmp, "remote/direct/engine.pid")
+            child_pid_f = os.path.join(tmp, "tunnel_child.pid")
+            ex = json.loads(pathlib.Path(_REPO_ROOT, "profiles.example.json").read_text(encoding="utf-8"))
+            profs = {
+                "default": "keepalive-only",
+                "default_account": "primary_pro",
+                "default_spec": "g4",
+                "port_pool": [l_port],
+                "accounts": {"primary_pro": {"tier": "Ultra", "slot_prefix": "ultra-slot", "slot": "ultra-slot-01", "quota_project": "proj-dual"}},
+                "hardware_catalog": ex["hardware_catalog"],
+                "profiles": {
+                    "keepalive-only": {"name": "KA", "gpu": "G4", "deploy_script": ""},
+                    "dual-same": {
+                        "name": "Dual Same",
+                        "gpu": "G4",
+                        "shape": "SHAPE_STANDARD",
+                        "local_port": l_port,
+                        "extra_local_ports": [l_port2],
+                        "deploy_script": "examples/llama_server_hook.py",
+                        "compatible_specs": ["g4"],
+                        "llama_server": {
+                            "model_id": "dual-m1",
+                            "work_dir": os.path.join(tmp, "remote/direct"),
+                            "legacy_swap_dir": os.path.join(tmp, "remote/swap"),
+                            "listen_port": r_listen,
+                            "extra_listen_ports": [r_listen2],
+                            "check_endpoint": "/health",
+                            "startup_timeout_sec": 30,
+                            "cmd": f"/bin/bash {tmp}/bin/dual_wrap.sh ${{PORT}} {engine_pid_f} {r_listen2}",
+                            "tunnel_cmd": f"{sys.executable} {tmp}/bin/fake_tunnel.py {{local_port}} {r_listen} {l_port2} {r_listen2} {child_pid_f}",
+                        },
+                    },
+                },
+            }
+            pathlib.Path(tmp, "profiles.json").write_text(json.dumps(profs), encoding="utf-8")
+            pathlib.Path(tmp, "want/ultra-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmp, "bound/ultra-slot-01").write_text("runtimes/rt-dual-1\n", encoding="utf-8")
+            pathlib.Path(tmp, "state/tasks/ultra-slot-01.json").write_text(
+                json.dumps({"slot": "ultra-slot-01", "account": "primary_pro", "spec_id": "g4", "spec_label": "G4", "deploy_mode": "keepalive_only", "local_port": 0, "status": "online", "profile_id": "keepalive-only", "runtime_name": "runtimes/rt-dual-1"}),
+                encoding="utf-8",
+            )
+            os.symlink(os.path.join(_REPO_ROOT, "examples"), os.path.join(tmp, "examples"))
+
+            # local MCP stand-in executing the embedded cutover code in-process children
+            import http.server
+
+            class _McpHandler(http.server.BaseHTTPRequestHandler):
+                def log_message(self, *a):
+                    return
+
+                def do_POST(self):
+                    n = int(self.headers.get("Content-Length") or "0")
+                    req = json.loads(self.rfile.read(n).decode("utf-8"))
+                    method = req.get("method")
+                    if method == "notifications/initialized":
+                        self.send_response(202)
+                        self.end_headers()
+                        return
+                    if method == "initialize":
+                        res = {"protocolVersion": "2025-03-26", "capabilities": {}}
+                    else:
+                        p = req.get("params") or {}
+                        tname = str(p.get("name") or "")
+                        targs = dict(p.get("arguments") or {})
+                        if tname == "list_sessions":
+                            res = {"structuredContent": {"sessions": []}}
+                        elif tname == "create_session":
+                            res = {"structuredContent": {"name": f"{targs.get('parent')}/sessions/{targs.get('sessionId') or 's1'}"}}
+                        elif tname == "execute_code":
+                            cp = sp.run(
+                                [sys.executable, "-c", str(targs.get("code") or "")],
+                                env=dict(os.environ, KESTREL_VRAM_RELEASE_GRACE_SEC="1.0"),
+                                capture_output=True,
+                                text=True,
+                                timeout=30,
+                            )
+                            res = {
+                                "isError": cp.returncode != 0,
+                                "structuredContent": {"stdout": cp.stdout, "stderr": cp.stderr},
+                            }
+                        else:
+                            res = {"structuredContent": {}}
+                    body = f"data: {json.dumps({'jsonrpc': '2.0', 'id': req.get('id', 1), 'result': res})}\n\n".encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _McpHandler)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+            mcp_port = int(srv.server_address[1])
+
+            env = dict(
+                os.environ,
+                KESTREL_HOME=tmp,
+                COLAB_MCP_URL=f"http://127.0.0.1:{mcp_port}/mcp",
+                KESTREL_VRAM_RELEASE_GRACE_SEC="1.0",
+            )
+            hs = os.path.join(_REPO_ROOT, "scripts", "hot_swap.py")
+            hook = os.path.join(_REPO_ROOT, "examples", "llama_server_hook.py")
+
+            def _run_hs(force: bool) -> int:
+                cmd = [sys.executable, hs, "--slot", "ultra-slot-01", "--profile", "dual-same", "--ka-dir", tmp]
+                if force:
+                    cmd.append("--force")
+                r = sp.run(cmd, env=env, capture_output=True, text=True, timeout=90)
+                self.assertEqual(r.returncode, 0, r.stderr + "\n" + r.stdout)
+                return r.returncode
+
+            def _pid_alive(pid: int) -> bool:
+                try:
+                    os.kill(pid, 0)
+                    return True
+                except OSError:
+                    return False
+
+            _run_hs(False)
+            wrapper_pid = int(pathlib.Path(tmp, "remote/direct/server.pid").read_text(encoding="utf-8").split()[0])
+            engine_pid = int(pathlib.Path(engine_pid_f).read_text(encoding="utf-8").strip())
+            self.assertGreater(wrapper_pid, 1)
+            self.assertGreater(engine_pid, 1)
+            self.assertNotEqual(os.getpgid(engine_pid), os.getpgid(wrapper_pid), "fixture must reproduce the setsid pgid split")
+            with urllib.request.urlopen(f"http://127.0.0.1:{l_port}/health", timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+                self.assertTrue(json.loads(resp.read().decode("utf-8"))["loaded"])
+            with urllib.request.urlopen(f"http://127.0.0.1:{l_port2}/health", timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+
+            # orphan basalt from a dead wrapper generation: reparented to init, matches legacy scan
+            orphan_p = sp.Popen(["setsid", "/bin/bash", "-c", f'"{tmp}/bin/basalt" {o_port} "{tmp}/orphan.pid" & exit 0'])
+            orphan_p.wait(timeout=10)
+            orphan_pid = 0
+            for _ in range(60):
+                if os.path.isfile(os.path.join(tmp, "orphan.pid")):
+                    orphan_pid = int(pathlib.Path(tmp, "orphan.pid").read_text(encoding="utf-8").strip())
+                    if orphan_pid > 1 and pathlib.Path(f"/proc/{orphan_pid}/stat").is_file():
+                        st = pathlib.Path(f"/proc/{orphan_pid}/stat").read_text(encoding="utf-8")
+                        ppid = int(st[st.rfind(")") + 2 :].split()[1])
+                        if ppid <= 1:
+                            break
+                time.sleep(0.05)
+            self.assertGreater(orphan_pid, 1)
+            self.assertTrue(_pid_alive(orphan_pid), "orphan basalt must be alive before the force reload")
+
+            _run_hs(True)
+
+            # P0-1 core: the preserved wrapper AND its setsid'd engine survive the force retire
+            self.assertTrue(_pid_alive(wrapper_pid), "wrapper must survive same-spec --force")
+            self.assertTrue(_pid_alive(engine_pid), "setsid engine child of the preserved wrapper must NOT be retired (pgid split regression)")
+            self.assertEqual(
+                int(pathlib.Path(tmp, "remote/direct/server.pid").read_text(encoding="utf-8").split()[0]),
+                wrapper_pid,
+                "same-spec force must keep server.pid",
+            )
+            self.assertFalse(_pid_alive(orphan_pid), "orphan basalt outside the preserved tree must still be retired")
+            with urllib.request.urlopen(f"http://127.0.0.1:{l_port}/health", timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+            with urllib.request.urlopen(f"http://127.0.0.1:{l_port2}/health", timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+            task = json.loads(pathlib.Path(tmp, "state/tasks/ultra-slot-01.json").read_text(encoding="utf-8"))
+            self.assertEqual(task["status"], "online")
+            self.assertEqual(task.get("extra_local_ports"), [l_port2])
+
+            for pid in (wrapper_pid, engine_pid, orphan_pid):
+                try:
+                    os.kill(pid, 15)
+                except OSError:
+                    pass
+            time.sleep(0.3)
+            _ = llama_server_hook
+
+    # ---------------- P0-2: deferred-health timeout + multi-port host health gate ----------------
+
+    def test_p02_deferred_health_timeout_defaults_and_multiport_gate(self):
+        import http.server
+        import threading
+
+        import hot_swap
+
+        # timeout resolution
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("KESTREL_SWAP_HEALTH_TIMEOUT", None)
+            self.assertEqual(hot_swap._resolve_swap_health_timeout({"llama_server": {"deferred_health": True, "startup_timeout_sec": 240}}), 1200.0)
+            self.assertEqual(hot_swap._resolve_swap_health_timeout({"llama_server": {"deferred_health": True, "health_timeout_sec": 1800}}), 1800.0)
+            self.assertEqual(hot_swap._resolve_swap_health_timeout({"deferred_health": True}), 1200.0)
+            self.assertEqual(hot_swap._resolve_swap_health_timeout({"llama_server": {"deferred_health": False}}), 15.0)
+            self.assertEqual(hot_swap._resolve_swap_health_timeout({}), 15.0)
+        with mock.patch.dict(os.environ, {"KESTREL_SWAP_HEALTH_TIMEOUT": "30"}):
+            self.assertEqual(hot_swap._resolve_swap_health_timeout({"llama_server": {"deferred_health": True}}), 30.0)
+            self.assertEqual(hot_swap._resolve_swap_health_timeout({}), 30.0)
+
+        # multi-port host gate: main + extra must BOTH be 200 (loaded-aware)
+        state = {"main": (200, b'{"loaded": true}'), "extra": (200, b'{"loaded": true}')}
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            which = "main"
+
+            def log_message(self, *a):
+                return
+
+            def do_GET(self):
+                code, body = state[self.which]
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        class _H2(_H):
+            which = "extra"
+
+        srv1 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        srv2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H2)
+        for s in (srv1, srv2):
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+            self.addCleanup(s.server_close)
+            self.addCleanup(s.shutdown)
+        p1 = int(srv1.server_address[1])
+        p2 = int(srv2.server_address[1])
+        prof = {"extra_local_ports": [p2]}
+        with mock.patch.dict(os.environ, {"KESTREL_SWAP_HEALTH_TIMEOUT": "1.2"}):
+            self.assertTrue(hot_swap._wait_local_health(p1, prof))
+            state["extra"] = (503, b"")
+            self.assertFalse(hot_swap._wait_local_health(p1, prof), "extra port 503 must block commit")
+            state["extra"] = (200, b'{"loaded": false}')
+            self.assertFalse(hot_swap._wait_local_health(p1, prof), "loaded:false must block commit")
+            state["extra"] = (200, b"")
+            self.assertTrue(hot_swap._wait_local_health(p1, prof), "bodyless 200 stays compatible")
+            state["main"] = (503, b"")
+            state["extra"] = (200, b"")
+            self.assertFalse(hot_swap._wait_local_health(p1, prof), "main port 503 must block commit")
+            state["main"] = (200, b'{"loaded": true}')
+            # single-port profiles keep working (no extra_local_ports)
+            self.assertTrue(hot_swap._wait_local_health(p1, {}))
+
+    # ---------------- P0-2 + P1-1: keepalive watchdog 200-only, 503 grace, multi-port ----------------
+
+    def test_p02_keepalive_watchdog_503_grace_and_extra_ports(self):
+        import http.server
+        import subprocess as sp
+        import threading
+
+        state = {"extra": 200}
+
+        class _Main(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                return
+
+            def do_GET(self):
+                b = b'{"loaded": true}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+        class _Extra(_Main):
+            def do_GET(self):
+                code = state["extra"]
+                b = b"" if code != 200 else b'{"loaded": true}'
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(b)))
+                self.end_headers()
+                self.wfile.write(b)
+
+        srv1 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Main)
+        srv2 = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Extra)
+        for s in (srv1, srv2):
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+            self.addCleanup(s.server_close)
+            self.addCleanup(s.shutdown)
+        p1 = int(srv1.server_address[1])
+        p2 = int(srv2.server_address[1])
+
+        ka_source = pathlib.Path(_REPO_ROOT, "keepalive.sh").read_text(encoding="utf-8")
+        watchdog_fns = "resolve_slot_tunnel_target(){" + ka_source.split("resolve_slot_tunnel_target(){", 1)[1].split("\nprobe_exec(){", 1)[0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = pathlib.Path(tmp, "state", "pro-slot-01")
+            state_dir.mkdir(parents=True)
+            pathlib.Path(tmp, "state", "tasks").mkdir()
+            pathlib.Path(tmp, "state/tasks/pro-slot-01.json").write_text(
+                json.dumps({"slot": "pro-slot-01", "account": "primary_pro", "profile_id": "slot-probe", "status": "online", "deploy_mode": "deploy", "local_port": p1, "extra_local_ports": [p2]}),
+                encoding="utf-8",
+            )
+            pathlib.Path(tmp, "profiles.json").write_text(
+                json.dumps({"profiles": {"slot-probe": {"llama_server": {"check_endpoint": "/health"}}}}),
+                encoding="utf-8",
+            )
+            fails = state_dir / "tunnel-fails"
+            loading = state_dir / "tunnel-loading-since"
+
+            def run_watchdog(env_extra: dict | None = None) -> str:
+                script = (
+                    watchdog_fns
+                    + '\n_slot_swap_active(){ return 1; }\n_clear_stale_swap_markers(){ :; }\nlog(){ :; }\ntrigger_slot_tunnel_self_heal(){ echo heal; }\n'
+                    + 'KA="$1"; M=pro-slot-01; M_STATE="$KA/state/$M"; check_slot_tunnel_watchdog\n'
+                )
+                r = sp.run(["bash", "-c", script, "watchdog", tmp], capture_output=True, text=True, timeout=10,
+                           env=dict(os.environ, **(env_extra or {})))
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return r.stdout.strip()
+
+            # all-200: clears failures and grace state
+            fails.write_text("1\n", encoding="utf-8")
+            state["extra"] = 200
+            self.assertEqual(run_watchdog(), "")
+            self.assertFalse(fails.exists())
+            self.assertFalse(loading.exists())
+
+            # first 503: opens grace window, does NOT clear tunnel-fails, no heal
+            fails.write_text("1\n", encoding="utf-8")
+            state["extra"] = 503
+            self.assertEqual(run_watchdog(), "")
+            self.assertTrue(fails.exists())
+            self.assertEqual(fails.read_text(encoding="utf-8").strip(), "1")
+            self.assertTrue(loading.exists())
+
+            # 503 within grace: tolerated, counter untouched
+            self.assertEqual(run_watchdog(), "")
+            self.assertEqual(fails.read_text(encoding="utf-8").strip(), "1")
+
+            # stuck 503 past grace: strikes and heals at threshold. The expired
+            # strike KEEPS the stamp (S2-R1) so the next still-loading probe
+            # keeps advancing the counter instead of re-arming a fresh window;
+            # the stubbed heal does not clear it (the real self-heal does).
+            stale_p02 = str(int(__import__("time").time()) - 4096)
+            loading.write_text(stale_p02 + "\n", encoding="utf-8")
+            out = run_watchdog({"KESTREL_TUNNEL_LOADING_GRACE_SEC": "600"})
+            self.assertEqual(out, "heal")
+            self.assertEqual(fails.read_text(encoding="utf-8").strip(), "2")
+            self.assertTrue(loading.exists())
+            self.assertEqual(loading.read_text(encoding="utf-8").strip(), stale_p02)
+
+            # hard failure on the extra port strikes immediately (no grace for non-503)
+            fails.write_text("1\n", encoding="utf-8")
+            state["extra"] = 404
+            out = run_watchdog()
+            self.assertEqual(out, "heal")
+            self.assertEqual(fails.read_text(encoding="utf-8").strip(), "2")
+
+    # ---------------- P1-1: dual wrapper single-side restart + exit codes ----------------
+
+    def _write_fake_dual_stack(self, tmp: str, m1_die_after: str = "0", m2_never_healthy: bool = False) -> None:
+        bin_d = pathlib.Path(tmp, "bin")
+        bin_d.mkdir(parents=True, exist_ok=True)
+        pathlib.Path(tmp, "engine_srv.py").write_text(
+            "import http.server, os, sys, threading, time\n"
+            "port = int(sys.argv[1])\n"
+            "die_after = float(os.environ.get('ENGINE_DIE_AFTER', '0') or 0)\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    def log_message(self, *a): pass\n"
+            "    def do_GET(self):\n"
+            "        b = b'{\"loaded\": true}'\n"
+            "        self.send_response(200); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)\n"
+            "s = http.server.ThreadingHTTPServer(('127.0.0.1', port), H)\n"
+            "s.allow_reuse_address = True\n"
+            "if die_after > 0:\n"
+            "    threading.Thread(target=lambda: (time.sleep(die_after), os._exit(0)), daemon=True).start()\n"
+            "s.serve_forever()\n",
+            encoding="utf-8",
+        )
+        engine_py = os.path.join(tmp, "engine_srv.py")
+        for side, die_after in (("m1", m1_die_after), ("m2", "0")):
+            body = (
+                "#!/bin/bash\n"
+                'PORT=""\n'
+                'prev=""\n'
+                'for a in "$@"; do if [ "$prev" = "--port" ]; then PORT="$a"; fi; prev="$a"; done\n'
+                f'echo $$ > "$ENGINE_PID_DIR/{side}.pid"\n'
+                f"sleep 300 &\n"
+                f'echo $! > "$ENGINE_PID_DIR/{side}.sidecar"\n'
+                f'export ENGINE_DIE_AFTER="${{DUAL_TEST_{side.upper()}_DIE_AFTER:-{die_after}}}"\n'
+                f'exec python3 {engine_py!r} "$PORT"\n'
+            )
+            if side == "m2" and m2_never_healthy:
+                body = '#!/bin/bash\nsleep 60\n'
+            p = bin_d / f"{side}bin"
+            p.write_text(body, encoding="utf-8")
+            os.chmod(p, 0o755)
+
+    def test_p11_dual_wrapper_single_side_restart_and_exit_codes(self):
+        import socket
+        import subprocess as sp
+        import threading
+        import time
+        import urllib.request
+
+        mod = self._load_bootstrap_mod()
+        wrapper_path = os.path.join(tempfile.gettempdir(), f"dual_wrapper_p11_{os.getpid()}.sh")
+        pathlib.Path(wrapper_path).write_text(mod.DUAL_WRAPPER, encoding="utf-8")
+        self.addCleanup(lambda: pathlib.Path(wrapper_path).unlink(missing_ok=True))
+
+        def _free_pair() -> tuple[int, int]:
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                p = int(s.getsockname()[1])
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", p + 1))
+                return p, p + 1
+
+        def _start_wrapper(tmp: str, m1_port: int, env_extra: dict) -> tuple[sp.Popen, list]:
+            lines: list[str] = []
+            env = dict(
+                os.environ,
+                DUAL_M1_BIN=os.path.join(tmp, "bin/m1bin"),
+                DUAL_M2_BIN=os.path.join(tmp, "bin/m2bin"),
+                DUAL_LOG_DIR=os.path.join(tmp, "logs"),
+                DUAL_CONV_DIR=os.path.join(tmp, "conv"),
+                DUAL_HEALTH_TIMEOUT_M1="15",
+                DUAL_HEALTH_TIMEOUT_M2="15",
+                DUAL_HEALTH_POLL_SEC="1",
+                DUAL_SIDE_RESTART_BACKOFF="1",
+                DUAL_SIDE_RESTART_MAX="3",
+                DUAL_SIDE_RESTART_WINDOW="600",
+                ENGINE_PID_DIR=os.path.join(tmp, "pids"),
+            )
+            env.update(env_extra)
+            os.makedirs(env["ENGINE_PID_DIR"], exist_ok=True)
+            proc = sp.Popen(["bash", wrapper_path, str(m1_port)], env=env, stdout=sp.PIPE, stderr=sp.STDOUT, text=True)
+
+            def _reader() -> None:
+                assert proc.stdout is not None
+                for ln in proc.stdout:
+                    lines.append(ln.rstrip("\n"))
+
+            t = threading.Thread(target=_reader, daemon=True)
+            t.start()
+            return proc, lines
+
+        def _wait_line(lines: list, prefix: str, proc: sp.Popen, timeout: float = 40.0) -> bool:
+            dl = time.monotonic() + timeout
+            while time.monotonic() < dl:
+                if any(prefix in ln for ln in lines):
+                    return True
+                if proc.poll() is not None:
+                    return any(prefix in ln for ln in lines)
+                time.sleep(0.1)
+            return False
+
+        def _read_pid(tmp: str, name: str) -> int:
+            return int(pathlib.Path(tmp, "pids", name).read_text(encoding="utf-8").strip())
+
+        def _alive(pid: int) -> bool:
+            try:
+                os.kill(pid, 0)
+                return True
+            except OSError:
+                return False
+
+        # Scenario A: healthy both sides; killing M2 restarts ONLY M2 in place; SIGTERM exits 0
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_fake_dual_stack(tmp)
+            m1_port, m2_port = _free_pair()
+            proc, lines = _start_wrapper(tmp, m1_port, {})
+            self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+            self.assertTrue(_wait_line(lines, "DUAL_BOTH_READY", proc), "\n".join(lines))
+            m1_pid, m2_pid = _read_pid(tmp, "m1.pid"), _read_pid(tmp, "m2.pid")
+            m2_sidecar = _read_pid(tmp, "m2.sidecar")
+            with urllib.request.urlopen(f"http://127.0.0.1:{m1_port}/health", timeout=3) as resp:
+                self.assertEqual(resp.status, 200)
+            os.kill(m2_pid, 9)
+            self.assertTrue(_wait_line(lines, "DUAL_SIDE_RESTARTED side=model2", proc), "\n".join(lines))
+            time.sleep(0.5)
+            self.assertTrue(_alive(m1_pid), "healthy M1 must not be touched by an M2 failure")
+            self.assertEqual(_read_pid(tmp, "m1.pid"), m1_pid)
+            new_m2_pid = _read_pid(tmp, "m2.pid")
+            self.assertNotEqual(new_m2_pid, m2_pid)
+            self.assertTrue(_alive(new_m2_pid))
+            self.assertFalse(_alive(m2_sidecar), "dead M2 engine's reparented sidecar must be purged")
+            proc.send_signal(15)
+            rc = proc.wait(timeout=20)
+            self.assertEqual(rc, 0, "SIGTERM must exit 0 after tearing both trees down")
+            joined = "\n".join(lines)
+            self.assertIn("DUAL_SHUTDOWN_DONE rc=0", joined)
+            self.assertFalse(_alive(m1_pid))
+            self.assertFalse(_alive(new_m2_pid))
+
+        # Scenario B: M2 startup health timeout -> shutdown with exit 1, M1 not left running
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_fake_dual_stack(tmp, m2_never_healthy=True)
+            m1_port, _m2_port = _free_pair()
+            env_extra = {"DUAL_HEALTH_TIMEOUT_M2": "2"}
+            proc, lines = _start_wrapper(tmp, m1_port, env_extra)
+            self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+            rc = proc.wait(timeout=40)
+            joined = "\n".join(lines)
+            self.assertEqual(rc, 1, "startup health timeout must exit 1, not mask as clean stop")
+            self.assertIn("DUAL_HEALTH_TIMEOUT model2", joined)
+            self.assertIn("DUAL_SHUTDOWN_DONE rc=1", joined)
+            m1_pid = _read_pid(tmp, "m1.pid")
+            time.sleep(0.3)
+            self.assertFalse(_alive(m1_pid), "M1 tree must be torn down when M2 never becomes healthy")
+
+        # Scenario C: M1 flapping dies 4x -> restart budget (3 per window) exhausted -> exit 1
+        with tempfile.TemporaryDirectory() as tmp:
+            self._write_fake_dual_stack(tmp, m1_die_after="2")
+            m1_port, m2_port = _free_pair()
+            proc, lines = _start_wrapper(tmp, m1_port, {"DUAL_TEST_M1_DIE_AFTER": "2"})
+            self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+            self.assertTrue(_wait_line(lines, "DUAL_SIDE_RESTART_BUDGET_EXHAUSTED side=model1", proc, timeout=90.0), "\n".join(lines))
+            rc = proc.wait(timeout=20)
+            joined = "\n".join(lines)
+            self.assertEqual(rc, 1)
+            self.assertIn("DUAL_SHUTDOWN_DONE rc=1", joined)
+            self.assertEqual(joined.count("DUAL_SIDE_RESTARTED side=model1"), 3, "exactly SIDE_RESTART_MAX in-place restarts before giving up")
+            m2_pid = _read_pid(tmp, "m2.pid")
+            time.sleep(0.3)
+            self.assertFalse(_alive(m2_pid), "final shutdown must take M2 down with exit 1")
+            _ = m2_port
+
+    # ---------------- P1-2: disk_guard real free + LRU conv-cache eviction ----------------
+
+    def test_p12_disk_guard_real_free_lru_eviction_and_engine_guard(self):
+        import contextlib
+        import io
+        import time
+        import types
+
+        GIB = 1024 ** 3
+        mod = self._load_bootstrap_mod()
+
+        def _mk(tmp: str):
+            content = pathlib.Path(tmp)
+            out_d = content / "basalt-out"
+            conv_d = content / "basalt-conv"
+            models_d = content / "models"
+            out_d.mkdir(parents=True, exist_ok=True)
+            conv_d.mkdir(parents=True, exist_ok=True)
+            models_d.mkdir(parents=True, exist_ok=True)
+            mod.CONTENT = content
+            mod.OUT = out_d
+            mod.CONV_DIR = conv_d
+            mod.ARTIFACTS = {"ple.bin": (55 * GIB, "d1")}
+            mod.PUBLIC_MODELS = {}
+            mod.V090_ARCHIVE = ("v.tar.gz", (2, "d2"))
+            mod.OLD_MODELS = ("qwen4-fp8-pi",)
+            obsolete = models_d / "qwen4-fp8-pi"
+            obsolete.mkdir()
+            (obsolete / "weights.bin").write_bytes(b"x" * 10)
+            now = time.time()
+            for name, size, age in (("old.bin", 20 * GIB, 300), ("mid.bin", 25 * GIB, 200), ("new.bin", 30 * GIB, 100)):
+                fp = conv_d / name
+                with fp.open("wb") as fh:
+                    fh.truncate(size)
+                os.utime(fp, (now - age, now - age))
+            return content, conv_d
+
+        # required = max(10 GiB floor, pending 55 GiB + 2 B + 5 GiB headroom) ~= 60 GiB.
+        # Real free starts at 20 GiB; conv cache (75 GiB) is only spendable by DELETING it.
+        # Old logic counted free + conv_cache = 95 GiB and waved the download through.
+        def _make_disk_usage(conv_d: pathlib.Path, base_free: int, total_conv: int):
+            import types
+
+            def _du(_path):
+                conv_now = 0
+                stack = [os.fspath(conv_d)]
+                while stack:
+                    cur = stack.pop()
+                    try:
+                        with os.scandir(cur) as entries:
+                            for entry in entries:
+                                try:
+                                    if entry.is_symlink():
+                                        continue
+                                    if entry.is_file(follow_symlinks=False):
+                                        conv_now += entry.stat(follow_symlinks=False).st_size
+                                    elif entry.is_dir(follow_symlinks=False):
+                                        stack.append(entry.path)
+                                except OSError:
+                                    continue
+                    except OSError:
+                        continue
+                free = base_free + (total_conv - conv_now)
+                return types.SimpleNamespace(free=free, total=free, used=0)
+
+            return _du
+
+        with tempfile.TemporaryDirectory() as tmp:
+            content, conv_d = _mk(tmp)
+            buf = io.StringIO()
+            with (
+                mock.patch.object(mod.shutil, "disk_usage", _make_disk_usage(conv_d, 20 * GIB, 75 * GIB)),
+                mock.patch.object(mod, "_proc_cmdlines", lambda: iter(())),
+                contextlib.redirect_stdout(buf),
+            ):
+                mod.disk_guard()
+            out = buf.getvalue()
+            self.assertIn("DISK_REMOVE_OBSOLETE qwen4-fp8-pi", out)
+            self.assertIn("DISK_EVICT_CONV_CACHE removed=2", out)
+            self.assertFalse((conv_d / "old.bin").exists())
+            self.assertFalse((conv_d / "mid.bin").exists())
+            self.assertTrue((conv_d / "new.bin").exists(), "LRU must evict oldest-first only")
+            self.assertIn("DISK_OK", out)
+
+        # Engine actively holding CONV_DIR: no eviction possible -> hard failure instead of ENOSPC later
+        with tempfile.TemporaryDirectory() as tmp:
+            content, conv_d = _mk(tmp)
+            buf = io.StringIO()
+            fake_procs = [(str(os.getpid()), b"basalt\x00serve\x00--conversation-cache-dir\x00" + os.fsencode(conv_d) + b"\x00")]
+            with (
+                mock.patch.object(mod.shutil, "disk_usage", _make_disk_usage(conv_d, 20 * GIB, 75 * GIB)),
+                mock.patch.object(mod, "_proc_cmdlines", lambda: iter(fake_procs)),
+                contextlib.redirect_stdout(buf),
+            ):
+                with self.assertRaises(RuntimeError) as cm:
+                    mod.disk_guard()
+            self.assertIn("conv-cache held by active engine", str(cm.exception))
+            self.assertTrue((conv_d / "old.bin").exists(), "no eviction while the engine holds the cache dir")
+            self.assertTrue((conv_d / "mid.bin").exists())
+            self.assertTrue((conv_d / "new.bin").exists())
+
+        # All artifacts verified: floor-only requirement (10 GiB), no download headroom
+        with tempfile.TemporaryDirectory() as tmp:
+            content, conv_d = _mk(tmp)
+            buf = io.StringIO()
+            with (
+                mock.patch.object(mod.shutil, "disk_usage", lambda _p: types.SimpleNamespace(free=11 * GIB, total=11 * GIB, used=0)),
+                mock.patch.object(mod, "_proc_cmdlines", lambda: iter(())),
+                mock.patch.object(mod, "verified", lambda *_a: True),
+                contextlib.redirect_stdout(buf),
+            ):
+                mod.disk_guard()
+            self.assertIn("DISK_OK", buf.getvalue())
+            with (
+                mock.patch.object(mod.shutil, "disk_usage", lambda _p: types.SimpleNamespace(free=9 * GIB, total=9 * GIB, used=0)),
+                mock.patch.object(mod, "_proc_cmdlines", lambda: iter(())),
+                mock.patch.object(mod, "verified", lambda *_a: True),
+                contextlib.redirect_stdout(buf),
+            ):
+                with self.assertRaises(RuntimeError):
+                    mod.disk_guard()
+
+    # ---------------- P2-1/E2BIG: oversized compat JSON spills to 0600 file, cleaned after hook ----------------
+
+    def test_e2big_compat_profiles_spill_to_file_and_cleanup(self):
+        import hot_swap
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for sub in ("scripts", "accounts/primary_pro/.config/colab-cli", "want", "bound", "state/tasks"):
+                os.makedirs(os.path.join(tmp, sub), exist_ok=True)
+            pathlib.Path(tmp, "accounts/primary_pro/.config/colab-cli/token.json").write_text('{"access_token":"x"}', encoding="utf-8")
+            with __import__("socket").socket() as s:
+                s.bind(("127.0.0.1", 0))
+                free_port = int(s.getsockname()[1])
+            pathlib.Path(tmp, "want/pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmp, "bound/pro-slot-01").write_text("runtimes/rt-e2big-1\n", encoding="utf-8")
+            pathlib.Path(tmp, "state/tasks/pro-slot-01.json").write_text(
+                json.dumps({"slot": "pro-slot-01", "account": "primary_pro", "spec_id": "l4", "spec_label": "L4", "deploy_mode": "keepalive_only", "local_port": 0, "status": "online", "profile_id": "keepalive-only", "runtime_name": "runtimes/rt-e2big-1"}),
+                encoding="utf-8",
+            )
+            envdump = pathlib.Path(tmp, "scripts/envdump_hook.py")
+            envdump.write_text(
+                "#!/usr/bin/env python3\n"
+                "KESTREL_SUPPORTS_DEPLOY_PHASES = 1\n"
+                "import json, os, pathlib, sys\n"
+                "rec = {\n"
+                "    'phase': os.environ.get('KESTREL_DEPLOY_PHASE', ''),\n"
+                "    'json_env': os.environ.get('KESTREL_COMPATIBLE_PROFILES_JSON', '<unset>'),\n"
+                "    'file_env': os.environ.get('KESTREL_COMPATIBLE_PROFILES_FILE', ''),\n"
+                "}\n"
+                "fp = rec['file_env']\n"
+                "if fp:\n"
+                "    rec['file_exists'] = os.path.isfile(fp)\n"
+                "    rec['file_mode'] = oct(os.stat(fp).st_mode & 0o777) if rec['file_exists'] else ''\n"
+                "    rec['file_head'] = pathlib.Path(fp).read_text(encoding='utf-8')[:20] if rec['file_exists'] else ''\n"
+                "pathlib.Path(os.environ['KESTREL_ENVDBG_OUT']).write_text(json.dumps(rec), encoding='utf-8')\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            ex = json.loads(pathlib.Path(_REPO_ROOT, "profiles.example.json").read_text(encoding="utf-8"))
+            profs = {
+                "default": "keepalive-only",
+                "default_account": "primary_pro",
+                "default_spec": "l4",
+                "port_pool": [free_port],
+                "accounts": {"primary_pro": {"tier": "Pro", "slot_prefix": "pro-slot", "slot": "pro-slot-01", "quota_project": "proj-e2b"}},
+                "hardware_catalog": ex["hardware_catalog"],
+                "profiles": {
+                    "keepalive-only": {"name": "KA", "gpu": "L4", "deploy_script": ""},
+                    "fat-compat": {
+                        "name": "Fat Compat",
+                        "gpu": "L4",
+                        "deploy_script": "scripts/envdump_hook.py",
+                        "compatible_specs": ["l4"],
+                        "desc": "F" * 130000,
+                    },
+                    "fat-target": {
+                        "name": "Fat Target",
+                        "gpu": "L4",
+                        "deploy_script": "scripts/envdump_hook.py",
+                        "compatible_specs": ["l4"],
+                        "skip_local_health_check": True,
+                        "llama_server": {"model_id": "e2b-model", "cmd": "true", "min_free_gb": 0},
+                    },
+                },
+            }
+            pathlib.Path(tmp, "profiles.json").write_text(json.dumps(profs), encoding="utf-8")
+            envdbg = os.path.join(tmp, "envdbg.json")
+            with mock.patch.dict(os.environ, {"KESTREL_ENVDBG_OUT": envdbg}):
+                rc = hot_swap.main(["--slot", "pro-slot-01", "--profile", "fat-target", "--ka-dir", tmp])
+            self.assertEqual(rc, 0)
+            rec = json.loads(pathlib.Path(envdbg).read_text(encoding="utf-8"))
+            self.assertEqual(rec["phase"], "cutover")
+            self.assertEqual(rec["json_env"], "", "oversized compat JSON must not stay in the env (128 KiB cap)")
+            self.assertTrue(rec["file_env"].endswith("compat-profiles.json"))
+            self.assertTrue(rec["file_exists"])
+            self.assertEqual(rec["file_mode"], "0o600")
+            self.assertTrue(rec["file_head"].startswith("{"))
+            self.assertIn("fat-compat", rec["file_head"] + json.dumps(json.loads(pathlib.Path(envdbg).read_text(encoding="utf-8")).get("file_head", "")))
+            self.assertFalse(os.path.exists(rec["file_env"]), "compat-profiles.json must be cleaned up after the hook exits")
+            task = json.loads(pathlib.Path(tmp, "state/tasks/pro-slot-01.json").read_text(encoding="utf-8"))
+            self.assertEqual(task["status"], "online")
+
+    # ---------------- P2-1: llama_swap_hook *_FILE fallback + multi-port stray sweep ----------------
+
+    def test_p21_llama_swap_hook_compat_file_env_fallback(self):
+        import llama_swap_hook
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fp = os.path.join(tmp, "compat-profiles.json")
+            pathlib.Path(fp).write_text(json.dumps({"p-coder": {"name": "Coder"}}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {"KESTREL_COMPATIBLE_PROFILES_JSON": "", "KESTREL_COMPATIBLE_PROFILES_FILE": fp}):
+                self.assertEqual(llama_swap_hook._load_env_json_dict("KESTREL_COMPATIBLE_PROFILES_JSON"), {"p-coder": {"name": "Coder"}})
+            with mock.patch.dict(os.environ, {"KESTREL_COMPATIBLE_PROFILES_JSON": "", "KESTREL_COMPATIBLE_PROFILES_FILE": os.path.join(tmp, "missing.json")}):
+                self.assertIsNone(llama_swap_hook._load_env_json_dict("KESTREL_COMPATIBLE_PROFILES_JSON"))
+            with mock.patch.dict(os.environ, {"KESTREL_COMPATIBLE_PROFILES_JSON": json.dumps({"inline": 1}), "KESTREL_COMPATIBLE_PROFILES_FILE": fp}):
+                self.assertEqual(llama_swap_hook._load_env_json_dict("KESTREL_COMPATIBLE_PROFILES_JSON"), {"inline": 1})
+
+    def test_clear_stray_listen_port_covers_port_list(self):
+        import subprocess as sp
+        import time
+
+        import llama_server_hook
+
+        body = llama_server_hook._REMOTE_DIRECT_CUTOVER_BODY
+        proc_stat_seg = "def proc_stat_info(" + body.split("def proc_stat_info(", 1)[1].split("\ndef parse_pid_record", 1)[0]
+        seg = body.split("def clear_stray_listen_port(", 1)[1].split("\nvram_grace_s", 1)[0]
+        func_code = "import os, pathlib, signal, time\n" + proc_stat_seg + "\ndef clear_stray_listen_port(" + seg
+
+        listener_src = (
+            "import http.server, pathlib, sys\n"
+            "port_f, pid_f = sys.argv[1], sys.argv[2]\n"
+            "s = http.server.ThreadingHTTPServer(('127.0.0.1', 0), http.server.BaseHTTPRequestHandler)\n"
+            "s.allow_reuse_address = True\n"
+            "pathlib.Path(port_f).write_text(str(s.server_address[1]))\n"
+            "pathlib.Path(pid_f).write_text(str(__import__('os').getpid()))\n"
+            "s.serve_forever()\n"
+        )
+
+        def _spawn_listener(tmp: str, tag: str) -> tuple[object, int, int]:
+            port_f = os.path.join(tmp, f"{tag}.port")
+            pid_f = os.path.join(tmp, f"{tag}.pid")
+            proc = sp.Popen([sys.executable, "-c", listener_src, port_f, pid_f], stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+            self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+            for _ in range(80):
+                if os.path.isfile(pid_f) and os.path.isfile(port_f):
+                    return proc, int(pathlib.Path(pid_f).read_text(encoding="utf-8").strip()), int(pathlib.Path(port_f).read_text(encoding="utf-8").strip())
+                time.sleep(0.05)
+            self.fail(f"listener {tag} never came up")
+            return proc, 0, 0
+
+        def _wait_dead(proc) -> None:
+            try:
+                rc = proc.wait(timeout=5)
+            except Exception:
+                rc = None
+            self.assertIsNotNone(rc, "swept listener never exited")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proc1, pid1, port1 = _spawn_listener(tmp, "l1")
+            proc2, pid2, port2 = _spawn_listener(tmp, "l2")
+            runner = (
+                func_code
+                + f"\nclear_stray_listen_port([{port1}, {port2}])\n"
+                + "print('SWEPT')\n"
+            )
+            r = sp.run([sys.executable, "-c", runner], capture_output=True, text=True, timeout=15)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("SWEPT", r.stdout)
+            _wait_dead(proc1)
+            _wait_dead(proc2)
+
+            # single-int backward compatibility
+            proc3, pid3, port3 = _spawn_listener(tmp, "l3")
+            runner3 = func_code + f"\nclear_stray_listen_port({port3})\nprint('SWEPT3')\n"
+            r3 = sp.run([sys.executable, "-c", runner3], capture_output=True, text=True, timeout=15)
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            _wait_dead(proc3)
+
+
+class GateFixRegressionTest(unittest.TestCase):
+    """C-gate reviewer R1-R5 / oracle S1-S2 / consider regressions for the dual-model stack."""
+
+    _KEEPALIVE_SH = os.path.join(_REPO_ROOT, "keepalive.sh")
+
+    @staticmethod
+    def _free_port() -> int:
+        with __import__("socket").socket() as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    @staticmethod
+    def _alive(pid: int) -> bool:
+        try:
+            os.kill(pid, 0)
+            return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def _load_bootstrap_mod():
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "kestrel_dual_bootstrap_gate",
+            os.path.join(_REPO_ROOT, "scripts", "bootstrap_qwen4_g4_basalt_dual.py"),
+        )
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    # ---------------- R1: self-heal passes KESTREL_SWAP_HEALTH_TIMEOUT through only ----------------
+
+    def test_r1_self_heal_does_not_override_health_timeout_budget(self):
+        import subprocess as sp
+        import time
+
+        import hot_swap
+
+        # python side: the per-profile budgets must survive untouched -- plain
+        # profiles 15s (NOT a baked-in 1200s), deferred profiles >=1200s with a
+        # larger configured timeout never truncated to 1200s.
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("KESTREL_SWAP_HEALTH_TIMEOUT", None)
+            self.assertEqual(hot_swap._resolve_swap_health_timeout({"llama_server": {"deferred_health": False}}), 15.0)
+            self.assertEqual(hot_swap._resolve_swap_health_timeout({}), 15.0)
+            self.assertEqual(hot_swap._resolve_swap_health_timeout({"llama_server": {"deferred_health": True}}), 1200.0)
+            self.assertEqual(
+                hot_swap._resolve_swap_health_timeout({"llama_server": {"deferred_health": True, "health_timeout_sec": 1800}}),
+                1800.0,
+                "operator/profile budget above 1200s must not be truncated",
+            )
+
+        # shell side: trigger_slot_tunnel_self_heal must NOT export a :-1200 default.
+        ka_source = pathlib.Path(self._KEEPALIVE_SH).read_text(encoding="utf-8")
+        heal_fns = "resolve_slot_tunnel_target(){" + ka_source.split("resolve_slot_tunnel_target(){", 1)[1].split("\nprobe_exec(){", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = pathlib.Path(tmp, "state", "pro-slot-01")
+            state_dir.mkdir(parents=True)
+            os.makedirs(os.path.join(tmp, "scripts"), exist_ok=True)
+            record = os.path.join(tmp, "hs_record.txt")
+            pathlib.Path(tmp, "scripts", "hot_swap.py").write_text(
+                "import os, pathlib, sys\n"
+                f"pathlib.Path({record!r}).write_text(os.environ.get('KESTREL_SWAP_HEALTH_TIMEOUT', '<unset>'))\n",
+                encoding="utf-8",
+            )
+            script = (
+                heal_fns
+                + '\nlog(){ :; }\n_slot_swap_lock_busy(){ return 1; }\n'
+                + 'KA="$1"; M=pro-slot-01; M_STATE="$KA/state/$M"; trigger_slot_tunnel_self_heal 18090 slot-probe\n'
+            )
+
+            def _run_heal(env_extra: dict) -> str:
+                pathlib.Path(record).unlink(missing_ok=True)
+                pathlib.Path(tmp, "state", "pro-slot-01", "tunnel-heal.cooldown").unlink(missing_ok=True)
+                r = sp.run(
+                    ["bash", "-c", script, "heal", tmp],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    env=dict(os.environ, MCP_PY=sys.executable, **env_extra),
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                dl = time.monotonic() + 10
+                while time.monotonic() < dl and not os.path.isfile(record):
+                    time.sleep(0.05)
+                self.assertTrue(os.path.isfile(record), "self-heal never spawned hot_swap.py")
+                return pathlib.Path(record).read_text(encoding="utf-8")
+
+            # no operator value -> hot_swap sees it UNSET (profile-based resolution applies)
+            self.assertEqual(_run_heal({}), "<unset>", "keepalive must not bake a :-1200 default into the self-heal env")
+            # operator value -> passed through verbatim, both below and above 1200
+            self.assertEqual(_run_heal({"KESTREL_SWAP_HEALTH_TIMEOUT": "45"}), "45")
+            self.assertEqual(_run_heal({"KESTREL_SWAP_HEALTH_TIMEOUT": "1800"}), "1800")
+
+    # ---------------- R2: extra-listen-port drift / 503 blocks same-spec reuse ----------------
+
+    def test_r2_extra_port_503_forces_rebuild_and_loaded_probe_semantics(self):
+        import subprocess as sp
+        import time
+
+        import llama_server_hook
+
+        body = llama_server_hook._REMOTE_DIRECT_CUTOVER_BODY
+
+        # -- probe_http_200 loaded-aware semantics (unit) --
+        probe_seg = "import json, urllib.error, urllib.request\n" + "def probe_http_200(" + body.split("def probe_http_200(", 1)[1].split("\nactive_p", 1)[0]
+        ns: dict = {}
+        exec(probe_seg, ns)
+        probe_fn = ns["probe_http_200"]
+        import http.server
+        import threading
+
+        pstate = {"code": 200, "body": b'{"loaded": true}'}
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                return
+
+            def do_GET(self):
+                self.send_response(pstate["code"])
+                self.send_header("Content-Length", str(len(pstate["body"])))
+                self.end_headers()
+                self.wfile.write(pstate["body"])
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        probe_url = f"http://127.0.0.1:{srv.server_address[1]}/health"
+        pstate.update(code=200, body=b'{"loaded": false}')
+        self.assertFalse(probe_fn(probe_url), '200 with {"loaded": false} must NOT count as ready')
+        pstate.update(code=200, body=b'{"loaded": true}')
+        self.assertTrue(probe_fn(probe_url))
+        pstate.update(code=200, body=b"")
+        self.assertTrue(probe_fn(probe_url), "bodyless 200 stays compatible")
+        pstate.update(code=200, body=b"not-json")
+        self.assertTrue(probe_fn(probe_url), "non-JSON 200 stays compatible")
+        pstate.update(code=503, body=b"")
+        self.assertFalse(probe_fn(probe_url))
+
+        # -- full cutover body: M1=200 healthy, M2=503 -> --force cutover rebuilds --
+        srv_py = (
+            "import http.server, pathlib, sys\n"
+            "port, flag = int(sys.argv[1]), sys.argv[2]\n"
+            "class H(http.server.BaseHTTPRequestHandler):\n"
+            "    def log_message(self, *a): pass\n"
+            "    def do_GET(self):\n"
+            "        if pathlib.Path(flag).exists():\n"
+            "            code, b = 503, b''\n"
+            "        else:\n"
+            "            b = b'{\"loaded\": true}'; code = 200\n"
+            "        self.send_response(code); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)\n"
+            "s = http.server.ThreadingHTTPServer(('127.0.0.1', port), H)\n"
+            "s.allow_reuse_address = True\n"
+            "s.serve_forever()\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            work = os.path.join(tmp, "direct")
+            swapd = os.path.join(tmp, "swap")
+            os.makedirs(work)
+            os.makedirs(swapd)
+            p1, p2 = self._free_port(), self._free_port()
+            flag2 = os.path.join(tmp, "flag.m2")
+            srv_file = os.path.join(tmp, "srv.py")
+            pathlib.Path(srv_file).write_text(srv_py, encoding="utf-8")
+            wrap = os.path.join(tmp, "wrap.sh")
+            pathlib.Path(wrap).write_text(
+                "#!/bin/bash\n"
+                f"python3 {srv_file} {p1} {tmp}/flag.m1.none &\n"
+                f"python3 {srv_file} {p2} {flag2} &\n"
+                "wait\n",
+                encoding="utf-8",
+            )
+            os.chmod(wrap, 0o755)
+            spec = {
+                "profile_id": "dual-gate",
+                "model_id": "m1",
+                "work_dir": work,
+                "legacy_swap_dir": swapd,
+                "listen_port": p1,
+                "extra_listen_ports": [p2],
+                "check_endpoint": "/health",
+                "rendered_cmd": f"/bin/bash {wrap} {p1} {p2} {flag2}",
+                "startup_timeout_sec": 30,
+                "deferred_health": False,
+                "env": {},
+                "tunnel_cmd": "",
+            }
+            pidf = os.path.join(work, "server.pid")
+
+            def _run_cutover(force: bool) -> str:
+                params = {"work_dir": work, "legacy_swap_dir": swapd, "spec": spec, "restore": False, "force": force}
+                code = f"P_JSON = {json.dumps(params)!r}\nTUNNEL_SUP_CODE = ''\n" + body
+                r = sp.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr + "\n" + r.stdout)
+                self.assertIn("LLAMA_SERVER_READY:dual-gate:m1", r.stdout)
+                return pathlib.Path(pidf).read_text(encoding="utf-8").split()[0]
+
+            def _kill_tree(pid: int) -> None:
+                for sig in (9,):
+                    try:
+                        os.kill(pid, sig)
+                    except OSError:
+                        pass
+
+            spid1 = int(_run_cutover(False))
+            self.addCleanup(lambda: _kill_tree(spid1))
+            self.assertTrue(self._alive(spid1))
+
+            # M2 flips to 503 while M1 stays 200: a --force cutover must NOT reuse
+            # via same_server_spec (old single-port probe would have kept it).
+            pathlib.Path(flag2).write_text("503", encoding="utf-8")
+            spid2 = int(_run_cutover(True))
+            self.addCleanup(lambda: _kill_tree(spid2))
+            self.assertNotEqual(spid2, spid1, "M2=503 must force a rebuild instead of same-spec reuse")
+            self.assertFalse(self._alive(spid1), "old server tree must be torn down on rebuild")
+            self.assertTrue(self._alive(spid2))
+
+            # M2 healthy again -> the next cutover reuses the running tree.
+            pathlib.Path(flag2).unlink(missing_ok=True)
+            time.sleep(0.5)
+            spid3 = int(_run_cutover(True))
+            self.assertEqual(spid3, spid2, "all ports healthy must reuse the running server")
+            self.assertTrue(self._alive(spid2))
+
+    # ---------------- R3: second-setsid grandchild purge + killpg friendly-fire ----------------
+
+    def test_r3_second_setsid_grandchild_purged_via_port_scan(self):
+        import subprocess as sp
+        import time
+
+        mod = self._load_bootstrap_mod()
+        wrapper = mod.DUAL_WRAPPER
+        marker = "collect_tree() {" if "collect_tree() {" in wrapper else "collect_tree(){"
+        fns = marker + wrapper.split(marker, 1)[1].split("\nshutdown() {", 1)[0]
+        runner = (
+            "set -u\n"
+            + fns
+            + '\npurge_tree "$1" "$2" "$3"\necho PURGED\n'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            p1, p2 = self._free_port(), self._free_port()
+            rt1 = "/content/basalt-runtime/bin/basalt"
+            g_pidf = os.path.join(tmp, "g.pid")
+            # X: spawns the grandchild with a SECOND setsid (own pgid/sid), then dies.
+            pathlib.Path(tmp, "x.sh").write_text(
+                "#!/bin/bash\n"
+                f"setsid python3 -c 'import time; time.sleep(300)' --port {p1} {rt1} &\n"
+                f"echo $! > {g_pidf!r}\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            # P (the engine): keeps X's orphan alive after X exits, then idles.
+            pathlib.Path(tmp, "p.sh").write_text(
+                "#!/bin/bash\n"
+                f"bash {tmp}/x.sh &\n"
+                "wait\n"
+                "sleep 300\n",
+                encoding="utf-8",
+            )
+            # H: the healthy OTHER side (different port + runtime token) -- must survive.
+            h = sp.Popen(
+                [sys.executable, "-c", "import time; time.sleep(300)", "--port", str(p2), "/content/basalt-v090-runtime/bin/basalt"],
+                start_new_session=True,
+            )
+            self.addCleanup(lambda: h.kill() if h.poll() is None else None)
+            # P = the engine: start_new_session makes THIS bash the session leader
+            # (pgid=sid=pid), exactly like the wrapper's setsid'd engines.
+            p_proc = sp.Popen(["/bin/bash", os.path.join(tmp, "p.sh")], start_new_session=True)
+            self.addCleanup(lambda: p_proc.kill() if p_proc.poll() is None else None)
+            g_pid = 0
+            dl = time.monotonic() + 10
+            while time.monotonic() < dl:
+                if os.path.isfile(g_pidf):
+                    g_pid = int(pathlib.Path(g_pidf).read_text(encoding="utf-8").strip())
+                    if g_pid > 1:
+                        break
+                time.sleep(0.05)
+            self.assertGreater(g_pid, 1, "grandchild never spawned")
+            self.assertTrue(self._alive(g_pid))
+            # engine P is alive; X (the grandchild's parent) has exited, so G is
+            # reparented with pgid/sid of its own second setsid -- the exact leak
+            # case collect_tree/session_pids cannot see.
+            self.assertTrue(self._alive(p_proc.pid))
+            time.sleep(0.5)
+            r = sp.run(["bash", "-c", runner, "purge", str(p_proc.pid), str(p1), rt1], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("PURGED", r.stdout)
+            try:
+                p_proc.wait(timeout=10)  # reap P so kill -0 stops answering after death
+            except Exception:
+                pass
+            dl = time.monotonic() + 8
+            while time.monotonic() < dl and (self._alive(g_pid) or self._alive(p_proc.pid)):
+                time.sleep(0.1)
+
+            def _gone(pid: int) -> bool:
+                # dead OR unreaped zombie both count as purged
+                try:
+                    st = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                    return st[st.rfind(")") + 2 :].split()[0] == "Z" or not self._alive(pid)
+                except (OSError, IndexError, ValueError):
+                    return True
+
+            self.assertTrue(_gone(g_pid), "second-setsid reparented grandchild must be purged by the --port scan")
+            self.assertTrue(_gone(p_proc.pid), "the dead engine itself must be purged too")
+            self.assertTrue(self._alive(h.pid), "the healthy side (different port/runtime) must NOT be touched")
+
+    def test_r3_killpg_victim_sharing_preserved_pgid_signal_single_pid(self):
+        import subprocess as sp
+        import time
+
+        import llama_server_hook
+
+        body = llama_server_hook._REMOTE_DIRECT_CUTOVER_BODY
+        seg = (
+            "import json, os, pathlib, re, signal, sys, time, urllib.error, urllib.request\n"
+            "def proc_stat_info(" + body.split("def proc_stat_info(", 1)[1].split("\ndef build_shell_exec_cmd(", 1)[0]
+        )
+        runner = seg + '\nretire_legacy_llama_swap("", int(sys.argv[1]))\nprint("RETIRE_DONE")\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            # W = preserved server wrapper (session leader via start_new_session).
+            # P = setsid'd engine child (preserved via the ppid walk). X = P's
+            # short-lived child spawning V inside P's pgid, then dying; V reparents
+            # out of the tree but keeps pgid P.
+            pathlib.Path(tmp, "x.sh").write_text(
+                "#!/bin/bash\n"
+                f"bash -c 'exec -a basalt sleep 600' &\n"
+                f"echo $! > {tmp + '/v.pid'!r}\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            pathlib.Path(tmp, "p.sh").write_text(
+                "#!/bin/bash\n"
+                f"bash {tmp}/x.sh &\n"
+                "wait\n"
+                "sleep 600\n",
+                encoding="utf-8",
+            )
+            pathlib.Path(tmp, "w.sh").write_text(
+                "#!/bin/bash\n"
+                f"setsid /bin/bash {tmp}/p.sh &\n"
+                f"echo $! > {tmp + '/p.pid'!r}\n"
+                "sleep 600\n",
+                encoding="utf-8",
+            )
+            w = sp.Popen(["/bin/bash", os.path.join(tmp, "w.sh")], start_new_session=True)
+            self.addCleanup(lambda: w.kill() if w.poll() is None else None)
+            p_pid = 0
+            v_pid = 0
+            dl = time.monotonic() + 10
+            while time.monotonic() < dl:
+                if os.path.isfile(os.path.join(tmp, "p.pid")) and os.path.isfile(os.path.join(tmp, "v.pid")):
+                    p_pid = int(pathlib.Path(tmp, "p.pid").read_text(encoding="utf-8").strip())
+                    v_pid = int(pathlib.Path(tmp, "v.pid").read_text(encoding="utf-8").strip())
+                    if p_pid > 1 and v_pid > 1:
+                        break
+                time.sleep(0.05)
+            self.assertGreater(p_pid, 1)
+            self.assertGreater(v_pid, 1)
+            # wait until X died and V reparented (ppid changed) so V is a genuine
+            # orphan victim whose ppid chain no longer reaches W
+            def _ppid_of(pid: int) -> int:
+                try:
+                    st = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                    return int(st[st.rfind(")") + 2 :].split()[1])
+                except (OSError, ValueError, IndexError):
+                    return -1
+
+            v_ppid0 = _ppid_of(v_pid)
+            dl = time.monotonic() + 10
+            while time.monotonic() < dl and _ppid_of(v_pid) == v_ppid0:
+                time.sleep(0.05)
+            self.assertTrue(self._alive(v_pid))
+            # V shares pgid P (the LIVE preserved setsid engine). Old code killpg'd P's
+            # group and took the serving engine down; new code must single-PID signal V.
+            r = sp.run(
+                [sys.executable, "-c", runner, str(w.pid)],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                env={k: v for k, v in os.environ.items() if k != "KESTREL_SKIP_PROC_RETIRE"},
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("RETIRE_DONE", r.stdout)
+            dl = time.monotonic() + 8
+            while time.monotonic() < dl and self._alive(v_pid):
+                time.sleep(0.1)
+            self.assertFalse(self._alive(v_pid), "the legacy-pattern victim must still be retired")
+            self.assertTrue(self._alive(p_pid), "killpg must NOT take down the live preserved setsid engine sharing the victim's pgid")
+            self.assertTrue(self._alive(w.pid), "the preserved wrapper must survive")
+
+            # Nuke the WHOLE fixture trees: w/P each own a `sleep 600` child that
+            # would otherwise survive as an orphan holding the test process's
+            # stdio pipes open (stalling any consumer of this test's output).
+            # Two-phase: walk the full descendant tree FIRST (while w is still
+            # alive and P is still linked under it), then kill everything --
+            # killing a parent first lets init reap it instantly and its
+            # children get orphaned before they can ever be discovered.
+            def _nuke(pid: int) -> None:
+                stack, seen = [pid], set()
+                while stack:
+                    cur = stack.pop()
+                    if cur in seen:
+                        continue
+                    seen.add(cur)
+                    for entry in os.listdir("/proc"):
+                        if not entry.isdigit():
+                            continue
+                        try:
+                            st = pathlib.Path(f"/proc/{entry}/stat").read_text(encoding="utf-8")
+                            if int(st[st.rfind(")") + 2 :].split()[1]) == cur:
+                                stack.append(int(entry))
+                        except (OSError, ValueError, IndexError):
+                            continue
+                for cur in seen:
+                    try:
+                        os.kill(cur, 9)
+                    except OSError:
+                        pass
+
+            for pid in (w.pid, p_pid, v_pid):
+                _nuke(pid)
+
+    def test_r3_wait_health_detects_dead_engine_pid_fast(self):
+        import socket
+        import subprocess as sp
+        import threading
+        import time
+
+        mod = self._load_bootstrap_mod()
+        wrapper_path = os.path.join(tempfile.gettempdir(), f"dual_wrapper_r3_{os.getpid()}.sh")
+        pathlib.Path(wrapper_path).write_text(mod.DUAL_WRAPPER, encoding="utf-8")
+        self.addCleanup(lambda: pathlib.Path(wrapper_path).unlink(missing_ok=True))
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_d = pathlib.Path(tmp, "bin")
+            bin_d.mkdir(parents=True)
+            # m1 engine: writes its pid, then DIES (~2s) without ever serving health.
+            # It becomes an unreaped zombie: kill -0 alone would still answer 0.
+            pathlib.Path(tmp, "bin", "m1bin").write_text(
+                "#!/bin/bash\n"
+                'echo $$ > "$ENGINE_PID_DIR/m1.pid"\n'
+                "sleep 2\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(tmp + "/bin/m1bin", 0o755)
+            pathlib.Path(tmp, "bin", "m2bin").write_text("#!/bin/bash\nsleep 60\n", encoding="utf-8")
+            os.chmod(tmp + "/bin/m2bin", 0o755)
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                m1_port = int(s.getsockname()[1])
+            env = dict(
+                os.environ,
+                DUAL_M1_BIN=os.path.join(tmp, "bin/m1bin"),
+                DUAL_M2_BIN=os.path.join(tmp, "bin/m2bin"),
+                DUAL_LOG_DIR=os.path.join(tmp, "logs"),
+                DUAL_CONV_DIR=os.path.join(tmp, "conv"),
+                DUAL_HEALTH_TIMEOUT_M1="60",
+                DUAL_HEALTH_TIMEOUT_M2="60",
+                DUAL_HEALTH_POLL_SEC="1",
+                ENGINE_PID_DIR=os.path.join(tmp, "pids"),
+            )
+            os.makedirs(env["ENGINE_PID_DIR"], exist_ok=True)
+            t0 = time.monotonic()
+            proc = sp.Popen(["bash", wrapper_path, str(m1_port)], env=env, stdout=sp.PIPE, stderr=sp.STDOUT, text=True)
+            self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+            rc = proc.wait(timeout=40)
+            joined = (proc.stdout.read() if proc.stdout else "")
+            elapsed = time.monotonic() - t0
+            self.assertEqual(rc, 1)
+            self.assertIn("DUAL_HEALTH_PROCESS_DEAD model1", joined, "dead engine must abort the health wait early")
+            self.assertIn("DUAL_SHUTDOWN_DONE rc=1", joined)
+            self.assertLess(elapsed, 30, f"must not burn the full 60s timeout; elapsed={elapsed:.1f}s")
+            m1_pid = int(pathlib.Path(env["ENGINE_PID_DIR"], "m1.pid").read_text(encoding="utf-8").strip())
+            time.sleep(0.3)
+            self.assertFalse(self._alive(m1_pid))
+
+    # ---------------- R4: compat spill file 0600 + unconditional unlink ----------------
+
+    def test_r4_compat_file_0600_and_unlinked_on_popen_failure(self):
+        import types
+
+        import hot_swap
+
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "state", "pro-slot-01"), exist_ok=True)
+            hook = os.path.join(tmp, "hook.py")
+            pathlib.Path(hook).write_text("", encoding="utf-8")
+            plan = types.SimpleNamespace(
+                ka_dir=tmp,
+                slot="pro-slot-01",
+                runtime="runtimes/rt-r4",
+                account="primary_pro",
+                tier="Pro",
+                spec_id="l4",
+                spec_label="L4",
+                log_file=os.path.join(tmp, "slot.log"),
+                swap_session_id="swap-pro-slot-01",
+                compat_profiles={"big": {"desc": "F" * 130000}},
+                force=False,
+                prev_profile_id="keepalive-only",
+                target_profile_id="fat",
+            )
+            compat_p = os.path.join(tmp, "state", "pro-slot-01", "compat-profiles.json")
+            observed: dict = {}
+
+            def _fake_popen(cmd, **kw):
+                observed["mode"] = oct(os.stat(compat_p).st_mode & 0o777)
+                observed["size"] = os.path.getsize(compat_p)
+                raise FileNotFoundError(2, "No such file or directory")
+
+            with mock.patch.object(hot_swap.subprocess, "Popen", _fake_popen):
+                with self.assertRaises(FileNotFoundError):
+                    hot_swap._invoke_hook_phase(plan, hook, "fat", {}, "cutover", 18090)
+            self.assertEqual(observed.get("mode"), "0o600", "compat file must be 0600 from creation (no 0644 window)")
+            self.assertGreater(observed.get("size", 0), 120000)
+            self.assertFalse(os.path.exists(compat_p), "Popen failure must still unlink the secret-carrying spill file")
+
+    # ---------------- R5: tunnel-loading-since cleared at every tunnel-fails reset ----------------
+
+    def test_r5_tunnel_loading_since_cleared_at_every_reset_point(self):
+        import subprocess as sp
+
+        # (a) tg_bot /down transient sweep
+        with tempfile.TemporaryDirectory() as tmp:
+            st = pathlib.Path(tmp, "state", "pro-slot-01")
+            st.mkdir(parents=True)
+            (st / "tunnel-fails").write_text("1\n", encoding="utf-8")
+            (st / "tunnel-loading-since").write_text("123\n", encoding="utf-8")
+            with mock.patch.object(tg_bot, "KA_DIR", tmp):
+                tg_bot._clear_slot_transient_state("pro-slot-01")
+            self.assertFalse((st / "tunnel-fails").exists())
+            self.assertFalse((st / "tunnel-loading-since").exists(), "tg_bot slot reset must clear tunnel-loading-since too")
+
+        # (b) hot_swap cutover commit
+        import hot_swap
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for sub in ("scripts", "accounts/primary_pro/.config/colab-cli", "want", "bound", "state/tasks", "state/pro-slot-01"):
+                os.makedirs(os.path.join(tmp, sub), exist_ok=True)
+            pathlib.Path(tmp, "accounts/primary_pro/.config/colab-cli/token.json").write_text('{"access_token":"x"}', encoding="utf-8")
+            pathlib.Path(tmp, "want/pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmp, "bound/pro-slot-01").write_text("runtimes/rt-r5-1\n", encoding="utf-8")
+            pathlib.Path(tmp, "state/tasks/pro-slot-01.json").write_text(
+                json.dumps(
+                    {
+                        "slot": "pro-slot-01",
+                        "account": "primary_pro",
+                        "spec_id": "l4",
+                        "spec_label": "L4",
+                        "deploy_mode": "keepalive_only",
+                        "local_port": 0,
+                        "status": "online",
+                        "profile_id": "keepalive-only",
+                        "runtime_name": "runtimes/rt-r5-1",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            hook = os.path.join(tmp, "scripts", "noop_hook.py")
+            pathlib.Path(hook).write_text("KESTREL_SUPPORTS_DEPLOY_PHASES = 1\n", encoding="utf-8")
+            ex = json.loads(pathlib.Path(_REPO_ROOT, "profiles.example.json").read_text(encoding="utf-8"))
+            free_port = self._free_port()
+            pathlib.Path(tmp, "profiles.json").write_text(
+                json.dumps(
+                    {
+                        "default": "keepalive-only",
+                        "default_account": "primary_pro",
+                        "default_spec": "l4",
+                        "port_pool": [free_port],
+                        "accounts": {"primary_pro": {"tier": "Pro", "slot_prefix": "pro-slot", "slot": "pro-slot-01", "quota_project": "proj-r5"}},
+                        "hardware_catalog": ex["hardware_catalog"],
+                        "profiles": {
+                            "keepalive-only": {"name": "KA", "gpu": "L4", "deploy_script": ""},
+                            "r5-target": {
+                                "name": "R5 Target",
+                                "gpu": "L4",
+                                "deploy_script": "scripts/noop_hook.py",
+                                "compatible_specs": ["l4"],
+                                "skip_local_health_check": True,
+                                "llama_server": {"model_id": "r5", "cmd": "true", "min_free_gb": 0},
+                            },
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (pathlib.Path(tmp, "state/pro-slot-01/tunnel-fails")).write_text("1\n", encoding="utf-8")
+            (pathlib.Path(tmp, "state/pro-slot-01/tunnel-loading-since")).write_text("123\n", encoding="utf-8")
+            rc = hot_swap.main(["--slot", "pro-slot-01", "--profile", "r5-target", "--ka-dir", tmp])
+            self.assertEqual(rc, 0)
+            self.assertFalse(os.path.exists(os.path.join(tmp, "state/pro-slot-01/tunnel-fails")))
+            self.assertFalse(
+                os.path.exists(os.path.join(tmp, "state/pro-slot-01/tunnel-loading-since")),
+                "cutover commit must clear tunnel-loading-since together with tunnel-fails",
+            )
+
+        # (c) keepalive mark_dead + protective-stop cleanup
+        ka_source = pathlib.Path(self._KEEPALIVE_SH).read_text(encoding="utf-8")
+        mark_dead_fns = "mark_dead(){" + ka_source.split("mark_dead(){", 1)[1].split("\ncu_balance(){", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            st = pathlib.Path(tmp, "state", "pro-slot-01")
+            st.mkdir(parents=True)
+            os.makedirs(os.path.join(tmp, "state", "tasks"), exist_ok=True)
+            os.makedirs(os.path.join(tmp, "dead"), exist_ok=True)
+            for name in ("tunnel-fails", "tunnel-loading-since", "tunnel-heal.cooldown"):
+                (st / name).write_text("1\n", encoding="utf-8")
+            pathlib.Path(tmp, "state/tasks/pro-slot-01.json").write_text(
+                json.dumps({"slot": "pro-slot-01", "account": "primary_pro", "status": "online"}), encoding="utf-8"
+            )
+            script = (
+                mark_dead_fns
+                + '\nlog(){ :; }\nnotify_tg(){ :; }\n'
+                + 'KA="$1"; M=pro-slot-01; M_STATE="$KA/state/$M"; M_DEAD="$KA/dead/$M"; '
+                + 'M_EXEC_ALERT="$M_STATE/exec-alert"; M_EXEC_FAILS="$M_STATE/exec-fails"; '
+                + 'mark_dead ""\necho MDEAD\n'
+            )
+            r = sp.run(["bash", "-c", script, "md", tmp], capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("MDEAD", r.stdout)
+            self.assertFalse((st / "tunnel-fails").exists())
+            self.assertFalse((st / "tunnel-loading-since").exists(), "mark_dead must clear tunnel-loading-since")
+            self.assertTrue((pathlib.Path(tmp, "dead", "pro-slot-01")).exists())
+
+        # (d) keepalive protective-stop PY cleanup list
+        with tempfile.TemporaryDirectory() as tmp:
+            os.makedirs(os.path.join(tmp, "bin"), exist_ok=True)
+            pathlib.Path(tmp, "bin", "colab_mcp.py").write_text(
+                "import json, sys\n"
+                "tool = sys.argv[2] if len(sys.argv) > 2 else ''\n"
+                "if tool == 'list_runtimes': print(json.dumps({'runtimes':[{'name': 'runtimes/rt-r5-2'}]})); sys.exit(0)\n"
+                "print('{}'); sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            for d in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01", "accounts/primary_pro/.config/colab-cli"):
+                os.makedirs(os.path.join(tmp, d), exist_ok=True)
+            pathlib.Path(tmp, "accounts/primary_pro/.config/colab-cli/token.json").write_text('{"access_token":"x"}', encoding="utf-8")
+            pathlib.Path(tmp, "profiles.json").write_text(
+                json.dumps(
+                    {
+                        "default": "p-direct",
+                        "default_account": "primary_pro",
+                        "accounts": {"primary_pro": {"tier": "Pro", "slot_prefix": "pro-slot", "slot": "pro-slot-01", "quota_project": "proj"}},
+                        "profiles": {"p-direct": {"name": "Direct", "gpu": "L4"}},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pathlib.Path(tmp, "want", "pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmp, "bound", "pro-slot-01").write_text("runtimes/rt-r5-2\n", encoding="utf-8")
+            pathlib.Path(tmp, "state", "pro-slot-01", "stop-pending").write_text("", encoding="utf-8")
+            (pathlib.Path(tmp, "state/pro-slot-01/tunnel-fails")).write_text("1\n", encoding="utf-8")
+            (pathlib.Path(tmp, "state/pro-slot-01/tunnel-loading-since")).write_text("123\n", encoding="utf-8")
+            env = dict(
+                os.environ,
+                KESTREL_HOME=tmp,
+                KA_DIR=tmp,
+                KA_LOG=os.path.join(tmp, "ka.log"),
+                KA_STOP_CMD=":",
+            )
+            res = sp.run(["bash", self._KEEPALIVE_SH, "--once"], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            log_txt = pathlib.Path(tmp, "ka.log").read_text(encoding="utf-8")
+            self.assertIn("stop ok; want+bound+task cleared", log_txt)
+            self.assertFalse(os.path.isfile(os.path.join(tmp, "state/pro-slot-01/tunnel-fails")))
+            self.assertFalse(
+                os.path.isfile(os.path.join(tmp, "state/pro-slot-01/tunnel-loading-since")),
+                "protective stop must clear tunnel-loading-since together with tunnel-fails",
+            )
+
+        # (e) snipe.sh reset points clear tunnel-loading-since next to tunnel-fails
+        snipe_source = pathlib.Path(os.path.join(_REPO_ROOT, "scripts", "snipe.sh")).read_text(encoding="utf-8")
+        tf_lines = [ln for ln in snipe_source.splitlines() if "rm -f" in ln and "tunnel-fails" in ln]
+        self.assertGreaterEqual(len(tf_lines), 3, "snipe.sh must keep its three tunnel-fails reset points")
+        for ln in tf_lines:
+            self.assertIn("tunnel-loading-since", ln, f"snipe.sh tunnel-fails reset must clear tunnel-loading-since too: {ln.strip()}")
+
+    # ---------------- S2: watchdog loading-state variants ----------------
+
+    def test_s2_watchdog_loading_variants_primary_000_and_loaded_false(self):
+        import http.server
+        import subprocess as sp
+        import threading
+        import time
+
+        state = {"main": (200, b'{"loaded": true}')}
+
+        class _Main(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                return
+
+            def do_GET(self):
+                code, body = state["main"]
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        class _Extra(_Main):
+            def do_GET(self):
+                code, body = 200, b'{"loaded": true}'
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv_main = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Main)
+        srv_extra = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Extra)
+        for s in (srv_main, srv_extra):
+            threading.Thread(target=s.serve_forever, daemon=True).start()
+            self.addCleanup(s.server_close)
+            self.addCleanup(s.shutdown)
+        p_main = int(srv_main.server_address[1])
+        p_extra = int(srv_extra.server_address[1])
+        p_dead = self._free_port()  # nothing ever binds this one -> curl 000 / refused
+
+        ka_source = pathlib.Path(self._KEEPALIVE_SH).read_text(encoding="utf-8")
+        watchdog_fns = "resolve_slot_tunnel_target(){" + ka_source.split("resolve_slot_tunnel_target(){", 1)[1].split("\nprobe_exec(){", 1)[0]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = pathlib.Path(tmp, "state", "pro-slot-01")
+            state_dir.mkdir(parents=True)
+            pathlib.Path(tmp, "state", "tasks").mkdir()
+
+            def _write_task(extra_port: int) -> None:
+                pathlib.Path(tmp, "state/tasks/pro-slot-01.json").write_text(
+                    json.dumps(
+                        {
+                            "slot": "pro-slot-01",
+                            "account": "primary_pro",
+                            "profile_id": "slot-probe",
+                            "status": "online",
+                            "deploy_mode": "deploy",
+                            "local_port": p_main,
+                            "extra_local_ports": [extra_port],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+            _write_task(p_dead)
+            pathlib.Path(tmp, "profiles.json").write_text(
+                json.dumps({"profiles": {"slot-probe": {"llama_server": {"check_endpoint": "/health"}}}}), encoding="utf-8"
+            )
+            fails = state_dir / "tunnel-fails"
+            loading = state_dir / "tunnel-loading-since"
+
+            def run_watchdog(env_extra: dict | None = None) -> str:
+                script = (
+                    watchdog_fns
+                    + '\n_slot_swap_active(){ return 1; }\n_clear_stale_swap_markers(){ :; }\nlog(){ :; }\ntrigger_slot_tunnel_self_heal(){ echo heal; }\n'
+                    + 'KA="$1"; M=pro-slot-01; M_STATE="$KA/state/$M"; check_slot_tunnel_watchdog\n'
+                )
+                r = sp.run(
+                    ["bash", "-c", script, "watchdog", tmp],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    env=dict(os.environ, **(env_extra or {})),
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return r.stdout.strip()
+
+            # Case 1: primary 503 + secondary unbound (000, nothing listening) -> grace, no strike.
+            fails.write_text("1\n", encoding="utf-8")
+            state["main"] = (503, b"")
+            _write_task(p_dead)
+            self.assertEqual(run_watchdog(), "")
+            self.assertTrue(fails.exists(), "loading grace must not clear tunnel-fails")
+            self.assertEqual(fails.read_text(encoding="utf-8").strip(), "1")
+            self.assertTrue(loading.exists(), "primary-loading + unbound secondary must open the grace window")
+
+            # Case 2: primary 200 {"loaded": false} + secondary healthy -> loading,
+            # tunnel-fails untouched (never cleared on a loaded:false 200).
+            loading.unlink(missing_ok=True)
+            fails.write_text("2\n", encoding="utf-8")
+            state["main"] = (200, b'{"loaded": false}')
+            _write_task(p_extra)
+            self.assertEqual(run_watchdog(), "")
+            self.assertEqual(fails.read_text(encoding="utf-8").strip(), "2", "loaded:false must not reset the failure counter")
+            self.assertTrue(loading.exists())
+
+            # Case 3: loaded:false stuck past the grace -> strike + heal. The
+            # expired strike KEEPS the stamp (S2-R1) so the next still-loading
+            # probe keeps advancing the counter; the stubbed heal does not
+            # clear it (the real self-heal does).
+            stale_s2 = str(int(time.time()) - 4096)
+            loading.write_text(stale_s2 + "\n", encoding="utf-8")
+            out = run_watchdog({"KESTREL_TUNNEL_LOADING_GRACE_SEC": "600"})
+            self.assertEqual(out, "heal")
+            self.assertEqual(fails.read_text(encoding="utf-8").strip(), "3")
+            self.assertTrue(loading.exists())
+            self.assertEqual(loading.read_text(encoding="utf-8").strip(), stale_s2)
+
+            # Case 4: primary itself down (000) while secondary is healthy ->
+            # hard failure strikes immediately, no grace.
+            fails.write_text("1\n", encoding="utf-8")
+            srv_main.shutdown()
+            srv_main.server_close()
+            _write_task(p_extra)
+            out = run_watchdog()
+            self.assertEqual(out, "heal", "primary 000 must strike immediately (threshold reached)")
+            self.assertEqual(fails.read_text(encoding="utf-8").strip(), "2")
+
+    # ---------------- S1-R1/R2/R3 + S2-R1: second-round oracle regressions ----------------
+
+    def test_s1r1_shutdown_purges_second_setsid_grandchild_when_health_wait_dies(self):
+        # S1-R1: wait_health sees the supervised pid die mid-startup -> shutdown 1
+        # must purge the second-setsid grandchild detached from the dead engine
+        # (collect_tree/session_pids cannot see it: ppid reparents to 1, own
+        # pgid/sid) while tearing the healthy M1 side down by design.
+        import socket
+        import subprocess as sp
+        import time
+
+        mod = self._load_bootstrap_mod()
+        wrapper_path = os.path.join(tempfile.gettempdir(), f"dual_wrapper_s1r1_{os.getpid()}.sh")
+        pathlib.Path(wrapper_path).write_text(mod.DUAL_WRAPPER, encoding="utf-8")
+        self.addCleanup(lambda: pathlib.Path(wrapper_path).unlink(missing_ok=True))
+        with tempfile.TemporaryDirectory() as tmp:
+            bin_d = pathlib.Path(tmp, "bin")
+            bin_d.mkdir(parents=True)
+            pathlib.Path(tmp, "engine_srv.py").write_text(
+                "import http.server, sys\n"
+                "port = int(sys.argv[1])\n"
+                "class H(http.server.BaseHTTPRequestHandler):\n"
+                "    def log_message(self, *a): pass\n"
+                "    def do_GET(self):\n"
+                "        b = b'{\"loaded\": true}'\n"
+                "        self.send_response(200); self.send_header('Content-Length', str(len(b))); self.end_headers(); self.wfile.write(b)\n"
+                "http.server.ThreadingHTTPServer(('127.0.0.1', port), H).serve_forever()\n",
+                encoding="utf-8",
+            )
+            engine_py = os.path.join(tmp, "engine_srv.py")
+            # M1: healthy resident engine writing its pid.
+            pathlib.Path(bin_d, "m1bin").write_text(
+                "#!/bin/bash\n"
+                'PORT=""; prev=""\n'
+                'for a in "$@"; do if [ "$prev" = "--port" ]; then PORT="$a"; fi; prev="$a"; done\n'
+                'echo $$ > "$ENGINE_PID_DIR/m1.pid"\n'
+                f"exec python3 {engine_py!r} \"$PORT\"\n",
+                encoding="utf-8",
+            )
+            os.chmod(bin_d / "m1bin", 0o755)
+            # M2: parses --port from its argv, spawns a second-setsid grandchild
+            # whose argv carries --port + the runtime path, then exits at once.
+            pathlib.Path(bin_d, "m2bin").write_text(
+                "#!/bin/bash\n"
+                'PORT=""; prev=""\n'
+                'for a in "$@"; do if [ "$prev" = "--port" ]; then PORT="$a"; fi; prev="$a"; done\n'
+                "setsid python3 -c 'import time; time.sleep(300)' --port \"$PORT\" \"$0\" &\n"
+                'echo $! > "$GRANDPID_FILE"\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            os.chmod(bin_d / "m2bin", 0o755)
+            with socket.socket() as s:
+                s.bind(("127.0.0.1", 0))
+                m1_port = int(s.getsockname()[1])
+            os.makedirs(os.path.join(tmp, "pids"), exist_ok=True)
+            env = dict(
+                os.environ,
+                DUAL_M1_BIN=str(bin_d / "m1bin"),
+                DUAL_M2_BIN=str(bin_d / "m2bin"),
+                DUAL_LOG_DIR=os.path.join(tmp, "logs"),
+                DUAL_CONV_DIR=os.path.join(tmp, "conv"),
+                DUAL_HEALTH_TIMEOUT_M1="30",
+                DUAL_HEALTH_TIMEOUT_M2="30",
+                DUAL_HEALTH_POLL_SEC="1",
+                ENGINE_PID_DIR=os.path.join(tmp, "pids"),
+                GRANDPID_FILE=os.path.join(tmp, "g.pid"),
+            )
+            proc = sp.Popen(["bash", wrapper_path, str(m1_port)], env=env, stdout=sp.PIPE, stderr=sp.STDOUT, text=True)
+            self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+            rc = proc.wait(timeout=40)
+            joined = proc.stdout.read() if proc.stdout else ""
+            g_pid = 0
+            g_pidf = pathlib.Path(env["GRANDPID_FILE"])
+            if g_pidf.is_file():
+                try:
+                    g_pid = int(g_pidf.read_text(encoding="utf-8").strip())
+                except ValueError:
+                    g_pid = 0
+            if g_pid > 1:
+                self.addCleanup(lambda: os.kill(g_pid, 9) if self._alive(g_pid) else None)
+            self.assertEqual(rc, 1)
+            self.assertIn("DUAL_MODEL1_READY", joined)
+            self.assertIn("DUAL_HEALTH_PROCESS_DEAD model2", joined)
+            self.assertIn("DUAL_SHUTDOWN_DONE rc=1", joined)
+            self.assertGreater(g_pid, 1, "M2 must have spawned its second-setsid grandchild before dying")
+            m1_pid = int(pathlib.Path(env["ENGINE_PID_DIR"], "m1.pid").read_text(encoding="utf-8").strip())
+            time.sleep(0.3)
+
+            def _gone(pid: int) -> bool:
+                # dead OR unreaped zombie both count as purged
+                try:
+                    st = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                    return st[st.rfind(")") + 2 :].split()[0] == "Z" or not self._alive(pid)
+                except (OSError, IndexError, ValueError):
+                    return True
+
+            dl = time.monotonic() + 8
+            while time.monotonic() < dl and not _gone(g_pid):
+                time.sleep(0.1)
+            self.assertTrue(_gone(g_pid), "second-setsid grandchild must be purged by shutdown's side token scan")
+            self.assertTrue(_gone(m1_pid), "healthy M1 must be torn down by the rc=1 full stop")
+
+    def test_s1r2_purge_tree_expands_second_setsid_session_to_tokenless_workers(self):
+        # S1-R2: a second-setsid leader hit by the token scan must drag its whole
+        # pgrp/session along, so a tokenless worker (argv is bare `sleep 300`,
+        # no --port / no runtime path) dies with it; an unrelated process on a
+        # different port/runtime survives.
+        import subprocess as sp
+        import time
+
+        mod = self._load_bootstrap_mod()
+        wrapper = mod.DUAL_WRAPPER
+        marker = "collect_tree() {" if "collect_tree() {" in wrapper else "collect_tree(){"
+        fns = marker + wrapper.split(marker, 1)[1].split("\nshutdown() {", 1)[0]
+        runner = "set -u\n" + fns + '\npurge_tree "$1" "$2" "$3"\necho PURGED\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            p1, p2 = self._free_port(), self._free_port()
+            rt1 = "/content/basalt-runtime/bin/basalt"
+            g_pidf = os.path.join(tmp, "g.pid")
+            c_pidf = os.path.join(tmp, "c.pid")
+            # G: second-setsid leader carrying --port + runtime tokens; forks C
+            # (tokenless `sleep 300`, inherits G's pgid/sid), then idles.
+            pathlib.Path(tmp, "g.py").write_text(
+                "import os, sys, time\n"
+                "c_pidf = sys.argv[1]\n"
+                "pid = os.fork()\n"
+                "if pid == 0:\n"
+                "    os.execv('/bin/sleep', ['sleep', '300'])\n"
+                "open(c_pidf, 'w').write(str(pid))\n"
+                "time.sleep(300)\n",
+                encoding="utf-8",
+            )
+            # X spawns G with a SECOND setsid, then dies; P (the engine) exits
+            # too, reparenting G to pid 1.
+            pathlib.Path(tmp, "x.sh").write_text(
+                "#!/bin/bash\n"
+                f"setsid {sys.executable} {tmp}/g.py {c_pidf!r} {p1} {rt1} &\n"
+                f"echo $! > {g_pidf!r}\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            pathlib.Path(tmp, "p.sh").write_text(
+                "#!/bin/bash\n"
+                f"bash {tmp}/x.sh &\n"
+                "wait\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            # H: the healthy OTHER side (different port + runtime) -- must survive.
+            h = sp.Popen(
+                [sys.executable, "-c", "import time; time.sleep(300)", "--port", str(p2), "/content/basalt-v090-runtime/bin/basalt"],
+                start_new_session=True,
+            )
+            self.addCleanup(lambda: h.kill() if h.poll() is None else None)
+            p_proc = sp.Popen(["/bin/bash", os.path.join(tmp, "p.sh")], start_new_session=True)
+            self.addCleanup(lambda: p_proc.kill() if p_proc.poll() is None else None)
+            g_pid = c_pid = 0
+            dl = time.monotonic() + 10
+            while time.monotonic() < dl:
+                if os.path.isfile(g_pidf) and os.path.isfile(c_pidf):
+                    g_pid = int(pathlib.Path(g_pidf).read_text(encoding="utf-8").strip())
+                    c_pid = int(pathlib.Path(c_pidf).read_text(encoding="utf-8").strip())
+                    if g_pid > 1 and c_pid > 1:
+                        break
+                time.sleep(0.05)
+            self.assertGreater(g_pid, 1, "second-setsid leader never spawned")
+            self.assertGreater(c_pid, 1, "tokenless worker never spawned")
+            p_proc.wait(timeout=10)  # engine parent exits -> G reparents to pid 1
+            self.assertTrue(self._alive(g_pid))
+            self.assertTrue(self._alive(c_pid))
+            time.sleep(0.3)
+            r = sp.run(["bash", "-c", runner, "purge", str(p_proc.pid), str(p1), rt1], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("PURGED", r.stdout)
+            dl = time.monotonic() + 8
+            while time.monotonic() < dl and (self._alive(g_pid) or self._alive(c_pid)):
+                time.sleep(0.1)
+
+            def _running(pid: int) -> bool:
+                # alive AND not an unreaped zombie (kill -0 answers 0 for zombies)
+                if not self._alive(pid):
+                    return False
+                try:
+                    st = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                    return st[st.rfind(")") + 2 :].split()[0] != "Z"
+                except (OSError, IndexError, ValueError):
+                    return True
+
+            self.assertFalse(self._alive(g_pid), "token-hit leader must be purged")
+            self.assertFalse(self._alive(c_pid), "tokenless worker in the leader's session must be purged with it")
+            self.assertTrue(_running(h.pid), "unrelated different-port/runtime process must survive")
+
+    def test_s1r3_shared_bin_path_purge_skips_other_side_port(self):
+        # S1-R3: both sides pointing at ONE binary path -- purging the dead side
+        # must skip the healthy side's process even though its argv carries the
+        # shared runtime path, because it holds a different --port.
+        import subprocess as sp
+        import time
+
+        mod = self._load_bootstrap_mod()
+        wrapper = mod.DUAL_WRAPPER
+        marker = "collect_tree() {" if "collect_tree() {" in wrapper else "collect_tree(){"
+        fns = marker + wrapper.split(marker, 1)[1].split("\nshutdown() {", 1)[0]
+        runner = "set -u\n" + fns + '\npurge_tree "$1" "$2" "$3"\necho PURGED\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            p1, p2 = self._free_port(), self._free_port()
+            rt = os.path.join(tmp, "shared-basalt")  # ONE path for BOTH sides
+            pathlib.Path(rt).write_text("#!/bin/bash\nsleep 600 &\nwait\n", encoding="utf-8")
+            os.chmod(rt, 0o755)
+            g_pidf = os.path.join(tmp, "g.pid")
+            # P: the dead engine; it spawned G (second setsid) with the shared
+            # path and its own port, then exits.
+            pathlib.Path(tmp, "p.sh").write_text(
+                "#!/bin/bash\n"
+                f"setsid {rt} serve model --host 127.0.0.1 --port {p1} &\n"
+                f"echo $! > {g_pidf!r}\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            # H: the healthy side, SAME binary path, different port -- survives.
+            h = sp.Popen([rt, "serve", "model", "--host", "127.0.0.1", "--port", str(p2)], start_new_session=True)
+            self.addCleanup(lambda: os.killpg(h.pid, 9) if self._alive(h.pid) else None)
+            p_proc = sp.Popen(["/bin/bash", os.path.join(tmp, "p.sh")], start_new_session=True)
+            self.addCleanup(lambda: p_proc.kill() if p_proc.poll() is None else None)
+            g_pid = 0
+            dl = time.monotonic() + 10
+            while time.monotonic() < dl:
+                if os.path.isfile(g_pidf):
+                    g_pid = int(pathlib.Path(g_pidf).read_text(encoding="utf-8").strip())
+                    if g_pid > 1:
+                        break
+                time.sleep(0.05)
+            self.assertGreater(g_pid, 1, "second-setsid grandchild never spawned")
+            p_proc.wait(timeout=10)
+            time.sleep(0.3)
+            r = sp.run(["bash", "-c", runner, "purge", str(p_proc.pid), str(p1), rt], capture_output=True, text=True, timeout=30)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("PURGED", r.stdout)
+            dl = time.monotonic() + 8
+            while time.monotonic() < dl and self._alive(g_pid):
+                time.sleep(0.1)
+
+            def _gone(pid: int) -> bool:
+                try:
+                    st = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+                    return st[st.rfind(")") + 2 :].split()[0] == "Z" or not self._alive(pid)
+                except (OSError, IndexError, ValueError):
+                    return True
+
+            self.assertTrue(_gone(g_pid), "dead side's second-setsid grandchild must be purged")
+            self.assertTrue(self._alive(h.pid) and not _gone(h.pid), "healthy side sharing the same binary path on a different port must NOT be killed")
+
+    def test_s2r1_grace_expiry_keeps_stamp_and_strikes_every_probe(self):
+        # S2-R1: a grace-expired loading strike must KEEP tunnel-loading-since,
+        # so the next still-loading probe keeps advancing the counter (reaching
+        # the threshold -> heal) instead of re-arming a fresh grace window.
+        import http.server
+        import subprocess as sp
+        import threading
+        import time
+
+        state = {"main": (503, b"")}
+
+        class _Main(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                return
+
+            def do_GET(self):
+                code, body = state["main"]
+                self.send_response(code)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Main)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        p_main = int(srv.server_address[1])
+
+        ka_source = pathlib.Path(self._KEEPALIVE_SH).read_text(encoding="utf-8")
+        watchdog_fns = "resolve_slot_tunnel_target(){" + ka_source.split("resolve_slot_tunnel_target(){", 1)[1].split("\nprobe_exec(){", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = pathlib.Path(tmp, "state", "pro-slot-01")
+            state_dir.mkdir(parents=True)
+            pathlib.Path(tmp, "state", "tasks").mkdir()
+            pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(
+                json.dumps(
+                    {
+                        "slot": "pro-slot-01",
+                        "account": "primary_pro",
+                        "profile_id": "slot-probe",
+                        "status": "online",
+                        "deploy_mode": "deploy",
+                        "local_port": p_main,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            pathlib.Path(tmp, "profiles.json").write_text(
+                json.dumps({"profiles": {"slot-probe": {"llama_server": {"check_endpoint": "/health"}}}}), encoding="utf-8"
+            )
+            fails = state_dir / "tunnel-fails"
+            loading = state_dir / "tunnel-loading-since"
+
+            def run_watchdog() -> str:
+                script = (
+                    watchdog_fns
+                    + '\n_slot_swap_active(){ return 1; }\n_clear_stale_swap_markers(){ :; }\nlog(){ :; }\ntrigger_slot_tunnel_self_heal(){ echo heal; }\n'
+                    + 'KA="$1"; M=pro-slot-01; M_STATE="$KA/state/$M"; check_slot_tunnel_watchdog\n'
+                )
+                r = sp.run(
+                    ["bash", "-c", script, "watchdog", tmp],
+                    capture_output=True,
+                    text=True,
+                    timeout=20,
+                    env=dict(os.environ, KESTREL_TUNNEL_LOADING_GRACE_SEC="600"),
+                )
+                self.assertEqual(r.returncode, 0, r.stderr)
+                return r.stdout.strip()
+
+            # Probe 1: stuck 503 opens the grace window; no strike yet.
+            self.assertEqual(run_watchdog(), "")
+            self.assertTrue(loading.exists())
+            self.assertFalse(fails.exists())
+
+            # Probe 2: stamp aged past the 600s grace -> strike 1/2, stamp KEPT.
+            stale = int(time.time()) - 601
+            loading.write_text(str(stale) + "\n", encoding="utf-8")
+            self.assertEqual(run_watchdog(), "")
+            self.assertEqual(fails.read_text(encoding="utf-8").strip(), "1")
+            self.assertTrue(loading.exists(), "grace-expired strike must keep the stamp (no grace re-arm)")
+            self.assertEqual(
+                loading.read_text(encoding="utf-8").strip(),
+                str(stale),
+                "grace-expired strike must keep the stamp (no grace re-arm)",
+            )
+
+            # Probe 3: next beat, still loading -> strike 2/2 -> heal.
+            self.assertEqual(run_watchdog(), "heal")
+            self.assertEqual(fails.read_text(encoding="utf-8").strip(), "2")
+            self.assertEqual(loading.read_text(encoding="utf-8").strip(), str(stale))
+
+            # Contrast: a healthy 200 clears both files without healing.
+            fails.unlink()
+            loading.write_text(str(stale) + "\n", encoding="utf-8")
+            state["main"] = (200, b'{"loaded": true}')
+            self.assertEqual(run_watchdog(), "")
+            self.assertFalse(fails.exists())
+            self.assertFalse(loading.exists())
 
 
 if __name__ == "__main__":

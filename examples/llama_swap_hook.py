@@ -2331,6 +2331,15 @@ def resolve_account_credentials(account: str, profiles_path: str | None = None) 
 
 def _load_env_json_dict(env_key: str) -> dict | None:
     raw = os.environ.get(env_key, "").strip()
+    if not raw and env_key.endswith("_JSON"):
+        # hot_swap overflows oversized JSON env payloads to a slot-local 0600 file
+        # (single env strings are capped at 128 KiB / MAX_ARG_STRLEN).
+        file_path = os.environ.get(env_key[: -len("_JSON")] + "_FILE", "").strip()
+        if file_path:
+            try:
+                raw = pathlib.Path(file_path).read_text(encoding="utf-8").strip()
+            except OSError:
+                return None
     if not raw:
         return None
     parsed = json.loads(raw)

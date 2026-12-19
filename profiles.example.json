@@ -183,6 +183,31 @@
           }
         ]
       }
+    },
+    "qwen4-g4-basalt-dual": {
+      "name": "Qwen4-35B Dual Basalt (G4)",
+      "short_name": "Qwen4-Dual",
+      "gpu": "G4",
+      "shape": "SHAPE_STANDARD",
+      "local_port": 18090,
+      "extra_local_ports": [18091],
+      "deploy_script": "examples/llama_server_hook.py",
+      "compatible_specs": ["g4"],
+      "desc": "Dual-model G4: M1 coding+vision on :18080 (tunnel :18090) plus M2 Chinese RP on :18081 (tunnel :18091); deferred health, dual-port watchdog, single-side engine restart",
+      "llama_server": {
+        "model_id": "qwen4-35b-a3b-basalt-pi",
+        "work_dir": "/content/kestrel-direct",
+        "listen_port": 18080,
+        "extra_listen_ports": [18081],
+        "legacy_swap_dir": "/content/kestrel-swap",
+        "check_endpoint": "/health",
+        "min_free_gb": 0,
+        "startup_timeout_sec": 240,
+        "prepull_timeout_sec": 3600,
+        "deferred_health": true,
+        "prepull_cmd": "set -eu; mkdir -p /content/basalt-runtime; curl -fsSL --retry 3 'https://raw.githubusercontent.com/example-org/kestrel/main/scripts/bootstrap_qwen4_g4_basalt_dual.py' -o /content/basalt-runtime/bootstrap_qwen4_g4_basalt_dual.py; python3 /content/basalt-runtime/bootstrap_qwen4_g4_basalt_dual.py",
+        "cmd": "/content/basalt-runtime/run_dual_basalt.sh ${PORT}"
+      }
     }
   }
 }

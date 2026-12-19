@@ -1254,7 +1254,7 @@ arm_slot_keepalive() {
     "$KA/state/$SLOT/identity-alert" \
     "$KA/state/$SLOT/unknown-alert"
   if [ "$REBOUND_SAME_RUNTIME" -eq 0 ]; then
-    rm -f "$KA/state/$SLOT/tunnel-fails"
+    rm -f "$KA/state/$SLOT/tunnel-fails" "$KA/state/$SLOT/tunnel-loading-since"
   fi
   if [ -f "$KA/state/$SLOT/mcp_session" ]; then
     _cur_sess=$(tr -d '[:space:]' < "$KA/state/$SLOT/mcp_session" 2>/dev/null || true)
@@ -1768,7 +1768,7 @@ done
 log "keepalive armed: bound/${SLOT}=${RUNTIME_NAME}, want/${SLOT} created, dead/auth-stopped cleared"
 
 if [ "$DEPLOY_MODE" = "keepalive_only" ] || [ "$SUPPORTS_DEPLOY" = "0" ]; then
-  rm -f "$KA/state/$SLOT/tunnel-fails"
+  rm -f "$KA/state/$SLOT/tunnel-fails" "$KA/state/$SLOT/tunnel-loading-since"
   update_task_json "$SLOT" "online" "$RUNTIME_NAME"
   log "keepalive-only runtime ready (${SPEC_LABEL}); skipping model deploy"
   if [ "$REBOUND_SAME_RUNTIME" -eq 0 ]; then
@@ -1877,7 +1877,7 @@ if [ "$DEPLOY_RC" -eq 0 ] && [ "${LOCAL_PORT:-0}" -gt 0 ] 2>/dev/null && [ "${KE
 fi
 
 if [ "$DEPLOY_RC" -eq 0 ]; then
-  rm -f "$KA/state/$SLOT/tunnel-fails"
+  rm -f "$KA/state/$SLOT/tunnel-fails" "$KA/state/$SLOT/tunnel-loading-since"
   _DEPLOY_READY=0
   if [ -f "$KA/want/$SLOT" ]; then
     update_task_json "$SLOT" "online" "$RUNTIME_NAME"

@@ -271,7 +271,8 @@ def spawn_double_fork(argv, child_env, stdout_path="", stderr_path="", trunc_out
 
 
 def clear_stray_listen_port(port_num):
-    hex_port = f"{int(port_num):04X}"
+    port_list = [int(port_num)] if isinstance(port_num, int) else [int(p) for p in port_num]
+    hex_ports = {f"{p:04X}" for p in port_list}
     inodes = set()
     for net_p in ("/proc/net/tcp", "/proc/net/tcp6"):
         if not os.path.isfile(net_p):
@@ -282,7 +283,7 @@ def clear_stray_listen_port(port_num):
             continue
         for ln in lines:
             cols = ln.split()
-            if len(cols) >= 10 and cols[3] == "0A" and cols[1].upper().endswith(":" + hex_port) and cols[9] != "0":
+            if len(cols) >= 10 and cols[3] == "0A" and any(cols[1].upper().endswith(":" + hp) for hp in hex_ports) and cols[9] != "0":
                 inodes.add(f"socket:[{cols[9]}]")
     if not inodes or not os.path.isdir("/proc"):
         return
@@ -332,8 +333,39 @@ def _is_preserved_server_pid(pid, preserve_spid, preserve_pgid):
     try:
         pgid = os.getpgid(pid)
     except OSError:
-        return False
-    return pgid == preserve_spid or (preserve_pgid > 0 and pgid == preserve_pgid)
+        pgid = 0
+    if pgid and (pgid == preserve_spid or (preserve_pgid > 0 and pgid == preserve_pgid)):
+        return True
+    # Engines launched with setsid (e.g. the dual-Basalt wrapper) get a fresh pgid
+    # but remain descendants of the preserved server pid: walk the ppid ancestor
+    # chain upward so retire never SIGTERMs the live serving tree. Loop- and
+    # depth-bounded against cyclic/reused pids.
+    proc_root = os.environ.get("KESTREL_PROC_ROOT") or "/proc"
+    cur = pid
+    seen = {pid}
+    for _ in range(32):
+        ppid = _proc_ppid(proc_root, cur)
+        if ppid <= 1:
+            return False
+        if ppid == preserve_spid:
+            return True
+        if ppid in seen:
+            return False
+        seen.add(ppid)
+        cur = ppid
+    return False
+
+
+def _proc_ppid(proc_root, pid):
+    try:
+        with open(f"{proc_root}/{pid}/stat", "rb") as fh:
+            data = fh.read()
+        rp = data.rfind(b")")
+        if rp < 0:
+            return 0
+        return int(data[rp + 2:].split()[1])
+    except (OSError, ValueError, IndexError):
+        return 0
 
 
 def retire_legacy_llama_swap(target_legacy_d, preserve_spid=0):
@@ -410,13 +442,54 @@ def retire_legacy_llama_swap(target_legacy_d, preserve_spid=0):
             continue
         if _matches_legacy_server(cmd_b):
             victims.append(pid)
-            _signal_pid_and_group(pid, signal.SIGTERM)
+    # Oracle S1: a victim may share a pgid with a LIVE preserved-tree process
+    # (e.g. a worker orphaned inside a setsid'd dual engine's group). killpg on
+    # that pgid would take the serving engine down with the victim, so remember
+    # every pgid owned by a living preserved process; victims inside those
+    # groups get a single-PID signal only.
+    protected_pgids = set()
+    if preserve_pgid > 0:
+        protected_pgids.add(preserve_pgid)
+    if preserve_spid > 0:
+        try:
+            protected_pgids.add(os.getpgid(preserve_spid))
+        except OSError:
+            pass
+    for entry in os.listdir(proc_root):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        if pid <= 1 or not is_live_pid(pid):
+            continue
+        if _is_preserved_server_pid(pid, preserve_spid, preserve_pgid):
+            try:
+                protected_pgids.add(os.getpgid(pid))
+            except OSError:
+                pass
+
+    def _signal_victim(pid, sig):
+        try:
+            vpgid = os.getpgid(pid)
+        except OSError:
+            vpgid = 0
+        if vpgid > 1 and vpgid != os.getpgrp() and vpgid not in protected_pgids:
+            try:
+                os.killpg(vpgid, sig)
+            except OSError:
+                pass
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+    for pid in victims:
+        _signal_victim(pid, signal.SIGTERM)
     dl = time.monotonic() + vram_grace_s
     while victims and time.monotonic() < dl and any(is_live_pid(p) for p in victims):
         time.sleep(0.05)
     for pid in victims:
         if is_live_pid(pid):
-            _signal_pid_and_group(pid, signal.SIGKILL)
+            _signal_victim(pid, signal.SIGKILL)
     dl_kill = time.monotonic() + 1.5
     while victims and time.monotonic() < dl_kill and any(is_live_pid(p) for p in victims):
         time.sleep(0.05)
@@ -434,12 +507,37 @@ def build_shell_exec_cmd(cmd_s):
 def probe_http_200(url, timeout=3.0):
     try:
         with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=timeout) as resp:
-            return int(resp.status) == 200
+            if int(resp.status) != 200:
+                return False
+            body = resp.read(65536)
     except urllib.error.HTTPError as he:
         he.close()
         return False
     except Exception:
         return False
+    # A 200 whose JSON body reports {"loaded": false} means the engine is still
+    # loading the model behind the health endpoint; only loaded:true counts as
+    # ready. Empty or non-JSON bodies stay compatible: plain 200 == ready.
+    try:
+        parsed = json.loads(body.decode("utf-8", errors="replace"))
+    except Exception:
+        return True
+    if isinstance(parsed, dict) and "loaded" in parsed:
+        return parsed.get("loaded") is True
+    return True
+
+
+def _norm_spec_listen_ports(raw):
+    out = []
+    if isinstance(raw, (list, tuple)):
+        for item in raw:
+            try:
+                p = int(item)
+            except (TypeError, ValueError):
+                continue
+            if p > 0 and p not in out:
+                out.append(p)
+    return sorted(out)
 
 
 active_p = os.path.join(work_d, "active_spec.json")
@@ -481,7 +579,11 @@ same_server_spec = (
     and str(cur_active_spec.get("rendered_cmd") or "") == str(spec.get("rendered_cmd") or "")
     and dict(cur_active_spec.get("env") or {}) == dict(spec.get("env") or {})
     and int(cur_active_spec.get("listen_port") or 0) == listen_port
-    and probe_http_200(health_url, timeout=3.0)
+    and _norm_spec_listen_ports(cur_active_spec.get("extra_listen_ports")) == _norm_spec_listen_ports(spec.get("extra_listen_ports"))
+    and all(
+        probe_http_200(f"http://127.0.0.1:{p}{spec['check_endpoint']}", timeout=3.0)
+        for p in [listen_port] + _norm_spec_listen_ports(spec.get("extra_listen_ports"))
+    )
 )
 
 if same_server_spec:
@@ -494,7 +596,7 @@ else:
     except OSError:
         pass
     retire_legacy_llama_swap(eff_legacy_d, preserve_spid=0)
-    clear_stray_listen_port(listen_port)
+    clear_stray_listen_port([listen_port] + [int(p) for p in (spec.get("extra_listen_ports") or [])])
 
     child_env = dict(os.environ)
     for ek, ev in (spec.get("env") or {}).items():
@@ -774,6 +876,16 @@ def extract_direct_server_spec(
     if not raw_cmd and not allow_empty_cmd:
         raise ValueError(f"profile {profile_id!r} missing llama_server.cmd (or fallback llama_swap.cmd)")
     listen_port = _validate_listen_port(_pick_block_value(block, parent, "listen_port", DEFAULT_LISTEN_PORT), profile_id)
+    extra_listen_ports: list[int] = []
+    raw_extra_lps = _pick_block_value(block, parent, "extra_listen_ports", [])
+    if isinstance(raw_extra_lps, (list, tuple)):
+        for item in raw_extra_lps:
+            try:
+                extra_p = int(item)
+            except (TypeError, ValueError):
+                continue
+            if 1024 <= extra_p <= 65535 and extra_p != listen_port and extra_p not in extra_listen_ports:
+                extra_listen_ports.append(extra_p)
     model_id = str(block.get("model_id") or profile_id).strip() or profile_id
     check_ep = _normalize_check_endpoint(_pick_block_value(block, parent, "check_endpoint", "/health"))
     work_dir = str(_pick_block_value(block, parent, "work_dir", DEFAULT_DIRECT_WORK_DIR)).strip() or DEFAULT_DIRECT_WORK_DIR
@@ -793,6 +905,7 @@ def extract_direct_server_spec(
         "work_dir": work_dir,
         "legacy_swap_dir": legacy_swap_dir,
         "listen_port": listen_port,
+        "extra_listen_ports": extra_listen_ports,
         "raw_cmd": raw_cmd,
         "rendered_cmd": _render_direct_server_cmd(raw_cmd, listen_port),
         "check_endpoint": check_ep,

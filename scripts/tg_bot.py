@@ -143,6 +143,7 @@ SLOT_TRANSIENT_STATE_FILES = (
     "exec-alert",
     "exec-fails",
     "tunnel-fails",
+    "tunnel-loading-since",
     "tunnel-heal.cooldown",
 )
 _INFLIGHT_REAPERS_LOCK = threading.Lock()
