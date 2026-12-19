@@ -42,7 +42,7 @@ if _KC_DIR not in sys.path:
     sys.path.insert(0, _KC_DIR)
 import kestrel_common  # noqa: E402
 
-SAFE_ID_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+SAFE_ID_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 DEFAULT_PORT_POOL = (18090, 18091, 18092, 18093, 18094, 18095, 18096, 18097, 18098, 18099)
 
 EXIT_OK = 0
@@ -120,10 +120,10 @@ def _matches_rollback_target(cmd_bytes):
     if not argv:
         return False
     arg0 = os.path.basename(argv[0])
-    if arg0 in (b"llama-swap", b"llama-server", b"flyx", b"flyx-server", b"run_flyx.sh", b"run_flyx_server.sh"):
+    if arg0 in (b"llama-swap", b"llama-server", b"flyx", b"flyx-server", b"run_flyx.sh", b"run_flyx_server.sh", b"vllm", b"sglang", b"basalt"):
         return True
     if arg0.startswith(b"python") or arg0 in (b"sh", b"bash", b"dash"):
-        if any(os.path.basename(a) in (b"llama-swap", b"llama-server", b"kestrel_model_runner.py", b"run_llama_server.sh", b"flyx", b"flyx-server", b"run_flyx.sh", b"run_flyx_server.sh") for a in argv[1:4]):
+        if any(os.path.basename(a) in (b"llama-swap", b"llama-server", b"kestrel_model_runner.py", b"run_llama_server.sh", b"flyx", b"flyx-server", b"run_flyx.sh", b"run_flyx_server.sh", b"vllm", b"sglang", b"basalt") for a in argv[1:4]):
             return True
     if arg0.startswith(b"python") and len(argv) >= 3 and argv[1] == b"-c":
         if b"KESTREL_PREPULL_WORKER" in argv[2] or b"KESTREL_TUNNEL_SUPERVISOR" in argv[2]:

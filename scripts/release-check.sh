@@ -49,6 +49,7 @@ REQ_FILES=(
   bin/colab_mcp.py
   bin/colab_token.py
   bin/kestrel_common.py
+  bin/snipe_probe_round.py
   bin/mcp_lib.sh
   bin/mcp_acct.sh
   bin/tg_notify.sh
@@ -85,6 +86,7 @@ EXEC_FILES=(
   bin/kestrel-login
   bin/mcp_acct.sh
   bin/tg_notify.sh
+  bin/snipe_probe_round.py
   scripts/snipe.sh
   scripts/tg_bot.py
   scripts/hot_swap.py
@@ -110,14 +112,58 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   fi
 fi
 
-# Verify no real credential tokens exist in repository source files
-CRED_HITS="$(grep -rnE --exclude-dir=.git --exclude-dir=.venv --exclude-dir=__pycache__ \
-  'ya29\.[A-Za-z0-9_-]{50,}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,}|sk-[A-Za-z0-9]{20,}|-----BEGIN (RSA |EC )?PRIVATE KEY-----' . || true)"
-if [ -n "$CRED_HITS" ]; then
-  echo "FAIL: credential token pattern detected:" >&2
-  echo "$CRED_HITS" >&2
-  exit 1
-fi
+# Verify no real credential tokens exist in release source files.
+# Never read runtime/credential/cache trees or follow links into them; diagnostics
+# contain locations only, not the matching source line or token.
+python3 - <<'PY'
+import os
+from pathlib import Path
+import re
+import sys
+
+release_dirs = {"bin", "scripts", "tests", "examples", "docs", "deploy", "assets", ".github"}
+excluded_dirs = {
+    "accounts", "state", "logs", "keys", "backups", "cache", ".cache", ".venv", "venv",
+    "bound", "want", "dead", "__pycache__", ".git", "node_modules", "vendor", "third_party",
+    "dist", "build", ".tox", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+}
+source_suffixes = {".py", ".sh", ".md", ".rst", ".txt", ".json", ".yaml", ".yml", ".toml",
+                   ".ini", ".cfg", ".conf", ".service", ".svg", ".js", ".ts", ".css", ".html"}
+source_names = {"LICENSE", "VERSION", "Makefile", "Dockerfile"}
+pattern = re.compile(
+    r"ya29\.[A-Za-z0-9_-]{50,}|ghp_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,}|"
+    r"sk-[A-Za-z0-9]{20,}|-----BEGIN (RSA |EC )?PRIVATE KEY-----|"
+    r"(?i:Bearer)[ \t]+[A-Za-z0-9._~+/-]{20,}=*"
+)
+hits = []
+for directory, subdirs, files in os.walk(".", followlinks=False):
+    base = Path(directory)
+    subdirs[:] = sorted(
+        name for name in subdirs
+        if name not in excluded_dirs and not (base / name).is_symlink()
+        and (base != Path(".") or name in release_dirs)
+    )
+    for name in sorted(files):
+        path = base / name
+        if (path.is_symlink() or name.startswith((".env", "profiles.json"))
+                or name == "token.json" or ".bak-" in name):
+            continue
+        if not (path.suffix in source_suffixes or name in source_names
+                or (base == Path("bin") and not path.suffix)):
+            continue
+        try:
+            with path.open(encoding="utf-8", errors="replace") as source:
+                for number, line in enumerate(source, 1):
+                    if pattern.search(line):
+                        hits.append(f"{path.as_posix()}:{number}")
+        except OSError:
+            print(f"FAIL: credential scan could not read: {path.as_posix()}", file=sys.stderr)
+            sys.exit(1)
+if hits:
+    print("FAIL: credential token pattern detected:", file=sys.stderr)
+    print("\n".join(hits), file=sys.stderr)
+    sys.exit(1)
+PY
 
 if [ "$CI_MODE" -eq 0 ]; then
   if [ -n "$(git status --porcelain)" ]; then

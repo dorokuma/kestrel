@@ -28,6 +28,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import sys
 import time
 import uuid
@@ -49,7 +50,7 @@ if _EXAMPLES_DIR not in sys.path:
     sys.path.insert(0, _EXAMPLES_DIR)
 import _hook_common  # noqa: E402  shared embedded remote code
 PROFILES_PATH = _DEFAULT_PROFILES_PATH
-SAFE_ID_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+SAFE_ID_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 VALID_PHASES = ("full", "prepull", "cutover", "rollback")
 FORBIDDEN_RAM_FS = {"tmpfs", "ramfs", "devtmpfs"}
 DEFAULT_DIRECT_WORK_DIR = "/content/kestrel-direct"
@@ -174,6 +175,7 @@ def is_live_tunnel_pid(pid, exp_start=""):
     server_names = (
         b"llama-swap", b"llama-server", b"kestrel_model_runner.py", b"run_llama_server.sh",
         b"flyx", b"flyx-server", b"run_flyx.sh", b"run_flyx_server.sh",
+        b"vllm", b"sglang", b"basalt",
     )
     arg0 = os.path.basename(argv[0])
     if arg0 in server_names:
@@ -387,10 +389,10 @@ def retire_legacy_llama_swap(target_legacy_d, preserve_spid=0):
         if not argv:
             return False
         arg0 = os.path.basename(argv[0])
-        if arg0 in (b"llama-swap", b"llama-server", b"flyx", b"flyx-server", b"run_flyx.sh", b"run_flyx_server.sh"):
+        if arg0 in (b"llama-swap", b"llama-server", b"flyx", b"flyx-server", b"run_flyx.sh", b"run_flyx_server.sh", b"vllm", b"sglang", b"basalt"):
             return True
         if arg0.startswith(b"python") or arg0 in (b"sh", b"bash", b"dash"):
-            return any(os.path.basename(a) in (b"llama-swap", b"llama-server", b"kestrel_model_runner.py", b"run_llama_server.sh", b"flyx", b"flyx-server", b"run_flyx.sh", b"run_flyx_server.sh") for a in argv[1:4])
+            return any(os.path.basename(a) in (b"llama-swap", b"llama-server", b"kestrel_model_runner.py", b"run_llama_server.sh", b"flyx", b"flyx-server", b"run_flyx.sh", b"run_flyx_server.sh", b"vllm", b"sglang", b"basalt") for a in argv[1:4])
         return False
 
     victims = []
@@ -502,38 +504,53 @@ else:
     spid, sstart = spawn_double_fork(["/bin/sh", "-c", exec_cmd], child_env, stdout_path=srv_log_p, stderr_path=srv_log_p, trunc_out=True)
     awrite(srv_pid_p, f"{spid} {sstart}\n" if sstart else f"{spid}\n")
 
+    deferred_health = bool(spec.get("deferred_health"))
     deadline = time.monotonic() + max(1.0, float(spec.get("startup_timeout_sec") or 240.0))
     ready = False
     last_h_err = ""
-    while time.monotonic() < deadline:
+    if deferred_health:
+        # Spawn-and-return mode for slow engines (e.g. vLLM FP8 loads > 300 s,
+        # beyond the Colab execute_code ceiling). The host-side hot_swap keeps
+        # polling /health through the tunnel via KESTREL_SWAP_HEALTH_TIMEOUT.
+        time.sleep(4.0)
         if not is_live_pid(spid, sstart):
             try:
                 os.unlink(srv_pid_p)
             except OSError:
                 pass
             tail_txt = pathlib.Path(srv_log_p).read_text(encoding="utf-8", errors="replace")[-600:].strip() if os.path.isfile(srv_log_p) else ""
-            raise RuntimeError(f"llama-server exited before healthy: {redact_err(tail_txt) or 'process exited'}")
-        try:
-            with urllib.request.urlopen(urllib.request.Request(health_url, method="GET"), timeout=3.0) as resp:
-                if int(resp.status) == 200:
-                    ready = True
-                    break
-                last_h_err = f"HTTP {resp.status}"
-        except urllib.error.HTTPError as he:
-            last_h_err = f"HTTP {he.code}"
-            he.close()
-        except Exception as exc:
-            last_h_err = str(exc)
-        time.sleep(0.25)
+            raise RuntimeError(f"deferred-health server exited before spawn stabilization: {redact_err(tail_txt) or 'process exited'}")
+        ready = True
+    else:
+        while time.monotonic() < deadline:
+            if not is_live_pid(spid, sstart):
+                try:
+                    os.unlink(srv_pid_p)
+                except OSError:
+                    pass
+                tail_txt = pathlib.Path(srv_log_p).read_text(encoding="utf-8", errors="replace")[-600:].strip() if os.path.isfile(srv_log_p) else ""
+                raise RuntimeError(f"llama-server exited before healthy: {redact_err(tail_txt) or 'process exited'}")
+            try:
+                with urllib.request.urlopen(urllib.request.Request(health_url, method="GET"), timeout=3.0) as resp:
+                    if int(resp.status) == 200:
+                        ready = True
+                        break
+                    last_h_err = f"HTTP {resp.status}"
+            except urllib.error.HTTPError as he:
+                last_h_err = f"HTTP {he.code}"
+                he.close()
+            except Exception as exc:
+                last_h_err = str(exc)
+            time.sleep(0.25)
 
-    if not ready:
-        terminate_pid_group(spid, sstart, wait_term=vram_grace_s)
-        try:
-            os.unlink(srv_pid_p)
-        except OSError:
-            pass
-        tail_txt = pathlib.Path(srv_log_p).read_text(encoding="utf-8", errors="replace")[-400:].strip() if os.path.isfile(srv_log_p) else ""
-        raise RuntimeError(f"llama-server health timeout ({last_h_err}): {redact_err(tail_txt)}")
+        if not ready:
+            terminate_pid_group(spid, sstart, wait_term=vram_grace_s)
+            try:
+                os.unlink(srv_pid_p)
+            except OSError:
+                pass
+            tail_txt = pathlib.Path(srv_log_p).read_text(encoding="utf-8", errors="replace")[-400:].strip() if os.path.isfile(srv_log_p) else ""
+            raise RuntimeError(f"llama-server health timeout ({last_h_err}): {redact_err(tail_txt)}")
 
 t_cmd = str(spec.get("tunnel_cmd") or "").strip()
 if t_cmd:
@@ -582,7 +599,7 @@ def redact_secrets(text: object) -> str:
 
     Delegates to the shared bin/kestrel_common.py rule set.
     """
-    return kestrel_common.redact_secrets_text(text)
+    return re.sub(r"hf_[A-Za-z0-9]+", "hf_***", kestrel_common.redact_secrets_text(text))
 
 
 def sanitize_colab_session_id(raw: object) -> str:
@@ -769,6 +786,7 @@ def extract_direct_server_spec(
     prepull_to = float(_pick_block_value(block, parent, "prepull_timeout_sec", 1800.0) or 1800.0)
     env_map = {**_normalize_env_map(parent.get("env")), **_normalize_env_map(block.get("env"))}
     raw_tunnel = str(_pick_block_value(block, parent, "tunnel_cmd", os.environ.get("KESTREL_TUNNEL_CMD", ""))).strip()
+    deferred_health = bool(_pick_block_value(block, parent, "deferred_health", False))
     return {
         "profile_id": profile_id,
         "model_id": model_id,
@@ -783,6 +801,7 @@ def extract_direct_server_spec(
         "min_free_gb": max(0.0, min_free_gb),
         "startup_timeout_sec": startup_to,
         "prepull_timeout_sec": prepull_to,
+        "deferred_health": deferred_health,
         "env": env_map,
         "tunnel_cmd": _render_tunnel_cmd(raw_tunnel, int(local_port), listen_port),
     }
@@ -906,8 +925,47 @@ def _poll_remote_prepull_done(mcp: object, session: str, st_file: str, timeout_s
     raise RuntimeError("remote prepull timed out")
 
 
+def _host_hf_token() -> str:
+    """Read the host credential at runtime; never serialize it into profiles."""
+    token = str(os.environ.get("HF_TOKEN") or "").strip()
+    if token:
+        return token
+    try:
+        with open(os.path.join(KA_DIR, ".env"), encoding="utf-8") as source:
+            for line in source:
+                key, sep, value = line.strip().removeprefix("export ").partition("=")
+                if sep and key.strip() == "HF_TOKEN":
+                    try:
+                        parts = shlex.split(value, comments=True)
+                    except ValueError:
+                        continue
+                    if len(parts) == 1 and parts[0]:
+                        return parts[0]
+    except OSError:
+        pass
+    token_candidates: list[pathlib.Path] = []
+    env_token_path = str(os.environ.get("HF_TOKEN_PATH") or "").strip()
+    if env_token_path:
+        token_candidates.append(pathlib.Path(env_token_path))
+    hf_home = str(os.environ.get("HF_HOME") or "").strip()
+    if hf_home:
+        token_candidates.append(pathlib.Path(hf_home) / "token")
+    token_candidates.append(pathlib.Path.home() / ".cache" / "huggingface" / "token")
+    for token_path in token_candidates:
+        try:
+            return token_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+    return ""
+
+
 def run_remote_prepull(mcp: object, session: str, slot: str, spec: dict) -> None:
     safe_slot = sanitize_colab_session_id(slot or "slot")
+    env_map = dict(spec.get("env") or {})
+    if "HF_TOKEN" not in env_map:
+        token = _host_hf_token()
+        if token:
+            env_map["HF_TOKEN"] = token
     work_dir = str(spec.get("work_dir") or DEFAULT_DIRECT_WORK_DIR).strip() or DEFAULT_DIRECT_WORK_DIR
     pid_file = os.path.join(work_dir, f"kestrel_prepull_{safe_slot}.pid")
     start_code = _build_remote_prepull_start_code(
@@ -917,7 +975,7 @@ def run_remote_prepull(mcp: object, session: str, slot: str, spec: dict) -> None
         float(spec.get("min_free_gb") or 0.0),
         work_dir=work_dir,
         model_id=str(spec.get("model_id") or ""),
-        env_map=dict(spec.get("env") or {}),
+        env_map=env_map,
     )
     out = _mcp_exec_checked(mcp, session, start_code)
     st_file = _extract_prepull_status_path(out)

@@ -31,7 +31,7 @@ _DEFAULT_KA_DIR = (os.environ.get("KESTREL_HOME") or os.environ.get("KA_DIR") or
 KA_DIR = _DEFAULT_KA_DIR
 _DEFAULT_PROFILES_PATH = os.path.join(_DEFAULT_KA_DIR, "profiles.json")
 PROFILES_PATH = _DEFAULT_PROFILES_PATH
-SAFE_ID_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+SAFE_ID_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 VALID_PHASES = ("full", "prepull", "cutover", "rollback")
 
 _REDACT_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
