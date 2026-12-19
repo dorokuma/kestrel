@@ -130,7 +130,7 @@ PROBE_OK_RE = re.compile(
     r"(?:/v1/chat/completions probe OK|/health OK|health 已返回 ok|deployment completed and verified|health 正常，跳过重复)"
 )
 ERROR_LINE_RE = re.compile(r"(?:^|\s)(?:FATAL(?:\s*\([^)]*\))?:|ERROR:)")
-SAFE_ID_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+SAFE_ID_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SAFE_RAW_SLOT_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SNIPER_BUSY_STATES = ("active", "activating", "reloading", "deactivating")
 SNIPER_STOPPED_STATES = ("inactive", "failed", "not-found", "none")

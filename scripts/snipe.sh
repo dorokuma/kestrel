@@ -70,6 +70,18 @@ elif [ -x "$KA/bin/mcp_acct.sh" ]; then
 else
   MCP_ACCT="$DEFAULT_KA/bin/mcp_acct.sh"
 fi
+# opt-4: single-process snipe round helper. When MCP_ACCT_BIN is not overridden
+# (test mocks point it at a stub), one Python process per round runs
+# list_runtimes (+ CU usage) over a single ColabMCP requests.Session instead of
+# a cold mcp_acct.sh / colab_keyring.py process pair each round.
+SNIPE_PROBE_HELPER=""
+if [ -z "${MCP_ACCT_BIN:-}" ]; then
+  if [ -f "$KA/bin/snipe_probe_round.py" ]; then
+    SNIPE_PROBE_HELPER="$KA/bin/snipe_probe_round.py"
+  elif [ -f "$DEFAULT_KA/bin/snipe_probe_round.py" ]; then
+    SNIPE_PROBE_HELPER="$DEFAULT_KA/bin/snipe_probe_round.py"
+  fi
+fi
 if [ -x "$KA/.venv/bin/python" ]; then
   VENV_PY="$KA/.venv/bin/python"
 elif [ -x "$KA/venv/bin/python" ]; then
@@ -372,7 +384,7 @@ else:
 env_log = os.environ.get("COLAB_LOG_FILE", "").strip()
 log_f = str(env_log or task.get("log_file") or os.path.join(ka_dir, "logs", f"sniper_{slot}.log")).strip()
 
-id_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+id_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 tok_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 for k, val in (("PROFILE_ID", pid), ("ACCT", acct), ("SLOT", slot), ("SPEC_ID", spec_id)):
     if not val or ".." in val or not id_re.match(val):
@@ -400,16 +412,19 @@ else:
 if any(c in acct_tf for c in "\n\r\0"):
     sys.exit("invalid token_file")
 
-ls = prof.get("llama_server")
-hp = str(ls.get("health_path") or "").strip() if isinstance(ls, dict) else ""
-ce = str(ls.get("check_endpoint") or "").strip() if isinstance(ls, dict) else ""
+_llama_cfg = prof.get("llama_server") if isinstance(prof.get("llama_server"), dict) else {}
+_ps = task.get("profile_snapshot") if isinstance(task.get("profile_snapshot"), dict) else {}
+_ps_llama = _ps.get("llama_server") if isinstance(_ps.get("llama_server"), dict) else {}
+deferred_health = "1" if (_llama_cfg.get("deferred_health") or _ps_llama.get("deferred_health")) else "0"
+hp = str(_llama_cfg.get("health_path") or "").strip()
+ce = str(_llama_cfg.get("check_endpoint") or "").strip()
 health_path = hp or ce or "/health"
 if not health_path.startswith("/"):
     health_path = "/" + health_path
 if any(c in health_path for c in "\n\r\0"):
     sys.exit("invalid HEALTH_PATH")
 
-for x in (pid, acct, tier, slot, spec_id, spec_label, variant, gpu, shape, "1" if sup_dep else "0", dep_mode, str(port), race_id, " ".join(peers), deploy_py, log_f, acct_tf, health_path):
+for x in (pid, acct, tier, slot, spec_id, spec_label, variant, gpu, shape, "1" if sup_dep else "0", dep_mode, str(port), race_id, " ".join(peers), deploy_py, log_f, acct_tf, deferred_health, health_path):
     print(x)
 PY
 )
@@ -423,6 +438,7 @@ if [ "${#_CFG[@]}" -lt 16 ]; then
   echo "ERROR: incomplete sniper config" >&2
   exit 2
 fi
+DEFERRED_HEALTH="${_CFG[17]:-0}"
 PROFILE_ID="${_CFG[0]}"
 ACCT="${_CFG[1]}"
 TIER="${_CFG[2]}"
@@ -440,7 +456,7 @@ RACE_PEERS="${_CFG[13]}"
 DEPLOY_PY="${_CFG[14]}"
 LOG="${_CFG[15]}"
 ACCT_TOKEN_FILE="${_CFG[16]:-$KA/accounts/$ACCT/.config/colab-cli/token.json}"
-HEALTH_PATH="${_CFG[17]:-/health}"
+HEALTH_PATH="${_CFG[18]:-/health}"
 
 if [ "$PRINT_CONFIG" -eq 1 ]; then
   printf 'HEALTH_PATH=%s\n' "$HEALTH_PATH"
@@ -451,6 +467,13 @@ fi
 
 mkdir -p "$KA/logs" "$KA/bound" "$KA/want" "$KA/state/$SLOT" "$KA/state/tasks" "$KA/state/races"
 printf "%s\n" "$ACCT" > "$KA/state/$SLOT/account"
+# opt-4: mirror the CU-guard condition below to decide whether the round's
+# helper call also runs `colab usage` in-process (same expression, same order).
+_low_tier_probe=$(printf '%s' "$TIER" | tr '[:upper:]' '[:lower:]')
+PROBE_WITH_USAGE=0
+if [ -n "$SNIPE_PROBE_HELPER" ] && [ "$_low_tier_probe" != "free" ] && [ "$_low_tier_probe" != "subscription_tier_free" ] && [ -x "$CC" ] && [ -n "$ACCT_TOKEN_FILE" ] && [ -f "$ACCT_TOKEN_FILE" ]; then
+  PROBE_WITH_USAGE=1
+fi
 _sync_own_sniper_pid() {
   local _spf="$KA/state/$SLOT/sniper.pid" _cur=""
   if [ -f "$_spf" ]; then
@@ -1252,6 +1275,7 @@ while true; do
   RUNTIME_NAME=""
   CREATED_BY_SELF=0
   CREATE_OUT=""
+  USAGE_OUT=""
   if [ -n "$RACE_ID" ] && [ -f "$KA/state/races/${RACE_ID}.winner" ]; then
     WIN_SLOT=$(tr -d '[:space:]' < "$KA/state/races/${RACE_ID}.winner" 2>/dev/null || true)
     if [ -n "$WIN_SLOT" ] && [ "$WIN_SLOT" != "$SLOT" ]; then
@@ -1266,12 +1290,25 @@ while true; do
   ATTEMPT=$((ATTEMPT + 1))
 
   LIST_TMP=$(mktemp /tmp/snipe_list.XXXXXX)
-  timeout --foreground 45 "$MCP_ACCT" "$ACCT" list_runtimes >"$LIST_TMP" 2>&1 &
+  if [ -n "$SNIPE_PROBE_HELPER" ]; then
+    if [ "$PROBE_WITH_USAGE" = "1" ]; then
+      timeout --foreground 45 "$VENV_PY" "$SNIPE_PROBE_HELPER" --ka "$KA" --acct "$ACCT" --token-file "$ACCT_TOKEN_FILE" --colab-bin "$CC" probe --with-usage >"$LIST_TMP" 2>&1 &
+    else
+      timeout --foreground 45 "$VENV_PY" "$SNIPE_PROBE_HELPER" --ka "$KA" --acct "$ACCT" probe >"$LIST_TMP" 2>&1 &
+    fi
+  else
+    timeout --foreground 45 "$MCP_ACCT" "$ACCT" list_runtimes >"$LIST_TMP" 2>&1 &
+  fi
   CHILD_PID=$!
   LIST_RC=0
   wait "$CHILD_PID" || LIST_RC=$?
   CHILD_PID=""
-  LIST_OUT=$(cat "$LIST_TMP" 2>/dev/null || true)
+  if [ -n "$SNIPE_PROBE_HELPER" ]; then
+    USAGE_OUT=$(awk 'BEGIN{u=0} /^===SNIPE-PROBE-USAGE===$/{u=1;next} u{print}' "$LIST_TMP")
+    LIST_OUT=$(awk 'BEGIN{u=0} /^===SNIPE-PROBE-USAGE===$/{u=1;next} !u{print}' "$LIST_TMP")
+  else
+    LIST_OUT=$(cat "$LIST_TMP" 2>/dev/null || true)
+  fi
   rm -f "$LIST_TMP"
   LIST_TMP=""
 
@@ -1498,7 +1535,11 @@ PY
     else
       _low_tier=$(printf '%s' "$TIER" | tr '[:upper:]' '[:lower:]')
       if [ "$_low_tier" != "free" ] && [ "$_low_tier" != "subscription_tier_free" ] && [ -x "$CC" ] && [ -n "$ACCT_TOKEN_FILE" ] && [ -f "$ACCT_TOKEN_FILE" ]; then
-        _u_raw=$(timeout -k 5 25 "$VENV_PY" "$KA_BIN_DIR/colab_keyring.py" exec --token-file "$ACCT_TOKEN_FILE" "$KA" "$ACCT" "$CC" usage 2>/dev/null || true)
+        if [ -n "$SNIPE_PROBE_HELPER" ] && [ "$PROBE_WITH_USAGE" = "1" ]; then
+          _u_raw="$USAGE_OUT"
+        else
+          _u_raw=$(timeout -k 5 25 "$VENV_PY" "$KA_BIN_DIR/colab_keyring.py" exec --token-file "$ACCT_TOKEN_FILE" "$KA" "$ACCT" "$CC" usage 2>/dev/null || true)
+        fi
         if [ -n "$_u_raw" ]; then
           _sub_tier=$(printf '%s\n' "$_u_raw" | sed -n 's/^Subscription tier: *\([^\r\n]*\).*/\1/p' | head -1)
           if [ -z "$_sub_tier" ] || ! printf '%s' "$_sub_tier" | grep -qiE 'free|none'; then
@@ -1534,7 +1575,11 @@ PY
 
     CREATE_TMP=$(mktemp /tmp/snipe_create.XXXXXX)
     IN_CREATE_RPC=1
-    timeout --foreground 180 "$MCP_ACCT" "$ACCT" create_runtime "$CREATE_ARGS" >"$CREATE_TMP" 2>&1 &
+    if [ -n "$SNIPE_PROBE_HELPER" ]; then
+      timeout --foreground 180 "$VENV_PY" "$SNIPE_PROBE_HELPER" --ka "$KA" --acct "$ACCT" call create_runtime "$CREATE_ARGS" >"$CREATE_TMP" 2>&1 &
+    else
+      timeout --foreground 180 "$MCP_ACCT" "$ACCT" create_runtime "$CREATE_ARGS" >"$CREATE_TMP" 2>&1 &
+    fi
     CHILD_PID=$!
     CREATE_RC=0
     wait "$CHILD_PID" || CREATE_RC=$?
@@ -1807,7 +1852,13 @@ else
 fi
 
 if [ "$DEPLOY_RC" -eq 0 ] && [ "${LOCAL_PORT:-0}" -gt 0 ] 2>/dev/null && [ "${KESTREL_SKIP_LOCAL_HEALTH:-0}" != "1" ]; then
-  _hw_sec="${KESTREL_SNIPE_HEALTH_WAIT_SEC:-20}"
+  if [ -n "${KESTREL_SNIPE_HEALTH_WAIT_SEC:-}" ]; then
+    _hw_sec="$KESTREL_SNIPE_HEALTH_WAIT_SEC"
+  elif [ "$DEFERRED_HEALTH" = "1" ]; then
+    _hw_sec=2400
+  else
+    _hw_sec=20
+  fi
   _hw_dead_ms=$(( $(date +%s%3N) + _hw_sec * 1000 ))
   _hw_ok=0
   while true; do

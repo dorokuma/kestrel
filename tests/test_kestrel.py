@@ -1663,6 +1663,10 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
         ka_sh = os.path.join(repo_root, "keepalive.sh")
         snipe_sh = os.path.join(repo_root, "scripts", "snipe.sh")
 
+        self.assertIsNotNone(tg_bot.SAFE_ID_RE.match("a" * 64))
+        self.assertIsNone(tg_bot.SAFE_ID_RE.match("a" * 65))
+        self.assertIsNone(tg_bot.SAFE_ID_RE.match("a..b"))
+
         self.assertEqual(tg_bot.DEFAULT_ACCOUNTS, {})
         allowed_spec_keys = {"label", "short_label", "variant", "accelerator", "shape", "min_tier"}
         ex_prof = json.loads(pathlib.Path(repo_root, "profiles.example.json").read_text(encoding="utf-8"))
@@ -1892,6 +1896,45 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
 
 
 class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
+    def test_release_credential_scan_isolated_and_redacted(self) -> None:
+        import subprocess as sp
+
+        script = pathlib.Path(_REPO_ROOT, "scripts", "release-check.sh").read_text(encoding="utf-8")
+        scan = script.split("# Verify no real credential tokens", 1)[1].split("\n", 1)[1].split('if [ "$CI_MODE" -eq 0 ]; then', 1)[0]
+        bearer = "Bearer " + "fake_test_token_1234567890"
+        oauth = "ya29." + "A" * 60
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = pathlib.Path(tmpdir)
+            excluded_dirs = (
+                "accounts", "state", "logs", "keys", "backups", "cache", ".venv", "venv",
+                "bound", "want", "dead", "__pycache__", ".git", "node_modules", "dist", "build",
+                "scripts/accounts", "tests/cache",
+            )
+            for directory in excluded_dirs:
+                target = root / directory / "private.py"
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text(oauth + "\n" + bearer + "\n", encoding="utf-8")
+            for name in (".env", ".env.local", ".env.example", "profiles.json", "profiles.json.old",
+                         "token.json", "scripts/token.json", "scripts/tool.py.bak-123-secscan"):
+                (root / name).write_text(oauth + "\n", encoding="utf-8")
+            (root / "scripts" / "linked.py").symlink_to(root / "accounts" / "private.py")
+            clean = sp.run(["bash", "-c", scan], cwd=tmpdir, capture_output=True, text=True, timeout=10)
+            self.assertEqual(clean.returncode, 0, "excluded runtime files must not be scanned")
+            self.assertFalse(clean.stderr, "excluded runtime files must produce no diagnostics")
+            self.assertFalse(clean.stdout, "the scan must produce no stdout")
+            for relative, secret in (("scripts/leak.sh", oauth), ("tests/leak.py", bearer),
+                                     ("docs/leak.md", bearer), ("profiles.example.json", oauth)):
+                target = root / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_text("# fixture\n" + secret + "\n", encoding="utf-8")
+                leak = sp.run(["bash", "-c", scan], cwd=tmpdir, capture_output=True, text=True, timeout=10)
+                self.assertEqual(leak.returncode, 1, "release source credential must fail the scan")
+                self.assertFalse(leak.stdout, "the scan must produce no stdout")
+                self.assertTrue(leak.stderr.splitlines() == ["FAIL: credential token pattern detected:", f"{relative}:2"],
+                                "diagnostics must contain only the header and source location")
+                self.assertFalse(secret in leak.stdout + leak.stderr, "credential must never be echoed")
+                target.unlink()
+
     def test_cli_help_flags_and_token_print_refusal(self) -> None:
         import subprocess as sp
 
@@ -2889,7 +2932,7 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                 text=True,
                 timeout=20,
             )
-            self.assertEqual(rel_proc.returncode, 0, rel_proc.stderr or rel_proc.stdout)
+            self.assertEqual(rel_proc.returncode, 0, "release-check failed; diagnostic contents withheld")
             ver = pathlib.Path(_REPO_ROOT, "VERSION").read_text(encoding="utf-8").strip()
             self.assertTrue(os.path.isfile(os.path.join(dist_dir, f"kestrel-{ver}.tar.gz")))
             self.assertTrue(os.path.isfile(os.path.join(dist_dir, f"kestrel-{ver}.tar.gz.sha256")))
@@ -7887,7 +7930,7 @@ class PanelUxRefactorTest(unittest.TestCase):
         fn_rb = _extract_fn(hs_src, "_matches_rollback_target")
         fn_tunnel = _extract_fn(srv_src, "is_live_tunnel_pid")
 
-        agent_cmd = b"/usr/local/bin/agent\x00--prompt\x00do not touch llama-server, llama-swap, kestrel_model_runner.py, flyx, flyx-server, run_flyx.sh, run_flyx_server.sh or KESTREL_TUNNEL_SUPERVISOR\x00"
+        agent_cmd = b"/usr/local/bin/agent\x00--prompt\x00do not touch llama-server, llama-swap, kestrel_model_runner.py, flyx, flyx-server, run_flyx.sh, run_flyx_server.sh, vllm, sglang or KESTREL_TUNNEL_SUPERVISOR\x00"
         self.assertFalse(fn_direct(agent_cmd))
         self.assertFalse(fn_legacy(agent_cmd))
         self.assertFalse(fn_rb(agent_cmd))
@@ -7898,6 +7941,10 @@ class PanelUxRefactorTest(unittest.TestCase):
         self.assertTrue(fn_legacy(b"/usr/bin/python3\x00/content/kestrel_model_runner.py\x00"))
         self.assertTrue(fn_rb(b"/content/llama-bin/llama-server\x00-m\x00m.gguf\x00"))
         self.assertTrue(fn_rb(b"/usr/bin/python3\x00-c\x00# KESTREL_TUNNEL_SUPERVISOR\npass\x00"))
+        self.assertTrue(fn_rb(b"/content/venv/bin/vllm\x00serve\x00--model\x00m.gguf\x00"))
+        self.assertTrue(fn_rb(b"/content/venv/bin/sglang\x00launch-server\x00--model\x00m\x00"))
+        self.assertTrue(fn_rb(b"/usr/bin/python3\x00/content/bin/vllm\x00"))
+        self.assertTrue(fn_rb(b"/bin/bash\x00/content/bin/sglang\x00"))
 
         server_cmds = tuple(
             b"/content/bin/" + name + b"\x00--port\x0018080\x00"
@@ -7920,6 +7967,33 @@ class PanelUxRefactorTest(unittest.TestCase):
                     self.assertFalse(fn_tunnel(4242, "123"))
                     live_pid.assert_called_once_with(4242, "123")
                     read_cmd.assert_called_once_with()
+
+        for cmd in (
+            b"/content/basalt-runtime/bin/basalt\x00serve\x00model.basalt\x00",
+            b"/bin/sh\x00/content/basalt-runtime/bin/basalt\x00serve\x00",
+            b"/usr/bin/python3\x00/content/basalt-runtime/bin/basalt\x00serve\x00",
+        ):
+            for fn in (fn_legacy, fn_rb):
+                with self.subTest(matcher=fn.__name__, basalt_cmd=cmd):
+                    self.assertTrue(fn(cmd))
+            live_pid = mock.Mock(return_value=True)
+            with (
+                mock.patch.dict(fn_tunnel.__globals__, {"pathlib": pathlib, "is_live_pid": live_pid}),
+                mock.patch.object(pathlib.Path, "read_bytes", return_value=cmd) as read_cmd,
+            ):
+                self.assertFalse(fn_tunnel(4242, "123"))
+                live_pid.assert_called_once_with(4242, "123")
+                read_cmd.assert_called_once_with()
+        for cmd in (
+            b"/usr/local/bin/agent\x00--prompt\x00do not stop basalt\x00",
+            b"/bin/bash\x00-c\x00echo basalt\x00",
+            b"/content/bin/not-basalt\x00",
+            b"/usr/local/bin/agent\x00--prompt\x00restart vllm and sglang any time\x00",
+            b"/bin/bash\x00-c\x00echo vllm sglang\x00",
+            b"/content/bin/not-vllm\x00",
+        ):
+            for fn in (fn_legacy, fn_rb):
+                self.assertFalse(fn(cmd))
 
         for cmd in (
             b"/bin/bash\x00-c\x00echo flyx\x00",
@@ -8312,6 +8386,316 @@ class HostHealthProbePathTest(unittest.TestCase):
             busy2 = tg_bot.check_account_busy(prof2)
         self.assertTrue(busy2["health_ok"], busy2)
         self.assertEqual(hits, [(port, "/ready")])
+
+
+class SnipeProbeRoundHelperTest(unittest.TestCase):
+    """opt-4: bin/snipe_probe_round.py single-process round helper + snipe.sh wiring."""
+
+    @staticmethod
+    def _venv_py(repo_root: str) -> str:
+        cand = os.path.join(repo_root, ".venv", "bin", "python")
+        return cand if os.path.isfile(cand) else sys.executable
+
+    @staticmethod
+    def _write_token(ka_dir: str, acct: str) -> str:
+        tok_path = pathlib.Path(ka_dir, "accounts", acct, ".config", "colab-cli", "token.json")
+        tok_path.parent.mkdir(parents=True, exist_ok=True)
+        tok_path.write_text(json.dumps({
+            "token": "mock-access-token",
+            "refresh_token": "mock-refresh",
+            "token_uri": "https://oauth2.googleapis.com/token",
+            "client_id": "mock-client.apps.googleusercontent.com",
+            "client_secret": "mock-secret",
+            "scopes": ["https://www.googleapis.com/auth/colaboratory"],
+            "expiry": "2035-01-01T00:00:00Z",
+        }), encoding="utf-8")
+        return str(tok_path)
+
+    @staticmethod
+    def _write_mock_colab_bin(ka_dir: str, balance_line: str) -> tuple[str, str]:
+        log_p = os.path.join(ka_dir, "mock_colab_calls.log")
+        bin_p = os.path.join(ka_dir, "mock_colab.sh")
+        pathlib.Path(bin_p).write_text(
+            "#!/bin/bash\n"
+            f'printf "%s\\n" "$*" >> {log_p!r}\n'
+            "printf 'Subscription tier: Pro\\n'\n"
+            f"printf 'Current balance: {balance_line}\\n'\n",
+            encoding="utf-8",
+        )
+        os.chmod(bin_p, 0o755)
+        return bin_p, log_p
+
+    def _start_mock_mcp(self, list_payload: dict, create_outcome: str = "ok", list_outcome: str = "ok"):
+        import http.server
+        import threading
+
+        calls: list[tuple[str, dict]] = []
+        state = {"create_outcome": create_outcome, "list_outcome": list_outcome}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                req_id = body.get("id")
+                params = body.get("params") or {}
+                name = str(params.get("name") or "")
+                arguments = params.get("arguments") or {}
+                calls.append((name, arguments))
+                if name == "list_runtimes":
+                    if state["list_outcome"] == "error":
+                        frame = {"jsonrpc": "2.0", "id": req_id, "result": {"isError": True, "content": [
+                            {"type": "text", "text": "FAILED_PRECONDITION: runtime listing exploded"}]}}
+                    else:
+                        frame = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [
+                            {"type": "text", "text": json.dumps(list_payload)}]}}
+                elif name == "create_runtime":
+                    outcome = state["create_outcome"]
+                    if outcome == "quota":
+                        frame = {"jsonrpc": "2.0", "id": req_id, "result": {"isError": True, "content": [
+                            {"type": "text", "text": "FAILED_PRECONDITION: You already have too many active runtimes"}]}}
+                    elif outcome == "429":
+                        frame = {"jsonrpc": "2.0", "id": req_id, "result": {"isError": True, "content": [
+                            {"type": "text", "text": "HTTP 429: Too many requests per minute"}]}}
+                    else:
+                        frame = {"jsonrpc": "2.0", "id": req_id, "result": {"content": [
+                            {"type": "text", "text": json.dumps({"name": "runtimes/r-created-1"})}]}}
+                else:
+                    frame = {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"unknown tool {name}"}}
+                payload = json.dumps(frame).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+
+        def _stop() -> None:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=5)
+
+        self.addCleanup(_stop)
+        return srv, calls, state
+
+    def _make_ka(self, tmpdir: str, list_payload: dict, balance: str = "100.00 compute units",
+                 create_outcome: str = "ok", list_outcome: str = "ok") -> dict:
+        _write_two_account_fixture(os.path.join(tmpdir, "profiles.json"))
+        for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/races"):
+            os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+        tok = self._write_token(tmpdir, "primary_pro")
+        colab_bin, colab_log = self._write_mock_colab_bin(tmpdir, balance)
+        srv, calls, state = self._start_mock_mcp(list_payload, create_outcome, list_outcome)
+        pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").write_text(json.dumps({
+            "slot": "pro-slot-01", "profile_id": "hooked-l4", "account": "primary_pro", "tier": "Pro",
+            "spec_id": "l4", "spec_label": "L4", "variant": "VARIANT_GPU", "accelerator": "L4",
+            "shape": "SHAPE_STANDARD", "supports_deploy": False, "deploy_mode": "keepalive_only",
+            "local_port": 0,
+        }), encoding="utf-8")
+        env = dict(os.environ)
+        env.pop("MCP_ACCT_BIN", None)
+        env.update({
+            "KA_DIR": tmpdir,
+            "KESTREL_HOME": tmpdir,
+            "COLAB_MCP_URL": f"http://127.0.0.1:{srv.server_address[1]}/mcp",
+            "KESTREL_COLAB_BIN": colab_bin,
+            "KESTREL_QUOTA_BACKOFF_FILE": os.path.join(tmpdir, "quota-backoff.json"),
+            "SNIPE_INTERVAL": "1",
+            "DISABLE_SYSTEMD_STOP": "1",
+            "DISABLE_SYSTEMD_RUN": "1",
+        })
+        return {"env": env, "calls": calls, "state": state, "colab_log": colab_log, "token": tok}
+
+    def test_helper_probe_single_process_frames_list_and_usage(self):
+        import subprocess as sp
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        helper = os.path.join(repo_root, "bin", "snipe_probe_round.py")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fx = self._make_ka(
+                tmpdir,
+                {"runtimes": [{"name": "runtimes/r-exist", "runtimeSpec": {
+                    "variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD"}}]},
+                balance="88.50 compute units",
+            )
+            proc = sp.run(
+                [self._venv_py(repo_root), helper, "--ka", tmpdir, "--acct", "primary_pro",
+                 "--token-file", fx["token"], "--colab-bin", fx["env"]["KESTREL_COLAB_BIN"], "probe", "--with-usage"],
+                capture_output=True, text=True, env=fx["env"], timeout=60,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            head, marker, usage = proc.stdout.partition("===SNIPE-PROBE-USAGE===\n")
+            self.assertTrue(marker, proc.stdout[:300])
+            self.assertEqual(json.loads(head)["runtimes"][0]["name"], "runtimes/r-exist")
+            self.assertIn("Current balance: 88.50", usage)
+            self.assertEqual([c[0] for c in fx["calls"]], ["list_runtimes"])
+            self.assertEqual(pathlib.Path(fx["colab_log"]).read_text(encoding="utf-8").strip().splitlines(), ["usage"])
+            self.assertNotIn("mock-access-token", proc.stdout + proc.stderr)
+
+    def test_helper_call_mode_passes_429_and_precondition_errors(self):
+        import subprocess as sp
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        helper = os.path.join(repo_root, "bin", "snipe_probe_round.py")
+        create_args = json.dumps({"runtime": {"runtimeSpec": {
+            "variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}}, "requestId": "req-1"})
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fx = self._make_ka(tmpdir, {"runtimes": []}, create_outcome="quota")
+            proc = sp.run(
+                [self._venv_py(repo_root), helper, "--ka", tmpdir, "--acct", "primary_pro",
+                 "call", "create_runtime", create_args],
+                capture_output=True, text=True, env=fx["env"], timeout=60,
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("FAILED_PRECONDITION: You already have too many active runtimes", proc.stderr)
+            self.assertNotIn("mock-access-token", proc.stdout + proc.stderr)
+            fx["state"]["create_outcome"] = "429"
+            env429 = dict(fx["env"], KESTREL_QUOTA_RETRY_BUDGET_SEC="0")
+            proc = sp.run(
+                [self._venv_py(repo_root), helper, "--ka", tmpdir, "--acct", "primary_pro",
+                 "call", "create_runtime", create_args],
+                capture_output=True, text=True, env=env429, timeout=60,
+            )
+            self.assertEqual(proc.returncode, 1)
+            self.assertIn("HTTP 429: Too many requests per minute", proc.stderr)
+
+    def test_helper_token_errors_exit_1_sanitized_for_probe_and_call(self):
+        import subprocess as sp
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        helper = os.path.join(repo_root, "bin", "snipe_probe_round.py")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fx = self._make_ka(tmpdir, {"runtimes": []})
+            tok = pathlib.Path(fx["token"])
+            # Corrupt token.json: ColabMCP.__init__ -> colab_token.headers raises
+            # ColabTokenError inside _open_mcp; probe must frame it as ERROR: + rc=1.
+            tok.write_text("{corrupt-not-json", encoding="utf-8")
+            proc = sp.run(
+                [self._venv_py(repo_root), helper, "--ka", tmpdir, "--acct", "primary_pro", "probe"],
+                capture_output=True, text=True, env=fx["env"], timeout=60,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("ERROR:", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+            self.assertNotIn("mock-secret", proc.stdout + proc.stderr)
+            # Missing token.json in call mode: same sanitized rc=1 contract.
+            tok.unlink()
+            proc = sp.run(
+                [self._venv_py(repo_root), helper, "--ka", tmpdir, "--acct", "primary_pro",
+                 "call", "list_runtimes", "{}"],
+                capture_output=True, text=True, env=fx["env"], timeout=60,
+            )
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("ERROR:", proc.stderr)
+            self.assertNotIn("Traceback", proc.stderr)
+            self.assertNotIn("mock-access-token", proc.stdout + proc.stderr)
+
+    def test_helper_probe_early_error_reaps_usage_thread_and_scratch_home(self):
+        import subprocess as sp
+        import time as time_mod
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        helper = os.path.join(repo_root, "bin", "snipe_probe_round.py")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fx = self._make_ka(tmpdir, {"runtimes": []}, list_outcome="error")
+            # A slow `colab usage` keeps the worker thread inside run_colab_cli
+            # (and its .cli-home-* scratch HOME alive) when list_runtimes fails
+            # first and cmd_probe returns early via _emit_list_error.
+            slow_bin = os.path.join(tmpdir, "slow_colab.sh")
+            pathlib.Path(slow_bin).write_text(
+                "#!/bin/bash\n"
+                f'printf "%s\\n" "$*" >> {fx["colab_log"]!r}\n'
+                "sleep 2\n"
+                "printf 'Current balance: 42.00 compute units\\n'\n",
+                encoding="utf-8",
+            )
+            os.chmod(slow_bin, 0o755)
+            env = dict(fx["env"], KESTREL_COLAB_BIN=slow_bin)
+            started = time_mod.monotonic()
+            proc = sp.run(
+                [self._venv_py(repo_root), helper, "--ka", tmpdir, "--acct", "primary_pro",
+                 "--colab-bin", slow_bin, "probe", "--with-usage"],
+                capture_output=True, text=True, env=env, timeout=60,
+            )
+            elapsed = time_mod.monotonic() - started
+            self.assertEqual(proc.returncode, 1, proc.stderr)
+            self.assertIn("ERROR:", proc.stderr)
+            self.assertIn("FAILED_PRECONDITION: runtime listing exploded", proc.stderr)
+            # finally-block join: the process waits out the slow usage worker ...
+            self.assertGreaterEqual(elapsed, 1.5)
+            # ... instead of exiting while colab_keyring still holds the scratch HOME.
+            self.assertEqual(list(pathlib.Path(tmpdir, "accounts", "primary_pro").glob(".cli-home-*")), [])
+            self.assertEqual(pathlib.Path(fx["colab_log"]).read_text(encoding="utf-8").strip().splitlines(), ["usage"])
+
+    def test_snipe_round_reuses_existing_runtime_via_helper(self):
+        import subprocess as sp
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        snipe_sh = os.path.join(repo_root, "scripts", "snipe.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fx = self._make_ka(
+                tmpdir,
+                {"runtimes": [{"name": "runtimes/r-exist-l4", "runtimeSpec": {
+                    "variant": "VARIANT_GPU", "accelerator": "L4", "shape": "SHAPE_STANDARD"}}]},
+            )
+            proc = sp.run(["bash", snipe_sh, "--slot", "pro-slot-01"], capture_output=True, text=True,
+                          env=fx["env"], timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertEqual(pathlib.Path(tmpdir, "bound", "pro-slot-01").read_text(encoding="utf-8").strip(),
+                             "runtimes/r-exist-l4")
+            self.assertEqual([c[0] for c in fx["calls"]], ["list_runtimes"])
+            self.assertEqual(pathlib.Path(fx["colab_log"]).read_text(encoding="utf-8").strip().splitlines(), ["usage"])
+            task = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+            self.assertEqual(task["status"], "online")
+            self.assertIn("found existing L4 runtime", pathlib.Path(tmpdir, "logs", "sniper_pro-slot-01.log").read_text(encoding="utf-8"))
+
+    def test_snipe_round_low_cu_guard_blocks_create(self):
+        import subprocess as sp
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        snipe_sh = os.path.join(repo_root, "scripts", "snipe.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fx = self._make_ka(tmpdir, {"runtimes": []}, balance="2.50 compute units")
+            proc = sp.run(["bash", snipe_sh, "--slot", "pro-slot-01"], capture_output=True, text=True,
+                          env=fx["env"], timeout=60)
+            self.assertEqual(proc.returncode, 75, proc.stderr + proc.stdout)
+            task = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+            self.assertEqual(task["status"], "stopped")
+            self.assertTrue(str(task.get("last_error") or "").startswith("low_cu_guard:"), task.get("last_error"))
+            self.assertEqual([c[0] for c in fx["calls"]], ["list_runtimes"])
+            self.assertFalse(os.path.exists(os.path.join(tmpdir, "bound", "pro-slot-01")))
+            self.assertIn("LOW_CU_GUARD", pathlib.Path(tmpdir, "logs", "sniper_pro-slot-01.log").read_text(encoding="utf-8"))
+
+    def test_snipe_round_creates_runtime_via_helper_call_mode(self):
+        import subprocess as sp
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        snipe_sh = os.path.join(repo_root, "scripts", "snipe.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fx = self._make_ka(tmpdir, {"runtimes": []}, balance="100.00 compute units", create_outcome="ok")
+            proc = sp.run(["bash", snipe_sh, "--slot", "pro-slot-01"], capture_output=True, text=True,
+                          env=fx["env"], timeout=60)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+            self.assertEqual(pathlib.Path(tmpdir, "bound", "pro-slot-01").read_text(encoding="utf-8").strip(),
+                             "runtimes/r-created-1")
+            self.assertEqual([c[0] for c in fx["calls"]], ["list_runtimes", "create_runtime"])
+            task = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+            self.assertEqual(task["status"], "online")
+            self.assertEqual(task["runtime_name"], "runtimes/r-created-1")
+            self.assertIn("ACQUIRED L4 runtime: runtimes/r-created-1",
+                          pathlib.Path(tmpdir, "logs", "sniper_pro-slot-01.log").read_text(encoding="utf-8"))
+
+    def test_snipe_round_quota_precondition_passthrough_exit_75(self):
+        import subprocess as sp
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        snipe_sh = os.path.join(repo_root, "scripts", "snipe.sh")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fx = self._make_ka(tmpdir, {"runtimes": []}, balance="100.00 compute units", create_outcome="quota")
+            proc = sp.run(["bash", snipe_sh, "--slot", "pro-slot-01"], capture_output=True, text=True,
+                          env=fx["env"], timeout=60)
+            self.assertEqual(proc.returncode, 75, proc.stderr + proc.stdout)
+            task = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+            self.assertEqual(task["status"], "quota_capped")
+            self.assertIn("QUOTA_CAPPED",
+                          pathlib.Path(tmpdir, "logs", "sniper_pro-slot-01.log").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

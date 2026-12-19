@@ -58,7 +58,7 @@ if _EXAMPLES_DIR not in sys.path:
     sys.path.insert(0, _EXAMPLES_DIR)
 import _hook_common  # noqa: E402  shared embedded remote code
 PROFILES_PATH = _DEFAULT_PROFILES_PATH
-SAFE_ID_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+SAFE_ID_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 VALID_PHASES = ("full", "prepull", "cutover", "rollback")
 FORBIDDEN_RAM_FS = {"tmpfs", "ramfs", "devtmpfs"}
 REMOTE_SWAP_ROOT = "/content/kestrel-swap"
