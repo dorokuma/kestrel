@@ -69,6 +69,122 @@ def _write_two_account_fixture(dst_path: str) -> str:
     return dst_path
 
 
+def _proc_tree_snapshot() -> dict[int, tuple[str, int, int]]:
+    """Return {pid: (state, ppid, pgid)} from /proc for test process-tree cleanup."""
+    table: dict[int, tuple[str, int, int]] = {}
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            raw = pathlib.Path(f"/proc/{entry}/stat").read_text(encoding="utf-8")
+            fields = raw[raw.rfind(")") + 2 :].split()
+            table[int(entry)] = (fields[0], int(fields[1]), int(fields[2]))
+        except (OSError, IndexError, ValueError):
+            continue
+    return table
+
+
+def _proc_cmdline(pid: int) -> str:
+    try:
+        return pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def _collect_cleanup_targets(roots: set[int], markers: tuple[str, ...]) -> tuple[set[int], set[int]]:
+    """Expand roots with descendants, owned process groups and marker-matching orphans."""
+    table = _proc_tree_snapshot()
+    found = set(roots)
+    if markers:
+        for entry in os.listdir("/proc"):
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid in found or pid in (1, os.getpid(), os.getppid()):
+                continue
+            if any(m in _proc_cmdline(pid) for m in markers if m):
+                found.add(pid)
+    pgids = {p for p in found if table.get(p, ("", 0, 0))[2] == p and p != os.getpgrp()}
+    changed = True
+    while changed:
+        changed = False
+        for pid, (_state, ppid, pgid) in table.items():
+            if pid in found or pid in (1, os.getpid()):
+                continue
+            if ppid in found or pgid in pgids:
+                found.add(pid)
+                if pgid == pid and pid != os.getpgrp():
+                    pgids.add(pid)
+                changed = True
+    found.discard(os.getpid())
+    found.discard(1)
+    found.discard(os.getppid())
+    pgids.discard(os.getpgrp())
+    pgids.discard(os.getppid())
+    return found, pgids
+
+
+def _pid_running(pid: int) -> bool:
+    """True only for live non-zombie processes."""
+    try:
+        raw = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+        return raw[raw.rfind(")") + 2 :].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+def _terminate_test_procs(targets: object = (), markers: object = (), grace: float = 2.0) -> None:
+    """LIFO test cleanup: TERM process trees + owned groups, bounded wait, KILL, reap."""
+    import signal
+    import time
+
+    pops = []
+    roots: set[int] = set()
+    for t in targets:
+        if hasattr(t, "wait"):
+            pops.append(t)
+            pid = int(t.pid)
+        else:
+            pid = int(t)
+        if pid > 1:
+            roots.add(pid)
+    marker_tuple = tuple(str(m) for m in markers if m)
+    found, pgids = _collect_cleanup_targets(roots, marker_tuple)
+    for pgid in pgids:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except OSError:
+            pass
+    for pid in found:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline and any(_pid_running(p) for p in found):
+        time.sleep(0.05)
+    found, extra_pgids = _collect_cleanup_targets(roots | found, marker_tuple)
+    pgids |= extra_pgids
+    for pgid in pgids:
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+    for pid in found:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    for proc in pops:
+        try:
+            proc.wait(timeout=2.0)
+        except Exception:
+            pass
+    deadline = time.monotonic() + grace
+    while time.monotonic() < deadline and any(_pid_running(p) for p in found):
+        time.sleep(0.05)
+
+
 class TimelineAndNoiseTest(unittest.TestCase):
     def _make_profile(self, log_file: str) -> dict:
         return {
@@ -7154,6 +7270,127 @@ class AuditSecurityReliabilityRegressionTest(unittest.TestCase):
             self.assertFalse(os.path.isfile(os.path.join(tmp, "bound", "pro-slot-01")))
             self.assertFalse(os.path.isfile(os.path.join(tmp, "state", "pro-slot-01", "stop-pending")))
 
+    def test_keepalive_sigterm_reaps_stubborn_grandchild_tree(self) -> None:
+        import shutil
+        import signal as sig_mod
+        import subprocess as sp
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            shutil.copytree(os.path.join(_REPO_ROOT, "bin"), os.path.join(tmp, "bin"))
+            shutil.copy2(os.path.join(_REPO_ROOT, "keepalive.sh"), os.path.join(tmp, "keepalive.sh"))
+            pathlib.Path(tmp, "profiles.json").write_text(json.dumps({"accounts": {}}), encoding="utf-8")
+            for d in ("want", "bound", "dead", "logs", "state"):
+                os.makedirs(os.path.join(tmp, d), exist_ok=True)
+            fakebin = os.path.join(tmp, "fakebin")
+            os.makedirs(fakebin, exist_ok=True)
+            fake_sleep = os.path.join(fakebin, "sleep")
+            pathlib.Path(fake_sleep).write_text(
+                "#!/bin/bash\n"
+                "if [ \"${1:-}\" = \"240\" ]; then\n"
+                "  bash -c 'trap \"\" TERM; sleep 60 & echo $! > \"$STUBBORN_F\"; wait' &\n"
+                "  printf '%s\\n' \"$!\" > \"$CPID_F\"\n"
+                "  wait \"$!\"\n"
+                "  exit 0\n"
+                "fi\n"
+                "exec /bin/sleep \"$@\"\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_sleep, 0o755)
+            cpid_f = os.path.join(tmp, "cpid")
+            stubborn_f = os.path.join(tmp, "stubborn")
+            env = dict(
+                os.environ,
+                KESTREL_HOME=tmp,
+                KESTREL_INTERVAL="240",
+                PATH=fakebin + os.pathsep + os.environ.get("PATH", ""),
+                KESTREL_SKIP_CU_CHECK="1",
+                CPID_F=cpid_f,
+                STUBBORN_F=stubborn_f,
+            )
+            proc = sp.Popen(
+                ["bash", os.path.join(tmp, "keepalive.sh")], env=env, stdout=sp.DEVNULL, stderr=sp.DEVNULL
+            )
+            try:
+                for _ in range(200):
+                    if os.path.isfile(cpid_f) and os.path.isfile(stubborn_f) and pathlib.Path(stubborn_f).read_text(encoding="utf-8").strip():
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(os.path.isfile(cpid_f), "keepalive never reached the interval sleep")
+                self.assertTrue(os.path.isfile(stubborn_f), "stubborn grandchild never spawned")
+                cpid = int(pathlib.Path(cpid_f).read_text(encoding="utf-8").strip())
+                gpid = int(pathlib.Path(stubborn_f).read_text(encoding="utf-8").strip())
+                self.assertTrue(_pid_running(gpid))
+                proc.send_signal(sig_mod.SIGTERM)
+                self.assertEqual(proc.wait(timeout=10), 0)
+                self.assertFalse(_pid_running(gpid), "stubborn grandchild survived keepalive SIGTERM exit")
+                self.assertFalse(_pid_running(cpid), "keepalive interval child must be reaped")
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+                for pf in (cpid_f, stubborn_f):
+                    if os.path.isfile(pf):
+                        try:
+                            pid = int(pathlib.Path(pf).read_text(encoding="utf-8").strip())
+                        except ValueError:
+                            continue
+                        if _pid_running(pid):
+                            os.kill(pid, 9)
+                _terminate_test_procs([], [tmp])
+
+    def test_collect_cleanup_targets_marker_scan_finds_setsid_orphan_and_terminates_it(self) -> None:
+        import signal as sig_mod
+        import subprocess as sp
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            script = os.path.join(tmp, "orphan.sh")
+            pidfile = os.path.join(tmp, "orphan.pid")
+            pathlib.Path(script).write_text(
+                "#!/bin/bash\n"
+                "trap '' TERM\n"
+                "printf '%s\\n' \"$$\" > \"$1\"\n"
+                "while :; do sleep 5; done\n",
+                encoding="utf-8",
+            )
+            os.chmod(script, 0o755)
+            launcher = sp.Popen(
+                ["setsid", "--fork", "bash", script, pidfile, tmp],
+                stdout=sp.DEVNULL,
+                stderr=sp.DEVNULL,
+            )
+            orphan_pid = 0
+            try:
+                launcher.wait(timeout=10)
+                for _ in range(200):
+                    if os.path.isfile(pidfile):
+                        raw = pathlib.Path(pidfile).read_text(encoding="utf-8").strip()
+                        if raw.isdigit():
+                            orphan_pid = int(raw)
+                            break
+                    time.sleep(0.05)
+                self.assertGreater(orphan_pid, 1, "setsid orphan never wrote its pid")
+                self.assertTrue(_pid_running(orphan_pid), "setsid orphan is not running")
+                self.assertIn(tmp, _proc_cmdline(orphan_pid), "orphan cmdline must carry the marker path")
+                found, pgids = _collect_cleanup_targets(set(), (tmp,))
+                self.assertIn(orphan_pid, found, "marker scan must collect the setsid orphan")
+                for own in (os.getpid(), os.getppid(), os.getpgrp()):
+                    self.assertNotIn(own, found, f"collector leaked own pid {own}")
+                    self.assertNotIn(own, pgids, f"collector leaked own pgid {own}")
+                _terminate_test_procs([], [tmp])
+                self.assertFalse(_pid_running(orphan_pid), "setsid orphan survived _terminate_test_procs")
+            finally:
+                if orphan_pid > 1 and _pid_running(orphan_pid):
+                    for killer in (os.killpg, os.kill):
+                        try:
+                            killer(orphan_pid, sig_mod.SIGKILL)
+                        except OSError:
+                            pass
+                if launcher.poll() is None:
+                    launcher.kill()
+                    launcher.wait(timeout=5)
+
 
 class SimplifyCommonLocksUpgradeRegressionTest(unittest.TestCase):
     """Regressions for the lock-decoupling / shared-module / lossless-upgrade changes."""
@@ -8821,13 +9058,15 @@ class DualModelHardeningRegressionTest(unittest.TestCase):
         pres_fn = ns["_is_preserved_server_pid"]
 
         with tempfile.TemporaryDirectory() as tmp:
+            fixture_targets: list[object] = []
+            self.addCleanup(_terminate_test_procs, fixture_targets, [tmp])
             pidf = os.path.join(tmp, "engine.pid")
             # wrapper W in its own session; engine E = setsid child (fresh pgid, ppid = W)
             wrapper = sp.Popen(
                 ["/bin/bash", "-c", f'setsid sleep 20 & echo $! > {pidf!r}; wait'],
                 start_new_session=True,
             )
-            self.addCleanup(lambda: wrapper.kill() if wrapper.poll() is None else None)
+            fixture_targets.append(wrapper)
             e_pid = 0
             for _ in range(60):
                 if os.path.isfile(pidf):
@@ -8835,6 +9074,7 @@ class DualModelHardeningRegressionTest(unittest.TestCase):
                     break
                 time.sleep(0.05)
             self.assertGreater(e_pid, 1)
+            fixture_targets.append(e_pid)
             w_pid = wrapper.pid
             # old rule (pid or pgid match) failed E: setsid gave it a fresh pgid
             self.assertNotEqual(os.getpgid(e_pid), os.getpgid(w_pid))
@@ -8842,7 +9082,7 @@ class DualModelHardeningRegressionTest(unittest.TestCase):
             self.assertTrue(pres_fn(w_pid, w_pid, os.getpgid(w_pid)))
             # unrelated setsid session reparented to init is NOT preserved
             orphan = sp.Popen(["setsid", "sleep", "20"], start_new_session=True)
-            self.addCleanup(lambda: orphan.kill() if orphan.poll() is None else None)
+            fixture_targets.append(orphan)
             self.assertFalse(pres_fn(orphan.pid, w_pid, os.getpgid(w_pid)))
             # preserve_spid<=0 disables preservation entirely
             self.assertFalse(pres_fn(e_pid, 0, 0))
@@ -9059,9 +9299,19 @@ class DualModelHardeningRegressionTest(unittest.TestCase):
                 except OSError:
                     return False
 
+            fixture_targets: list[object] = []
+            self.addCleanup(_terminate_test_procs, fixture_targets, [tmp])
+
+            def _record_aux_pids() -> None:
+                for pf in (os.path.join(tmp, "remote/direct/tunnel.pid"), child_pid_f):
+                    if os.path.isfile(pf):
+                        fixture_targets.append(int(pathlib.Path(pf).read_text(encoding="utf-8").split()[0]))
+
             _run_hs(False)
             wrapper_pid = int(pathlib.Path(tmp, "remote/direct/server.pid").read_text(encoding="utf-8").split()[0])
             engine_pid = int(pathlib.Path(engine_pid_f).read_text(encoding="utf-8").strip())
+            fixture_targets.extend([wrapper_pid, engine_pid])
+            _record_aux_pids()
             self.assertGreater(wrapper_pid, 1)
             self.assertGreater(engine_pid, 1)
             self.assertNotEqual(os.getpgid(engine_pid), os.getpgid(wrapper_pid), "fixture must reproduce the setsid pgid split")
@@ -9084,10 +9334,12 @@ class DualModelHardeningRegressionTest(unittest.TestCase):
                         if ppid <= 1:
                             break
                 time.sleep(0.05)
+            fixture_targets.append(orphan_pid)
             self.assertGreater(orphan_pid, 1)
             self.assertTrue(_pid_alive(orphan_pid), "orphan basalt must be alive before the force reload")
 
             _run_hs(True)
+            _record_aux_pids()
 
             # P0-1 core: the preserved wrapper AND its setsid'd engine survive the force retire
             self.assertTrue(_pid_alive(wrapper_pid), "wrapper must survive same-spec --force")
@@ -9105,13 +9357,6 @@ class DualModelHardeningRegressionTest(unittest.TestCase):
             task = json.loads(pathlib.Path(tmp, "state/tasks/ultra-slot-01.json").read_text(encoding="utf-8"))
             self.assertEqual(task["status"], "online")
             self.assertEqual(task.get("extra_local_ports"), [l_port2])
-
-            for pid in (wrapper_pid, engine_pid, orphan_pid):
-                try:
-                    os.kill(pid, 15)
-                except OSError:
-                    pass
-            time.sleep(0.3)
             _ = llama_server_hook
 
     # ---------------- P0-2: deferred-health timeout + multi-port host health gate ----------------
@@ -9333,6 +9578,9 @@ class DualModelHardeningRegressionTest(unittest.TestCase):
         wrapper_path = os.path.join(tempfile.gettempdir(), f"dual_wrapper_p11_{os.getpid()}.sh")
         pathlib.Path(wrapper_path).write_text(mod.DUAL_WRAPPER, encoding="utf-8")
         self.addCleanup(lambda: pathlib.Path(wrapper_path).unlink(missing_ok=True))
+        fixture_targets: list[object] = []
+        fixture_markers: list[str] = []
+        self.addCleanup(_terminate_test_procs, fixture_targets, fixture_markers)
 
         def _free_pair() -> tuple[int, int]:
             with socket.socket() as s:
@@ -9394,9 +9642,10 @@ class DualModelHardeningRegressionTest(unittest.TestCase):
         # Scenario A: healthy both sides; killing M2 restarts ONLY M2 in place; SIGTERM exits 0
         with tempfile.TemporaryDirectory() as tmp:
             self._write_fake_dual_stack(tmp)
+            fixture_markers.append(tmp)
             m1_port, m2_port = _free_pair()
             proc, lines = _start_wrapper(tmp, m1_port, {})
-            self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+            fixture_targets.append(proc)
             self.assertTrue(_wait_line(lines, "DUAL_BOTH_READY", proc), "\n".join(lines))
             m1_pid, m2_pid = _read_pid(tmp, "m1.pid"), _read_pid(tmp, "m2.pid")
             m2_sidecar = _read_pid(tmp, "m2.sidecar")
@@ -9422,10 +9671,11 @@ class DualModelHardeningRegressionTest(unittest.TestCase):
         # Scenario B: M2 startup health timeout -> shutdown with exit 1, M1 not left running
         with tempfile.TemporaryDirectory() as tmp:
             self._write_fake_dual_stack(tmp, m2_never_healthy=True)
+            fixture_markers.append(tmp)
             m1_port, _m2_port = _free_pair()
             env_extra = {"DUAL_HEALTH_TIMEOUT_M2": "2"}
             proc, lines = _start_wrapper(tmp, m1_port, env_extra)
-            self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+            fixture_targets.append(proc)
             rc = proc.wait(timeout=40)
             joined = "\n".join(lines)
             self.assertEqual(rc, 1, "startup health timeout must exit 1, not mask as clean stop")
@@ -9438,9 +9688,10 @@ class DualModelHardeningRegressionTest(unittest.TestCase):
         # Scenario C: M1 flapping dies 4x -> restart budget (3 per window) exhausted -> exit 1
         with tempfile.TemporaryDirectory() as tmp:
             self._write_fake_dual_stack(tmp, m1_die_after="2")
+            fixture_markers.append(tmp)
             m1_port, m2_port = _free_pair()
             proc, lines = _start_wrapper(tmp, m1_port, {"DUAL_TEST_M1_DIE_AFTER": "2"})
-            self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+            fixture_targets.append(proc)
             self.assertTrue(_wait_line(lines, "DUAL_SIDE_RESTART_BUDGET_EXHAUSTED side=model1", proc, timeout=90.0), "\n".join(lines))
             rc = proc.wait(timeout=20)
             joined = "\n".join(lines)
@@ -9931,22 +10182,18 @@ class GateFixRegressionTest(unittest.TestCase):
                 self.assertIn("LLAMA_SERVER_READY:dual-gate:m1", r.stdout)
                 return pathlib.Path(pidf).read_text(encoding="utf-8").split()[0]
 
-            def _kill_tree(pid: int) -> None:
-                for sig in (9,):
-                    try:
-                        os.kill(pid, sig)
-                    except OSError:
-                        pass
+            fixture_targets: list[object] = []
+            self.addCleanup(_terminate_test_procs, fixture_targets, [tmp])
 
             spid1 = int(_run_cutover(False))
-            self.addCleanup(lambda: _kill_tree(spid1))
+            fixture_targets.append(spid1)
             self.assertTrue(self._alive(spid1))
 
             # M2 flips to 503 while M1 stays 200: a --force cutover must NOT reuse
             # via same_server_spec (old single-port probe would have kept it).
             pathlib.Path(flag2).write_text("503", encoding="utf-8")
             spid2 = int(_run_cutover(True))
-            self.addCleanup(lambda: _kill_tree(spid2))
+            fixture_targets.append(spid2)
             self.assertNotEqual(spid2, spid1, "M2=503 must force a rebuild instead of same-spec reuse")
             self.assertFalse(self._alive(spid1), "old server tree must be torn down on rebuild")
             self.assertTrue(self._alive(spid2))
@@ -9993,16 +10240,18 @@ class GateFixRegressionTest(unittest.TestCase):
                 "sleep 300\n",
                 encoding="utf-8",
             )
+            fixture_targets: list[object] = []
+            self.addCleanup(_terminate_test_procs, fixture_targets, [tmp])
             # H: the healthy OTHER side (different port + runtime token) -- must survive.
             h = sp.Popen(
                 [sys.executable, "-c", "import time; time.sleep(300)", "--port", str(p2), "/content/basalt-v090-runtime/bin/basalt"],
                 start_new_session=True,
             )
-            self.addCleanup(lambda: h.kill() if h.poll() is None else None)
+            fixture_targets.append(h)
             # P = the engine: start_new_session makes THIS bash the session leader
             # (pgid=sid=pid), exactly like the wrapper's setsid'd engines.
             p_proc = sp.Popen(["/bin/bash", os.path.join(tmp, "p.sh")], start_new_session=True)
-            self.addCleanup(lambda: p_proc.kill() if p_proc.poll() is None else None)
+            fixture_targets.append(p_proc)
             g_pid = 0
             dl = time.monotonic() + 10
             while time.monotonic() < dl:
@@ -10011,6 +10260,7 @@ class GateFixRegressionTest(unittest.TestCase):
                     if g_pid > 1:
                         break
                 time.sleep(0.05)
+            fixture_targets.append(g_pid)
             self.assertGreater(g_pid, 1, "grandchild never spawned")
             self.assertTrue(self._alive(g_pid))
             # engine P is alive; X (the grandchild's parent) has exited, so G is
@@ -10079,8 +10329,10 @@ class GateFixRegressionTest(unittest.TestCase):
                 "sleep 600\n",
                 encoding="utf-8",
             )
+            fixture_targets: list[object] = []
+            self.addCleanup(_terminate_test_procs, fixture_targets, [tmp])
             w = sp.Popen(["/bin/bash", os.path.join(tmp, "w.sh")], start_new_session=True)
-            self.addCleanup(lambda: w.kill() if w.poll() is None else None)
+            fixture_targets.append(w)
             p_pid = 0
             v_pid = 0
             dl = time.monotonic() + 10
@@ -10091,6 +10343,7 @@ class GateFixRegressionTest(unittest.TestCase):
                     if p_pid > 1 and v_pid > 1:
                         break
                 time.sleep(0.05)
+            fixture_targets.extend([p_pid, v_pid])
             self.assertGreater(p_pid, 1)
             self.assertGreater(v_pid, 1)
             # wait until X died and V reparented (ppid changed) so V is a genuine
@@ -10125,37 +10378,6 @@ class GateFixRegressionTest(unittest.TestCase):
             self.assertTrue(self._alive(p_pid), "killpg must NOT take down the live preserved setsid engine sharing the victim's pgid")
             self.assertTrue(self._alive(w.pid), "the preserved wrapper must survive")
 
-            # Nuke the WHOLE fixture trees: w/P each own a `sleep 600` child that
-            # would otherwise survive as an orphan holding the test process's
-            # stdio pipes open (stalling any consumer of this test's output).
-            # Two-phase: walk the full descendant tree FIRST (while w is still
-            # alive and P is still linked under it), then kill everything --
-            # killing a parent first lets init reap it instantly and its
-            # children get orphaned before they can ever be discovered.
-            def _nuke(pid: int) -> None:
-                stack, seen = [pid], set()
-                while stack:
-                    cur = stack.pop()
-                    if cur in seen:
-                        continue
-                    seen.add(cur)
-                    for entry in os.listdir("/proc"):
-                        if not entry.isdigit():
-                            continue
-                        try:
-                            st = pathlib.Path(f"/proc/{entry}/stat").read_text(encoding="utf-8")
-                            if int(st[st.rfind(")") + 2 :].split()[1]) == cur:
-                                stack.append(int(entry))
-                        except (OSError, ValueError, IndexError):
-                            continue
-                for cur in seen:
-                    try:
-                        os.kill(cur, 9)
-                    except OSError:
-                        pass
-
-            for pid in (w.pid, p_pid, v_pid):
-                _nuke(pid)
 
     def test_r3_wait_health_detects_dead_engine_pid_fast(self):
         import socket
@@ -10198,8 +10420,10 @@ class GateFixRegressionTest(unittest.TestCase):
             )
             os.makedirs(env["ENGINE_PID_DIR"], exist_ok=True)
             t0 = time.monotonic()
+            fixture_targets: list[object] = []
+            self.addCleanup(_terminate_test_procs, fixture_targets, [tmp])
             proc = sp.Popen(["bash", wrapper_path, str(m1_port)], env=env, stdout=sp.PIPE, stderr=sp.STDOUT, text=True)
-            self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+            fixture_targets.append(proc)
             rc = proc.wait(timeout=40)
             joined = (proc.stdout.read() if proc.stdout else "")
             elapsed = time.monotonic() - t0
@@ -10208,6 +10432,7 @@ class GateFixRegressionTest(unittest.TestCase):
             self.assertIn("DUAL_SHUTDOWN_DONE rc=1", joined)
             self.assertLess(elapsed, 30, f"must not burn the full 60s timeout; elapsed={elapsed:.1f}s")
             m1_pid = int(pathlib.Path(env["ENGINE_PID_DIR"], "m1.pid").read_text(encoding="utf-8").strip())
+            fixture_targets.append(m1_pid)
             time.sleep(0.3)
             self.assertFalse(self._alive(m1_pid))
 
@@ -10606,8 +10831,10 @@ class GateFixRegressionTest(unittest.TestCase):
                 ENGINE_PID_DIR=os.path.join(tmp, "pids"),
                 GRANDPID_FILE=os.path.join(tmp, "g.pid"),
             )
+            fixture_targets: list[object] = []
+            self.addCleanup(_terminate_test_procs, fixture_targets, [tmp])
             proc = sp.Popen(["bash", wrapper_path, str(m1_port)], env=env, stdout=sp.PIPE, stderr=sp.STDOUT, text=True)
-            self.addCleanup(lambda: proc.kill() if proc.poll() is None else None)
+            fixture_targets.append(proc)
             rc = proc.wait(timeout=40)
             joined = proc.stdout.read() if proc.stdout else ""
             g_pid = 0
@@ -10618,13 +10845,14 @@ class GateFixRegressionTest(unittest.TestCase):
                 except ValueError:
                     g_pid = 0
             if g_pid > 1:
-                self.addCleanup(lambda: os.kill(g_pid, 9) if self._alive(g_pid) else None)
+                fixture_targets.append(g_pid)
             self.assertEqual(rc, 1)
             self.assertIn("DUAL_MODEL1_READY", joined)
             self.assertIn("DUAL_HEALTH_PROCESS_DEAD model2", joined)
             self.assertIn("DUAL_SHUTDOWN_DONE rc=1", joined)
             self.assertGreater(g_pid, 1, "M2 must have spawned its second-setsid grandchild before dying")
             m1_pid = int(pathlib.Path(env["ENGINE_PID_DIR"], "m1.pid").read_text(encoding="utf-8").strip())
+            fixture_targets.append(m1_pid)
             time.sleep(0.3)
 
             def _gone(pid: int) -> bool:
@@ -10687,14 +10915,16 @@ class GateFixRegressionTest(unittest.TestCase):
                 "exit 0\n",
                 encoding="utf-8",
             )
+            fixture_targets: list[object] = []
+            self.addCleanup(_terminate_test_procs, fixture_targets, [tmp])
             # H: the healthy OTHER side (different port + runtime) -- must survive.
             h = sp.Popen(
                 [sys.executable, "-c", "import time; time.sleep(300)", "--port", str(p2), "/content/basalt-v090-runtime/bin/basalt"],
                 start_new_session=True,
             )
-            self.addCleanup(lambda: h.kill() if h.poll() is None else None)
+            fixture_targets.append(h)
             p_proc = sp.Popen(["/bin/bash", os.path.join(tmp, "p.sh")], start_new_session=True)
-            self.addCleanup(lambda: p_proc.kill() if p_proc.poll() is None else None)
+            fixture_targets.append(p_proc)
             g_pid = c_pid = 0
             dl = time.monotonic() + 10
             while time.monotonic() < dl:
@@ -10704,6 +10934,7 @@ class GateFixRegressionTest(unittest.TestCase):
                     if g_pid > 1 and c_pid > 1:
                         break
                 time.sleep(0.05)
+            fixture_targets.extend([g_pid, c_pid])
             self.assertGreater(g_pid, 1, "second-setsid leader never spawned")
             self.assertGreater(c_pid, 1, "tokenless worker never spawned")
             p_proc.wait(timeout=10)  # engine parent exits -> G reparents to pid 1
@@ -10758,11 +10989,13 @@ class GateFixRegressionTest(unittest.TestCase):
                 "exit 0\n",
                 encoding="utf-8",
             )
+            fixture_targets: list[object] = []
+            self.addCleanup(_terminate_test_procs, fixture_targets, [tmp])
             # H: the healthy side, SAME binary path, different port -- survives.
             h = sp.Popen([rt, "serve", "model", "--host", "127.0.0.1", "--port", str(p2)], start_new_session=True)
-            self.addCleanup(lambda: os.killpg(h.pid, 9) if self._alive(h.pid) else None)
+            fixture_targets.append(h)
             p_proc = sp.Popen(["/bin/bash", os.path.join(tmp, "p.sh")], start_new_session=True)
-            self.addCleanup(lambda: p_proc.kill() if p_proc.poll() is None else None)
+            fixture_targets.append(p_proc)
             g_pid = 0
             dl = time.monotonic() + 10
             while time.monotonic() < dl:
@@ -10771,6 +11004,7 @@ class GateFixRegressionTest(unittest.TestCase):
                     if g_pid > 1:
                         break
                 time.sleep(0.05)
+            fixture_targets.append(g_pid)
             self.assertGreater(g_pid, 1, "second-setsid grandchild never spawned")
             p_proc.wait(timeout=10)
             time.sleep(0.3)

@@ -358,7 +358,71 @@ fi
 KA_TMP=$(mktemp /tmp/kestrel_ka_code.XXXXXX.py)
 OUT=$(mktemp /tmp/kestrel_ka_out.XXXXXX)
 cleanup(){ rm -f "$OUT" "$OUT.s" "$KA_TMP" "$PID.$$"; [ "$(cat "$PID" 2>/dev/null)" = "$$" ] && rm -f "$PID"; }
-cpid=""; trap cleanup EXIT; trap 'log "keepalive stopped by signal"; [ -n "$cpid" ] && { pkill -TERM -P "$cpid" 2>/dev/null || true; kill -TERM "$cpid" 2>/dev/null || true; }; exit 0' TERM INT HUP
+_ka_collect_descendants(){
+  local parent="$1" child
+  for child in $(pgrep -P "$parent" 2>/dev/null || true); do
+    _ka_collect_descendants "$child"
+    printf '%s\n' "$child"
+  done
+}
+_ka_pid_alive(){
+  local p="$1" line="" rest=""
+  [ -n "$p" ] || return 1
+  if { read -r line < "/proc/$p/stat"; } 2>/dev/null; then
+    rest="${line##*) }"
+    case "${rest%% *}" in
+      Z|X) return 1 ;;
+      *) return 0 ;;
+    esac
+  fi
+  kill -0 "$p" 2>/dev/null
+}
+_ka_terminate_tree(){
+  local pid="$1" grace="${2:-3}"
+  [ -n "$pid" ] || return 0
+  local -a tree=() extra=()
+  mapfile -t tree < <(_ka_collect_descendants "$pid")
+  local p alive=1
+  for p in "${tree[@]}" "$pid"; do
+    [ -n "$p" ] && kill -TERM "$p" 2>/dev/null || true
+  done
+  local dead_ms=$(( $(date +%s%3N) + grace * 1000 ))
+  while [ "$(date +%s%3N)" -lt "$dead_ms" ]; do
+    alive=0
+    for p in "${tree[@]}" "$pid"; do
+      if _ka_pid_alive "$p"; then alive=1; break; fi
+    done
+    [ "$alive" -eq 0 ] && break
+    sleep 0.1
+  done
+  if [ "$alive" -eq 1 ]; then
+    local q
+    for p in "${tree[@]}" "$pid"; do
+      _ka_pid_alive "$p" || continue
+      mapfile -t extra < <(_ka_collect_descendants "$p")
+      for q in "${extra[@]}"; do
+        [ -n "$q" ] && kill -KILL "$q" 2>/dev/null || true
+      done
+    done
+    for p in "${tree[@]}" "$pid"; do
+      if _ka_pid_alive "$p"; then
+        kill -KILL "$p" 2>/dev/null || true
+      fi
+    done
+  fi
+}
+_ka_on_signal(){
+  trap '' TERM INT HUP
+  log "keepalive stopped by signal"
+  local _cp="$cpid"
+  cpid=""
+  if [ -n "$_cp" ]; then
+    _ka_terminate_tree "$_cp" 3
+    wait "$_cp" 2>/dev/null || true
+  fi
+  exit 0
+}
+cpid=""; trap cleanup EXIT; trap _ka_on_signal TERM INT HUP
 log(){
   local line; line="$(date '+%F %T') $*"
   echo "$line" >> "$LOG"
