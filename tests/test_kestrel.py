@@ -8731,6 +8731,78 @@ class DualModelHardeningRegressionTest(unittest.TestCase):
         spec.loader.exec_module(mod)
         return mod
 
+    def _check_hf_venv_bootstrap(self, uv):
+        import subprocess as sp
+
+        mod = self._load_bootstrap_mod()
+        with tempfile.TemporaryDirectory() as tmp:
+            venv = pathlib.Path(tmp, "hf-venv")
+            python, cli = venv / "bin/python", venv / "bin/hf"
+            python.parent.mkdir(parents=True)
+            stale = venv / "partial"
+            stale.touch()
+            if uv:
+                python.symlink_to(venv / "missing-python")  # A broken interpreter is unusable.
+            create = ([uv, "venv", "--clear", str(venv)] if uv else
+                      [sys.executable, "-m", "venv", str(venv)])
+            install = ([uv, "pip", "install", "--python", str(python),
+                        "huggingface_hub", "hf_transfer"] if uv else
+                       [str(python), "-m", "pip", "install", "--disable-pip-version-check",
+                        "huggingface_hub", "hf_transfer"])
+            check = [str(python), "-c", "import huggingface_hub, hf_transfer"]
+            env = dict(os.environ)
+            installed = False
+
+            def fake_subprocess(args, **kwargs):
+                nonlocal installed
+                self.assertEqual(kwargs["env"], env)
+                if uv and args[:3] == [sys.executable, "-m", "venv"]:
+                    return sp.CompletedProcess(args=args, returncode=1, stdout=b"",
+                                               stderr=b"ensurepip is not available")
+                if args == create:
+                    python.parent.mkdir(parents=True, exist_ok=True)
+                    python.touch()
+                    python.chmod(0o755)
+                elif args == install:
+                    cli.touch()
+                    cli.chmod(0o755)
+                    installed = True
+                elif args == check:
+                    return sp.CompletedProcess(
+                        args=args, returncode=int(not installed), stdout=b"",
+                        stderr=b"" if installed else b"ModuleNotFoundError: huggingface_hub",
+                    )
+                else:
+                    self.fail(f"unexpected bootstrap command: {args}")
+                return sp.CompletedProcess(args=args, returncode=0, stdout=b"", stderr=b"")
+
+            with (
+                mock.patch.object(mod, "HF_VENV", venv),
+                mock.patch.object(mod.shutil, "which", return_value=uv) as which,
+                mock.patch.object(mod.subprocess, "run", side_effect=fake_subprocess) as proc,
+            ):
+                self.assertEqual(mod.ensure_hf(env), cli)
+                self.assertEqual([call.args[0] for call in proc.call_args_list],
+                                 [create, check, install])
+                self.assertFalse(stale.exists(), "partial venv must be cleared before creation")
+                which.assert_called_once_with("uv")
+                self.assertTrue(os.access(python, os.X_OK))
+                self.assertTrue(os.access(cli, os.X_OK))
+                installed = False  # Import failure must trigger repair even with an existing CLI.
+                proc.reset_mock()
+                self.assertEqual(mod.ensure_hf(env), cli)
+                self.assertEqual([call.args[0] for call in proc.call_args_list], [check, install])
+                proc.reset_mock()
+                self.assertEqual(mod.ensure_hf(env), cli)
+                proc.assert_called_once_with(check, stdout=sp.DEVNULL, stderr=sp.DEVNULL, env=env)
+                self.assertEqual(which.call_args_list, [mock.call("uv")] * 3)
+
+    def test_ensure_hf_prefers_uv_without_ensurepip_and_is_idempotent(self):
+        self._check_hf_venv_bootstrap(uv="/tools/uv")
+
+    def test_ensure_hf_falls_back_to_venv_and_pip(self):
+        self._check_hf_venv_bootstrap(uv=None)
+
     # ---------------- P0-1: setsid descendants survive same-spec --force retire ----------------
 
     def test_p01_is_preserved_server_pid_walks_ppid_ancestors(self):

@@ -650,13 +650,26 @@ def disk_guard():
 
 def ensure_hf(env):
     python, cli = HF_VENV / 'bin/python', HF_VENV / 'bin/hf'
-    if not python.is_file():
-        run([sys.executable, '-m', 'venv', str(HF_VENV)], env=env)
+    uv = shutil.which('uv')
+    if not python.is_file() or not os.access(python, os.X_OK):
+        # Discard partial environments without following a symlink to another tree.
+        if HF_VENV.is_symlink():
+            HF_VENV.unlink()
+        elif HF_VENV.exists():
+            shutil.rmtree(HF_VENV)
+        if uv:
+            run([uv, 'venv', '--clear', str(HF_VENV)], env=env)
+        else:
+            run([sys.executable, '-m', 'venv', str(HF_VENV)], env=env)
     check = subprocess.run([str(python), '-c', 'import huggingface_hub, hf_transfer'],
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
     if check.returncode or not cli.is_file():
-        run([str(python), '-m', 'pip', 'install', '--disable-pip-version-check',
-             'huggingface_hub', 'hf_transfer'], env=env)
+        if uv:
+            run([uv, 'pip', 'install', '--python', str(python),
+                 'huggingface_hub', 'hf_transfer'], env=env)
+        else:
+            run([str(python), '-m', 'pip', 'install', '--disable-pip-version-check',
+                 'huggingface_hub', 'hf_transfer'], env=env)
     if not cli.is_file() or not os.access(cli, os.X_OK):
         raise RuntimeError('hf CLI unavailable')
     return cli
