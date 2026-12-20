@@ -4,6 +4,22 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-20
+
+### Added
+- Single-process snipe probe round helper (`bin/snipe_probe_round.py`): when `MCP_ACCT_BIN` is not overridden, `scripts/snipe.sh` runs `list_runtimes` and the CU usage probe over one `ColabMCP` `requests.Session` in a single Python process per round instead of spawning a cold `mcp_acct.sh` / `colab_keyring.py` process pair on every poll.
+- Multi-engine hook support in `examples/llama_server_hook.py`, `scripts/hot_swap.py`, `scripts/snipe.sh`, and `profiles.example.json`: `vllm`, `sglang`, and `basalt` processes are recognized alongside llama/flyx engines for liveness, legacy retirement, and rollback targeting; `deferred_health` profiles return from the hook once the engine process survives startup while the host keeps polling `/health` (including extra tunnel ports); prepull forwards `HF_TOKEN` from the host environment, `.env`, or HF token files without serializing it into profiles; oversized compatible-profile JSON is passed via a slot-local `0600` file.
+- Dual-model Basalt bootstrap and supervision (`scripts/bootstrap_qwen4_g4_basalt_dual.py`, `profiles.example.json`, `examples/llama_server_hook.py`, `scripts/hot_swap.py`, `keepalive.sh`): regenerated dual-engine supervisor wrapper, bounded per-side restart/health gating, disk guard, and multi-port tunnel watchdog in `keepalive.sh` that probes primary plus `extra_local_ports`, treats HTTP `503`, `200 {"loaded": false}`, and an unbound secondary port during primary loading as loading inside a bounded `KESTREL_TUNNEL_LOADING_GRACE_SEC` window, and strikes once the grace expires.
+- `uv venv` priority bootstrap: `ensure_hf` in `scripts/bootstrap_qwen4_g4_basalt_dual.py` prefers `uv venv --clear` and `uv pip install --python` when `uv` is available (discarding partial or symlinked venvs) and falls back to `python -m venv` and `pip`.
+
+### Changed
+- Extended `SAFE_ID_RE` and related slot/profile ID validation from 32 to 64 characters across `examples/llama_server_hook.py`, `examples/llama_swap_hook.py`, `examples/post_boot_hook.py`, `scripts/hot_swap.py`, and `scripts/snipe.sh`.
+- Hardened `scripts/release-check.sh`: added `bin/snipe_probe_round.py` to required/executable files and replaced the credential scan with a Python source-tree walker that skips runtime/credential/cache trees and symlinks, reports locations only, and also detects Bearer tokens.
+- Expanded `tests/test_kestrel.py` regression coverage for the snipe helper, hook engines, dual-model Basalt supervision/watchdog/disk guard, and `uv venv` bootstrap.
+
+### Fixed
+- Process-tree cleanup hardening: `keepalive.sh` signal trap (`TERM`/`INT`/`HUP`) now recursively collects `$cpid` descendants, sends `SIGTERM`, waits a bounded 3s grace, escalates survivors to `SIGKILL`, and reaps the child before exiting 0 (ignoring further signals while cleaning) instead of sending a single `SIGTERM` and exiting immediately with orphaned grandchildren; `tests/test_kestrel.py` registers LIFO `addCleanup` process-tree and process-group reclamation (`_terminate_test_procs`: `SIGTERM` bounded wait, `SIGKILL` escalation, reap, `/proc` marker fallback) for `setsid` and daemon fixtures (`orphan_p`, `wrapper_pid`, `engine_pid`, `KESTREL_TUNNEL_SUPERVISOR`, `fake_tunnel.py`, `fake_engine.py`, `g_pid`, dual-wrapper and keepalive tests) so mid-test assertion failures no longer leak processes.
+
 ## [0.2.9] - 2026-12-17
 
 ### Changed
