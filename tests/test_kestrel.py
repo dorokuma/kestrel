@@ -11311,5 +11311,207 @@ class GateFixRegressionTest(unittest.TestCase):
             self.assertFalse(loading.exists())
 
 
+class KeepaliveOnlySlotProfileTest(unittest.TestCase):
+    """keepalive_only 新槽位不得被活动模型 profile 污染（写入 / 脚本 / 展示三层）。"""
+
+    @staticmethod
+    def _model_a_fixture() -> dict:
+        cfg = _build_two_account_fixture()
+        cfg["default"] = "model-a"
+        cfg["profiles"] = {
+            "model-a": {
+                "name": "Model A (L4 · Pro)",
+                "short_name": "ModelA",
+                "gpu": "L4",
+                "shape": "SHAPE_STANDARD",
+                "local_port": 18090,
+                "deploy_script": "examples/post_boot_hook.py",
+                "compatible_specs": ["l4", "g4", "a100", "a100-hm", "h100"],
+                "desc": "Model A sample",
+            },
+        }
+        return cfg
+
+    @staticmethod
+    def _snap(slot_states, accounts=None):
+        return {
+            "health_ok": True, "health_info": "ok", "sniper_state": "inactive", "ka_state": "active",
+            "rt_ok": True, "runtimes": [], "rt_err": "", "rts_by_acct": {}, "slot_states": slot_states,
+            "cu_by_acct": {}, "catalog": {}, "accounts": accounts or {},
+        }
+
+    def test_launch_keepalive_only_writes_keepalive_only_task(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p_path = os.path.join(tmpdir, "profiles.json")
+            pathlib.Path(p_path).write_text(
+                json.dumps(self._model_a_fixture(), ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            for sub in ("want", "bound", "dead", "logs", "state/tasks"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+
+            def fake_run_cmd(cmd: list[str], env=None, timeout: int = 30) -> tuple[int, str]:
+                _ = (env, timeout)
+                if "is-active" in cmd or "is-enabled" in cmd:
+                    return 3, "inactive"
+                return 0, ""
+
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "run_cmd", side_effect=fake_run_cmd),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "_get_listening_ports", return_value=set()),
+            ):
+                _, prof, _ = tg_bot.get_active_profile()
+                self.assertEqual(str(prof.get("id") or ""), "model-a")
+                res = tg_bot.launch_slot_task("primary_pro", "l4", "keepalive_only", profile=prof)
+                self.assertTrue(res.get("ok"), res)
+                self.assertEqual(res.get("deploy_mode"), "keepalive_only")
+                self.assertEqual(res.get("port"), 0)
+                slot = str(res.get("slot") or "")
+                self.assertTrue(slot)
+                task_path = os.path.join(tmpdir, "state", "tasks", f"{slot}.json")
+                self.assertTrue(os.path.isfile(task_path))
+                task = json.loads(pathlib.Path(task_path).read_text(encoding="utf-8"))
+                self.assertEqual(task.get("profile_id"), "keepalive-only")
+                self.assertIsNone(task.get("profile_snapshot"))
+                self.assertEqual(task.get("deploy_script"), "")
+                self.assertEqual(task.get("local_port"), 0)
+                self.assertEqual(task.get("supports_deploy"), False)
+                self.assertEqual(task.get("deploy_mode"), "keepalive_only")
+                self.assertEqual(task.get("spec_id"), "l4")
+                log_path = os.path.join(tmpdir, "logs", f"sniper_{slot}.log")
+                self.assertTrue(os.path.isfile(log_path))
+                log_text = pathlib.Path(log_path).read_text(encoding="utf-8", errors="replace")
+                self.assertIn("profile=keepalive-only", log_text)
+                self.assertNotIn("profile=model-a", log_text)
+
+    def test_snipe_print_config_keepalive_only_without_profile_entry(self) -> None:
+        import subprocess as sp
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            pathlib.Path(os.path.join(tmpdir, "profiles.json")).write_text(
+                json.dumps(self._model_a_fixture(), ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+            os.makedirs(os.path.join(tmpdir, "state", "tasks"), exist_ok=True)
+            pathlib.Path(os.path.join(tmpdir, "state", "tg_bot_profile")).write_text("model-a", encoding="utf-8")
+            task = {
+                "slot": "pro-slot-01", "account": "primary_pro", "tier": "Pro",
+                "profile_id": "keepalive-only", "profile_snapshot": None,
+                "spec_id": "l4", "spec_label": "L4", "variant": "VARIANT_GPU",
+                "accelerator": "L4", "shape": "SHAPE_STANDARD",
+                "supports_deploy": False, "deploy_mode": "keepalive_only",
+                "local_port": 0, "deploy_script": "", "status": "sniping",
+            }
+            pathlib.Path(os.path.join(tmpdir, "state", "tasks", "pro-slot-01.json")).write_text(
+                json.dumps(task), encoding="utf-8"
+            )
+            env = dict(
+                os.environ, KA_DIR=tmpdir, KESTREL_HOME=tmpdir,
+                COLAB_PROFILE="", COLAB_ACCOUNT="", COLAB_SPEC="", COLAB_LOCAL_PORT="", COLAB_SLOT="",
+            )
+            result = sp.run(
+                ["bash", os.path.join(_REPO_ROOT, "scripts", "snipe.sh"), "--slot", "pro-slot-01", "--print-config"],
+                env=env, capture_output=True, text=True, timeout=15,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            config = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+            self.assertEqual(config.get("PROFILE_ID"), "keepalive-only")
+            self.assertEqual(config.get("DEPLOY_MODE"), "keepalive_only")
+            self.assertEqual(config.get("LOCAL_PORT"), "0")
+            self.assertEqual(config.get("SUPPORTS_DEPLOY"), "0")
+            self.assertEqual(config.get("DEPLOY_PY"), "")
+            self.assertEqual(config.get("SPEC_ID"), "l4")
+
+    def test_panel_keepalive_only_shows_pure_keepalive_not_active_model(self) -> None:
+        profile = {
+            "id": "model-a", "name": "Model A", "short_name": "ModelA",
+            "gpu": "L4", "tier": "Pro", "account": "acct_x",
+        }
+        ka_sniping = {
+            "slot": "pro-slot-01", "tier": "Pro", "spec_short": "L4", "local_port": 0,
+            "state": "sniping", "deploy_mode": "keepalive_only", "profile_id": "keepalive-only",
+            "profile_short": "ModelA", "running_short": "ModelA", "account": "acct_x",
+        }
+        text = tg_bot.render_panel_text(
+            profile, self._snap([ka_sniping], accounts={"acct_x": {"tier": "Pro"}}), now_str="12:00"
+        )
+        self.assertIn("纯保活", text)
+        self.assertNotIn("ModelA", text)
+
+        ka_online = dict(ka_sniping, state="online", runtime="runtimes/r-demo0001")
+        text = tg_bot.render_panel_text(
+            profile, self._snap([ka_online], accounts={"acct_x": {"tier": "Pro"}}), now_str="12:00"
+        )
+        self.assertIn("纯保活", text)
+        self.assertNotIn("ModelA", text)
+
+        deploy_online = {
+            "slot": "pro-slot-02", "tier": "Pro", "spec_short": "L4", "local_port": 18090,
+            "state": "online", "deploy_mode": "deploy", "profile_id": "model-a",
+            "profile_short": "ModelA", "running_short": "ModelA",
+            "runtime": "runtimes/r-demo0002", "exec_alert": None, "account": "acct_x",
+        }
+        mixed = tg_bot.render_panel_text(
+            profile,
+            self._snap([ka_online, deploy_online], accounts={"acct_x": {"tier": "Pro"}}),
+            now_str="12:00",
+        )
+        self.assertIn("• 🟢 纯保活（Pro · <b>L4</b>）", mixed)
+        self.assertIn("• 🟢 ModelA（Pro · <b>L4</b>）", mixed)
+
+        redeploy = tg_bot.build_redeploy_slots_text([
+            {
+                "slot": "pro-slot-01", "tier": "Pro", "spec_short": "L4", "state": "online",
+                "deploy_mode": "keepalive_only", "profile_id": "keepalive-only",
+                "display_badge": "ModelA", "profile_short": "ModelA",
+            },
+        ])
+        self.assertIn("纯保活", redeploy)
+        self.assertNotIn("ModelA", redeploy)
+
+    def test_swap_profile_status_header_keepalive_only_shows_pure_keepalive(self) -> None:
+        sinfo = {
+            "slot": "pro-slot-01", "profile_id": "keepalive-only", "deploy_mode": "keepalive_only",
+            "profile_short": "", "running_profile_id": "", "running_short": "",
+        }
+        result = tg_bot._format_swap_profile_status_header(sinfo)
+        self.assertEqual(result, "当前负载：<b>纯保活</b>\n")
+        self.assertNotIn("keepalive-only", result)
+        swap_sinfo = dict(sinfo, is_llama_swap=True, running_profile_id="model-a", running_short="ModelA")
+        result_swap = tg_bot._format_swap_profile_status_header(swap_sinfo)
+        self.assertEqual(result_swap, "当前负载：<b>纯保活</b>\n")
+        self.assertNotIn("keepalive-only", result_swap)
+
+    def test_resolve_redeploy_profile_id_keepalive_only_returns_empty(self) -> None:
+        sinfo = {
+            "slot": "pro-slot-01", "profile_id": "keepalive-only", "deploy_mode": "keepalive_only",
+            "spec_id": "l4",
+        }
+        active = {
+            "id": "model-a", "name": "Model A", "deploy_script": "examples/post_boot_hook.py",
+            "compatible_specs": ["h100"],
+        }
+        # 兼容模型数为 0：活动 profile 不兼容 l4。
+        self.assertEqual(
+            tg_bot._resolve_redeploy_profile_id(sinfo, active, {"model-a": active}),
+            "",
+        )
+        # 兼容模型数 >=2：存在两个 l4 兼容部署模型，但无唯一可部署目标。
+        compat_b = {
+            "id": "model-b", "name": "Model B", "deploy_script": "examples/post_boot_hook.py",
+            "compatible_specs": ["l4"],
+        }
+        compat_c = {
+            "id": "model-c", "name": "Model C", "deploy_script": "examples/post_boot_hook.py",
+            "compatible_specs": ["l4"],
+        }
+        self.assertEqual(
+            tg_bot._resolve_redeploy_profile_id(
+                sinfo, active, {"model-a": active, "model-b": compat_b, "model-c": compat_c}
+            ),
+            "",
+        )
+
 if __name__ == "__main__":
     unittest.main()

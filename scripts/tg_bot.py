@@ -3763,7 +3763,13 @@ def _panel_tier_label(aid: str, accts_map: dict[str, dict]) -> str:
     return _sanitize_panel_tier(acfg.get("tier"), aid, accts_map) or "账号"
 
 
+def _is_keepalive_only_slot(s: dict) -> bool:
+    return str(s.get("deploy_mode") or "") == "keepalive_only" or str(s.get("profile_id") or "") == "keepalive-only"
+
+
 def _slot_model_name(s: dict, fallback: str) -> str:
+    if _is_keepalive_only_slot(s):
+        return "纯保活"
     for key in ("running_short", "profile_short"):
         v = str(s.get(key) or "").strip()
         if v:
@@ -3987,11 +3993,14 @@ def _select_panel_title(
     sniper_active: bool,
     unbound_rts: list[tuple[str, str]],
     alert_slots: list[dict],
+    busy_slots: list[dict] | None = None,
 ) -> str:
     if online_slots:
         return _format_online_panel_title(online_names, degraded_online, degraded_bound_cnt)
     if degraded_bound_cnt > 0:
         return f"🟠 <b>{esc(template_name)} · 启动异常（{degraded_bound_cnt} 台待处理）</b>"
+    if sniper_active and busy_slots and all(_is_keepalive_only_slot(s) for s in busy_slots):
+        return "🟡 <b>抢卡 / 部署中 · 纯保活</b>"
     if sniper_active:
         return f"🟡 <b>抢卡 / 部署中 · {esc(template_name)}</b>"
     if unbound_rts:
@@ -4077,7 +4086,7 @@ def render_panel_text(
     unbound_rts = _collect_unbound_account_runtimes(snap, accts_map)
     online_names = [_slot_model_name(s, template_name) for s in online_slots]
     title = _select_panel_title(
-        template_name, online_names, online_slots, degraded_online, degraded_bound_cnt, sniper_active, unbound_rts, alert_slots
+        template_name, online_names, online_slots, degraded_online, degraded_bound_cnt, sniper_active, unbound_rts, alert_slots, busy_slots=busy_slots
     )
     lines: list[str] = [
         title,
@@ -4674,6 +4683,8 @@ def build_swap_slots_markup(bound_slots: list[dict]) -> dict:
 
 
 def _format_swap_profile_status_header(sinfo: dict) -> str:
+    if _is_keepalive_only_slot(sinfo):
+        return "当前负载：<b>纯保活</b>\n"
     cur_pid = str(sinfo.get("profile_id") or "")
     cur_lbl = str(sinfo.get("profile_short") or cur_pid or "纯保活")
     if not sinfo.get("is_llama_swap"):
@@ -5080,6 +5091,27 @@ def _build_sniping_task_payload(
     race_id: str = "",
     race_peers: list[str] | None = None,
 ) -> dict[str, object]:
+    if dmode == "keepalive_only":
+        return {
+            "slot": slot,
+            "profile_id": "keepalive-only",
+            "profile_snapshot": None,
+            "account": acct,
+            "tier": tier,
+            "spec_id": sid,
+            "spec_label": str(scfg.get("short_label") or sid.upper()),
+            "variant": str(scfg.get("variant") or "VARIANT_GPU"),
+            "accelerator": str(scfg.get("accelerator") or "L4"),
+            "shape": str(scfg.get("shape") or "SHAPE_STANDARD"),
+            "supports_deploy": False,
+            "deploy_mode": dmode,
+            "local_port": 0,
+            "race_id": race_id,
+            "race_peers": [x for x in (race_peers or []) if x != slot],
+            "deploy_script": "",
+            "log_file": slot_log_path(slot),
+            "status": "sniping",
+        }
     return {
         "slot": slot,
         "profile_id": str(prof.get("id") or "default"),
@@ -5212,7 +5244,7 @@ def launch_slot_task(
     if not race_id:
         append_profile_log(
             prof,
-            f"ACTION=up slot={slot} profile={prof.get('id', '')} gpu={sp_short} account={res_acct} mode={dmode} port={port}",
+            f"ACTION=up slot={slot} profile={'keepalive-only' if dmode == 'keepalive_only' else prof.get('id', '')} gpu={sp_short} account={res_acct} mode={dmode} port={port}",
             token=token, chat_id=chat_id, slot=slot,
         )
     invalidate_read_cache()
@@ -5261,7 +5293,7 @@ def _prewrite_planned_tasks_locked(
     dmode: str,
     race_id: str = "",
 ) -> None:
-    d_script = _resolve_profile_deploy_script(prof)
+    d_script = "" if dmode == "keepalive_only" else _resolve_profile_deploy_script(prof)
     peers = [sl for _, sl, _ in entries] if race_id else None
     for aid, sl, pt in entries:
         acfg = all_accts[aid]
@@ -6907,6 +6939,8 @@ def _resolve_redeploy_profile_id(
     compat = get_compatible_deploy_profiles(spec_id, all_profiles)
     if len(compat) == 1:
         return next(iter(compat))
+    if _is_keepalive_only_slot(sinfo):
+        return ""
     return str(sinfo.get("profile_id") or "").strip()
 
 
@@ -6950,7 +6984,7 @@ def build_redeploy_slots_text(slots: list[dict]) -> str:
     lines = ["🩹 <b>原机重部署 · 选择目标槽位</b>", "", "点击要强制重拉远端服务与反向隧道的槽位（保留已绑显卡与保活心跳）："]
     for s in slots:
         st = "部署失败" if s.get("state") == "deploy_failed" else ("隧道失联" if s.get("state") == "tunnel_down" else "在线")
-        cur = s.get("display_badge") or s.get("profile_short") or "默认"
+        cur = "纯保活" if _is_keepalive_only_slot(s) else (s.get("display_badge") or s.get("profile_short") or "默认")
         lines.append(f"• <code>{esc(s['slot'])}</code> · {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> ({st} · {esc(str(cur))})")
     return "\n".join(lines)
 
