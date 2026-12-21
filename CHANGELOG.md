@@ -4,6 +4,12 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-21
+
+### Changed
+- Routed `bin/tg_notify.sh` alerts through the unified `postbox` CLI when available (`KESTREL_USE_POSTBOX` defaults to `auto`, `${POSTBOX_BIN}` override): credentials pass only via `POSTBOX_TG_TOKEN` / `POSTBOX_TG_CHAT_ID` environment variables, the redacted body streams over stdin without the 3900-character truncation, and optional `TG_PROXY` / `POSTBOX_PROXY`, `TG_TOPIC`, and `POSTBOX_PROFILE` values are read safely from `.env` or the environment and forwarded as `--proxy` / `--topic` / `--profile`; `KESTREL_USE_POSTBOX=0` or a missing `postbox` binary falls back to the legacy 3900-character `curl -K -` path unchanged.
+- Expanded `tests/test_kestrel.py` with `test_tg_notify_routes_via_postbox_when_available` (postbox routing, environment-only token, proxy/topic/profile forwarding, untruncated redacted long body, and curl fallback) and pinned the existing `tg_notify.sh` redaction test to the curl fallback path.
+
 ## [0.3.1] - 2026-12-20
 
 ### Changed
