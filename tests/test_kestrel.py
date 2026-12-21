@@ -4952,7 +4952,7 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                 f"TG_BOT_TOKEN=9999999:ENV_FILE_BOT_TOKEN_1234567890ABC\nTG_CHAT_ID=88888\nBAD=$(touch {pwn_f})\n",
                 encoding="utf-8",
             )
-            env = dict(os.environ, KESTREL_HOME=tmpdir, TG_BOT_TOKEN="7777777:CALLER_OVERRIDE_TOKEN_1234567890", PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
+            env = dict(os.environ, KESTREL_HOME=tmpdir, KESTREL_USE_POSTBOX="0", TG_BOT_TOKEN="7777777:CALLER_OVERRIDE_TOKEN_1234567890", PATH=f"{fake_bin}:{os.environ.get('PATH', '')}")
             synth_ya = "ya29" + ".AccessTok123"
             raw_msg = f"leak hf_abcdef123456 1//0gRefreshTok {synth_ya} eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0 1234567:ABCDEFGHIJKLMNOPQRSTUVWX_12345"
             r = sp.run(["bash", os.path.join(_REPO_ROOT, "bin", "tg_notify.sh"), raw_msg], env=env, capture_output=True, text=True, timeout=10)
@@ -5069,6 +5069,84 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                 if reatt_proc.poll() is None:
                     os.killpg(reatt_proc.pid, 9)
                 reatt_proc.communicate(timeout=5)
+
+    def test_tg_notify_routes_via_postbox_when_available(self) -> None:
+        import subprocess as sp
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_bin = os.path.join(tmpdir, "fakebin")
+            os.makedirs(fake_bin, exist_ok=True)
+            postbox_dump = os.path.join(tmpdir, "postbox_dump.jsonl")
+            curl_dump = os.path.join(tmpdir, "curl_dump.jsonl")
+            fake_postbox = os.path.join(fake_bin, "postbox")
+            pathlib.Path(fake_postbox).write_text(
+                f"#!{sys.executable}\nimport json, os, pathlib, sys\n"
+                f"with open({postbox_dump!r}, 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps({'argv': sys.argv[1:], 'token': os.environ.get('POSTBOX_TG_TOKEN'), "
+                "'chat_id': os.environ.get('POSTBOX_TG_CHAT_ID'), 'stdin': sys.stdin.read()}) + '\\n')\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_postbox, 0o755)
+            fake_curl = os.path.join(fake_bin, "curl")
+            pathlib.Path(fake_curl).write_text(
+                f"#!{sys.executable}\nimport json, pathlib, sys\n"
+                f"with open({curl_dump!r}, 'a', encoding='utf-8') as f:\n"
+                "    f.write(json.dumps({'argv': sys.argv[1:], 'stdin': sys.stdin.read()}) + '\\n')\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_curl, 0o755)
+            pathlib.Path(tmpdir, ".env").write_text(
+                "TG_CHAT_ID=88888\n"
+                "TG_PROXY=http://127.0.0.1:7890\n"
+                "TG_TOPIC=42\n"
+                "POSTBOX_PROFILE=ops\n",
+                encoding="utf-8",
+            )
+            env = dict(os.environ)
+            for key in (
+                "KESTREL_USE_POSTBOX", "POSTBOX_BIN", "TG_CHAT_ID", "TG_PROXY", "POSTBOX_PROXY",
+                "TG_TOPIC", "POSTBOX_PROFILE", "POSTBOX_TG_TOKEN", "POSTBOX_TG_CHAT_ID",
+            ):
+                env.pop(key, None)
+            token = "7777777:POSTBOX_PATH_TOKEN_1234567890ABC"
+            env.update({
+                "KESTREL_HOME": tmpdir,
+                "TG_BOT_TOKEN": token,
+                "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}",
+            })
+            synth_ya = "ya29" + ".AccessTok123"
+            long_msg = "HEAD " + ("x" * 4400) + " TAIL_MARKER hf_abcdef123456 1//0gRefreshTok " + synth_ya
+            r = sp.run(["bash", os.path.join(_REPO_ROOT, "bin", "tg_notify.sh"), long_msg], env=env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertFalse(os.path.exists(curl_dump))
+            posts = [json.loads(line) for line in pathlib.Path(postbox_dump).read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(posts), 1)
+            post = posts[0]
+            argv = post["argv"]
+            self.assertEqual(argv[0], "send")
+            self.assertEqual(post["token"], token)
+            self.assertEqual(post["chat_id"], "88888")
+            self.assertNotIn(token, " ".join(argv))
+            self.assertNotIn("POSTBOX_PATH_TOKEN", " ".join(argv))
+            for flag, val in (("--proxy", "http://127.0.0.1:7890"), ("--topic", "42"), ("--profile", "ops")):
+                self.assertIn(flag, argv)
+                self.assertEqual(argv[argv.index(flag) + 1], val)
+            self.assertGreater(len(post["stdin"]), 4200)
+            self.assertIn("TAIL_MARKER", post["stdin"])
+            for piece in ("hf_abcdef", "0gRefreshTok", "AccessTok123"):
+                self.assertNotIn(piece, post["stdin"])
+
+            r_fallback = sp.run(
+                ["bash", os.path.join(_REPO_ROOT, "bin", "tg_notify.sh"), "fallback hello"],
+                env=dict(env, KESTREL_USE_POSTBOX="0"), capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(r_fallback.returncode, 0, r_fallback.stderr)
+            self.assertEqual(len(pathlib.Path(postbox_dump).read_text(encoding="utf-8").splitlines()), 1)
+            curls = [json.loads(line) for line in pathlib.Path(curl_dump).read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(len(curls), 1)
+            self.assertIn(token, curls[0]["stdin"])
+            self.assertNotIn(token, " ".join(curls[0]["argv"]))
+            self.assertIn("text=fallback hello", curls[0]["argv"])
 
     def test_wave1_keepalive_custom_slots_disambig_and_midprobe_down_guard(self) -> None:
         import subprocess as sp
