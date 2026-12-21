@@ -9923,8 +9923,8 @@ class DualModelHardeningRegressionTest(unittest.TestCase):
                 self._url, self._body = url, body
             def geturl(self):
                 return self._url
-            def read(self):
-                return self._body
+            def read(self, size=-1):
+                return self._body if size is None or size < 0 else self._body[:size]
             def __enter__(self):
                 return self
             def __exit__(self, *_a):
@@ -9996,9 +9996,18 @@ class DualModelHardeningRegressionTest(unittest.TestCase):
                 mod.ensure_v090_runtime({})
             v090_d.unlink()
 
-            # Valid old stamp triggers atomic in-place upgrade and cleans backup.
+            # Valid old stamp: stamp write failure leaves old runtime untouched, retry succeeds.
             v090_d.mkdir()
-            (v090_d / ".bootstrap-basalt-dual-v090.json").write_text(json.dumps({"archive_sha256": "e" * 64}))
+            old_stamp = {"archive_sha256": "e" * 64}
+            (v090_d / "bin").mkdir()
+            (v090_d / "bin/basalt").write_bytes(b"old-bin")
+            (v090_d / ".bootstrap-basalt-dual-v090.json").write_text(json.dumps(old_stamp))
+            with mock.patch.object(mod, "atomic_json", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    mod.ensure_v090_runtime({})
+            self.assertEqual((v090_d / "bin/basalt").read_bytes(), b"old-bin")
+            self.assertEqual(json.loads((v090_d / ".bootstrap-basalt-dual-v090.json").read_text()), old_stamp)
+            self.assertFalse(list(content.glob(".basalt-v090-old-*")))
             with mock.patch.object(mod, "serve_environment_ready", return_value=True):
                 mod.ensure_v090_runtime({})
             self.assertEqual((v090_d / "bin/basalt").read_bytes(), b"new-bin")

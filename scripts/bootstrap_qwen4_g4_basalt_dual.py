@@ -826,16 +826,18 @@ def ensure_runtime(env):
 
 
 def _extract_release_tag(final_url):
-    marker = '/releases/tag/'
-    if marker not in final_url:
-        raise ValueError('redirect URL missing /releases/tag/')
-    tag = final_url.rsplit(marker, 1)[1].split('?', 1)[0].split('#', 1)[0].strip('/')
+    prefix = 'https://github.com/jesdga95/basalt/releases/tag/'
+    if not final_url.startswith(prefix):
+        raise ValueError('redirect URL missing expected releases/tag prefix')
+    tag = final_url[len(prefix):].split('?', 1)[0].split('#', 1)[0].strip('/')
     if not _BASALT_TAG_RE.fullmatch(tag):
         raise ValueError(f'invalid release tag: {tag!r}')
     return tag
 
 
 def _parse_linux_x64_asset(payload):
+    if not isinstance(payload, (list, dict)):
+        raise ValueError('invalid release.json payload')
     items = payload if isinstance(payload, list) else payload.get('assets') or payload.get('artifacts') or []
     for item in items:
         if not isinstance(item, dict) or item.get('platform') != 'linux-x64':
@@ -877,7 +879,10 @@ def resolve_latest_basalt_release():
         meta_url = f'{GITHUB_RELEASE_DL_BASE}/{tag}/release.json'
         req_meta = urllib.request.Request(meta_url, headers=headers)
         with urllib.request.urlopen(req_meta, timeout=15) as resp:
-            payload = json.loads(resp.read().decode('utf-8'))
+            raw = resp.read(1048577)
+            if len(raw) > 1048576:
+                raise ValueError('release.json too large')
+            payload = json.loads(raw.decode('utf-8'))
         name, size, digest = _parse_linux_x64_asset(payload)
     except Exception as exc:
         print(f'BASALT_RELEASE_RESOLVE_WARN fallback={V090_ARCHIVE[0]} err={type(exc).__name__}: {exc}', flush=True)
@@ -919,6 +924,7 @@ def _swap_in_v090_runtime(archive_path, stamp, expected, upgrading):
             raise RuntimeError('unexpected v0.9.0 archive layout')
         if not _runtime_complete(roots[0]):
             raise RuntimeError('v0.9.0 binaries or manifests missing or not executable')
+        atomic_json(roots[0] / stamp.name, expected)
         backup = CONTENT / f'.basalt-v090-old-{os.getpid()}-{time.monotonic_ns()}' if upgrading else None
         if backup is not None:
             V090_DIR.rename(backup)
@@ -928,7 +934,6 @@ def _swap_in_v090_runtime(archive_path, stamp, expected, upgrading):
             if backup is not None and backup.exists() and not V090_DIR.exists():
                 backup.rename(V090_DIR)
             raise
-        atomic_json(stamp, expected)
         if backup is not None and backup.exists():
             shutil.rmtree(backup)
 
