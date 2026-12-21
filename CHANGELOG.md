@@ -4,6 +4,11 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-20
+
+### Changed
+- Auto-resolve latest Basalt GitHub Release in `scripts/bootstrap_qwen4_g4_basalt_dual.py`: updated built-in fallback `V090_ARCHIVE` / `GITHUB_RELEASE_URL` from `v0.9.0` to verified `v0.10.0` (supporting `KESTREL_BASALT_RELEASE_URL` with backward-compatible `KESTREL_BASALT_V090_URL`), added `resolve_latest_basalt_release()` (resolving `/releases/latest` 302 tag + `release.json` `linux-x64` asset with strict filename/size/sha256 validation and fallback to built-in `v0.10.0` on transient failures), and enabled atomic in-place upgrades in `ensure_v090_runtime()` only when an existing non-symlink runtime carries a valid previous SHA-256 stamp (still refusing unstamped or symlinked directories).
+
 ## [0.3.0] - 2026-12-20
 
 ### Added

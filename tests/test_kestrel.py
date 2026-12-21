@@ -9906,6 +9906,114 @@ class DualModelHardeningRegressionTest(unittest.TestCase):
             task = json.loads(pathlib.Path(tmp, "state/tasks/pro-slot-01.json").read_text(encoding="utf-8"))
             self.assertEqual(task["status"], "online")
 
+    def test_basalt_auto_resolve_release_and_fallback(self):
+        import contextlib, io, urllib.error, urllib.request
+        mod = self._load_bootstrap_mod()
+        orig_archive, orig_url = mod.V090_ARCHIVE, mod.GITHUB_RELEASE_URL
+        self.assertEqual(orig_archive[0], "basalt-v0.10.0-linux-x64.tar.gz")
+        digest = "a" * 64
+        meta = json.dumps({"assets": [
+            {"platform": "darwin-arm64", "name": "basalt-v0.11.0-darwin.tar.gz", "size": 10, "sha256": "b" * 64},
+            {"platform": "linux-x64", "name": "../bad.tar.gz", "size": 10, "sha256": "c" * 64},
+            {"platform": "linux-x64", "name": "basalt-v0.11.0-linux-x64.tar.gz", "size": 12345, "sha256": digest},
+        ]}).encode("utf-8")
+
+        class _Resp:
+            def __init__(self, url, body=b""):
+                self._url, self._body = url, body
+            def geturl(self):
+                return self._url
+            def read(self, size=-1):
+                return self._body if size is None or size < 0 else self._body[:size]
+            def __enter__(self):
+                return self
+            def __exit__(self, *_a):
+                return False
+
+        def _fake_open(req, timeout=15):
+            if req.full_url.endswith("/releases/latest"):
+                return _Resp("https://github.com/jesdga95/basalt/releases/tag/v0.11.0")
+            if req.full_url.endswith("/v0.11.0/release.json"):
+                return _Resp(req.full_url, meta)
+            raise AssertionError(req.full_url)
+
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("KESTREL_BASALT_RELEASE_URL", None)
+            os.environ.pop("KESTREL_BASALT_V090_URL", None)
+            with mock.patch.object(urllib.request, "urlopen", side_effect=_fake_open), contextlib.redirect_stdout(buf):
+                mod.resolve_latest_basalt_release()
+        self.assertEqual(mod.V090_ARCHIVE, ("basalt-v0.11.0-linux-x64.tar.gz", (12345, digest)))
+        self.assertEqual(mod.GITHUB_RELEASE_URL, "https://github.com/jesdga95/basalt/releases/download/v0.11.0/basalt-v0.11.0-linux-x64.tar.gz")
+        self.assertIn("BASALT_RELEASE_RESOLVED tag=v0.11.0 asset=basalt-v0.11.0-linux-x64.tar.gz", buf.getvalue())
+
+        mod.V090_ARCHIVE, mod.GITHUB_RELEASE_URL = orig_archive, orig_url
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("KESTREL_BASALT_RELEASE_URL", None)
+            os.environ.pop("KESTREL_BASALT_V090_URL", None)
+            with mock.patch.object(urllib.request, "urlopen", side_effect=urllib.error.URLError("down")):
+                mod.resolve_latest_basalt_release()
+        self.assertEqual(mod.V090_ARCHIVE, orig_archive)
+        self.assertEqual(mod.GITHUB_RELEASE_URL, orig_url)
+
+        with mock.patch.dict(os.environ, {"KESTREL_BASALT_RELEASE_URL": "https://mirror/x.tar.gz"}), \
+             mock.patch.object(urllib.request, "urlopen", side_effect=AssertionError("must not fetch")):
+            mod.resolve_latest_basalt_release()
+
+    def test_ensure_v090_runtime_upgrade_vs_refusal(self):
+        import io, tarfile
+        mod = self._load_bootstrap_mod()
+        with tempfile.TemporaryDirectory() as tmp:
+            content = pathlib.Path(tmp)
+            out_d, v090_d = content / "basalt-out", content / "basalt-v090-runtime"
+            out_d.mkdir()
+            mod.CONTENT, mod.OUT, mod.V090_DIR = content, out_d, v090_d
+            new_digest = "f" * 64
+            mod.V090_ARCHIVE = ("basalt-new.tar.gz", (1, new_digest))
+            with tarfile.open(out_d / "basalt-new.tar.gz", "w:gz") as tf:
+                for rel, data, mode in (
+                    ("pkg/bin/basalt", b"new-bin", 0o755),
+                    ("pkg/bin/basalt-vision", b"new-vis", 0o755),
+                    ("pkg/pyproject.toml", b"[project]\n", 0o644),
+                    ("pkg/uv.lock", b"version = 1\n", 0o644),
+                ):
+                    ti = tarfile.TarInfo(rel)
+                    ti.size, ti.mode = len(data), mode
+                    tf.addfile(ti, io.BytesIO(data))
+
+            # Unstamped existing directory must be refused.
+            v090_d.mkdir()
+            with self.assertRaisesRegex(RuntimeError, "without matching verified stamp"):
+                mod.ensure_v090_runtime({})
+
+            # Symlinked runtime directory must be refused even if target has a stamp.
+            target_d = content / "real-target"
+            target_d.mkdir()
+            (target_d / ".bootstrap-basalt-dual-v090.json").write_text(json.dumps({"archive_sha256": "e" * 64}))
+            v090_d.rmdir()
+            v090_d.symlink_to(target_d)
+            with self.assertRaisesRegex(RuntimeError, "without matching verified stamp"):
+                mod.ensure_v090_runtime({})
+            v090_d.unlink()
+
+            # Valid old stamp: stamp write failure leaves old runtime untouched, retry succeeds.
+            v090_d.mkdir()
+            old_stamp = {"archive_sha256": "e" * 64}
+            (v090_d / "bin").mkdir()
+            (v090_d / "bin/basalt").write_bytes(b"old-bin")
+            (v090_d / ".bootstrap-basalt-dual-v090.json").write_text(json.dumps(old_stamp))
+            with mock.patch.object(mod, "atomic_json", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(OSError, "disk full"):
+                    mod.ensure_v090_runtime({})
+            self.assertEqual((v090_d / "bin/basalt").read_bytes(), b"old-bin")
+            self.assertEqual(json.loads((v090_d / ".bootstrap-basalt-dual-v090.json").read_text()), old_stamp)
+            self.assertFalse(list(content.glob(".basalt-v090-old-*")))
+            with mock.patch.object(mod, "serve_environment_ready", return_value=True):
+                mod.ensure_v090_runtime({})
+            self.assertEqual((v090_d / "bin/basalt").read_bytes(), b"new-bin")
+            self.assertEqual(json.loads((v090_d / ".bootstrap-basalt-dual-v090.json").read_text()), {"archive_sha256": new_digest})
+            self.assertFalse(list(content.glob(".basalt-v090-old-*")))
+
     # ---------------- P2-1: llama_swap_hook *_FILE fallback + multi-port stray sweep ----------------
 
     def test_p21_llama_swap_hook_compat_file_env_fallback(self):

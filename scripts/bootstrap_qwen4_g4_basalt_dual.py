@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -51,11 +52,17 @@ PUBLIC_MODELS = {
     ),
 }
 V090_ARCHIVE = (
-    'basalt-v0.9.0-linux-x64.tar.gz',
-    (101638801, '7fc79fd3fd88f37cc8d3327cb806718020ac53d316eb7b52901302c729c4e37c'),
+    'basalt-v0.10.0-linux-x64.tar.gz',
+    (102612356, '9770620da927d1cb6e6d3e0a5235f04f3cd12d49457ae837060ded0833251392'),
 )
-GITHUB_RELEASE_URL = os.environ.get('KESTREL_BASALT_V090_URL', '').strip() or (
-    'https://github.com/jesdga95/basalt/releases/download/v0.9.0/basalt-v0.9.0-linux-x64.tar.gz'
+GITHUB_RELEASE_LATEST_URL = 'https://github.com/jesdga95/basalt/releases/latest'
+GITHUB_RELEASE_DL_BASE = 'https://github.com/jesdga95/basalt/releases/download'
+_BASALT_TAG_RE = re.compile(r'^v[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9._-]+)?$')
+_SHA256_RE = re.compile(r'^[0-9a-f]{64}$')
+GITHUB_RELEASE_URL = (
+    os.environ.get('KESTREL_BASALT_RELEASE_URL', '').strip()
+    or os.environ.get('KESTREL_BASALT_V090_URL', '').strip()
+    or 'https://github.com/jesdga95/basalt/releases/download/v0.10.0/basalt-v0.10.0-linux-x64.tar.gz'
 )
 WRAPPER = RUNTIME / 'run_dual_basalt.sh'
 # Only known obsolete model directories, never /content/basalt-out or build sources.
@@ -818,25 +825,130 @@ def ensure_runtime(env):
     print('RUNTIME_BASALT_READY', flush=True)
 
 
+def _extract_release_tag(final_url):
+    prefix = 'https://github.com/jesdga95/basalt/releases/tag/'
+    if not final_url.startswith(prefix):
+        raise ValueError('redirect URL missing expected releases/tag prefix')
+    tag = final_url[len(prefix):].split('?', 1)[0].split('#', 1)[0].strip('/')
+    if not _BASALT_TAG_RE.fullmatch(tag):
+        raise ValueError(f'invalid release tag: {tag!r}')
+    return tag
+
+
+def _parse_linux_x64_asset(payload):
+    if not isinstance(payload, (list, dict)):
+        raise ValueError('invalid release.json payload')
+    items = payload if isinstance(payload, list) else payload.get('assets') or payload.get('artifacts') or []
+    for item in items:
+        if not isinstance(item, dict) or item.get('platform') != 'linux-x64':
+            continue
+        name = item.get('name') or item.get('filename')
+        size = item.get('size')
+        digest = item.get('sha256')
+        if (
+            not isinstance(name, str)
+            or not name.endswith('.tar.gz')
+            or '/' in name
+            or '\\' in name
+            or '..' in name
+            or name.startswith('.')
+            or Path(name).name != name
+        ):
+            continue
+        if not (isinstance(size, int) and not isinstance(size, bool) and size > 0):
+            continue
+        if not isinstance(digest, str) or not _SHA256_RE.fullmatch(digest.lower()):
+            continue
+        return name, size, digest.lower()
+    raise ValueError('no valid linux-x64 .tar.gz asset in release.json')
+
+
+def resolve_latest_basalt_release():
+    """Dynamically resolve latest Basalt GitHub release tag and linux-x64 asset."""
+    global V090_ARCHIVE, GITHUB_RELEASE_URL
+    if (
+        os.environ.get('KESTREL_BASALT_RELEASE_URL', '').strip()
+        or os.environ.get('KESTREL_BASALT_V090_URL', '').strip()
+    ):
+        return
+    headers = {'User-Agent': 'kestrel-dual-bootstrap'}
+    try:
+        req = urllib.request.Request(GITHUB_RELEASE_LATEST_URL, headers=headers)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            tag = _extract_release_tag(resp.geturl())
+        meta_url = f'{GITHUB_RELEASE_DL_BASE}/{tag}/release.json'
+        req_meta = urllib.request.Request(meta_url, headers=headers)
+        with urllib.request.urlopen(req_meta, timeout=15) as resp:
+            raw = resp.read(1048577)
+            if len(raw) > 1048576:
+                raise ValueError('release.json too large')
+            payload = json.loads(raw.decode('utf-8'))
+        name, size, digest = _parse_linux_x64_asset(payload)
+    except Exception as exc:
+        print(f'BASALT_RELEASE_RESOLVE_WARN fallback={V090_ARCHIVE[0]} err={type(exc).__name__}: {exc}', flush=True)
+        return
+    V090_ARCHIVE = (name, (size, digest))
+    GITHUB_RELEASE_URL = f'{GITHUB_RELEASE_DL_BASE}/{tag}/{name}'
+    print(f'BASALT_RELEASE_RESOLVED tag={tag} asset={name}', flush=True)
+
+
+def _is_valid_runtime_stamp(existing):
+    if not isinstance(existing, dict):
+        return False
+    digest = existing.get('archive_sha256')
+    return isinstance(digest, str) and bool(_SHA256_RE.fullmatch(digest.lower()))
+
+
+def _load_stamp(path):
+    try:
+        return json.loads(path.read_text()) if path.is_file() else None
+    except (OSError, ValueError):
+        return None
+
+
+def _runtime_complete(root):
+    binaries = (Path(root) / 'bin/basalt', Path(root) / 'bin/basalt-vision')
+    manifests = (Path(root) / 'pyproject.toml', Path(root) / 'uv.lock')
+    return (
+        all(p.is_file() and os.access(p, os.X_OK) for p in binaries)
+        and all(p.is_file() for p in manifests)
+    )
+
+
+def _swap_in_v090_runtime(archive_path, stamp, expected, upgrading):
+    with tempfile.TemporaryDirectory(prefix='basalt-v090-unpack-', dir=CONTENT) as tmp:
+        with tarfile.open(archive_path) as package:
+            package.extractall(tmp, filter='data')
+        roots = list(Path(tmp).iterdir())
+        if len(roots) != 1 or not roots[0].is_dir():
+            raise RuntimeError('unexpected v0.9.0 archive layout')
+        if not _runtime_complete(roots[0]):
+            raise RuntimeError('v0.9.0 binaries or manifests missing or not executable')
+        atomic_json(roots[0] / stamp.name, expected)
+        backup = CONTENT / f'.basalt-v090-old-{os.getpid()}-{time.monotonic_ns()}' if upgrading else None
+        if backup is not None:
+            V090_DIR.rename(backup)
+        try:
+            roots[0].rename(V090_DIR)
+        except BaseException:
+            if backup is not None and backup.exists() and not V090_DIR.exists():
+                backup.rename(V090_DIR)
+            raise
+        if backup is not None and backup.exists():
+            shutil.rmtree(backup)
+
+
 def ensure_v090_runtime(env):
-    archive_name, (archive_size, archive_digest) = V090_ARCHIVE
+    archive_name, (_archive_size, archive_digest) = V090_ARCHIVE
     stamp = V090_DIR / '.bootstrap-basalt-dual-v090.json'
     expected = {'archive_sha256': archive_digest}
-    existing = json.loads(stamp.read_text()) if stamp.is_file() else None
+    existing = _load_stamp(stamp)
     binaries = [V090_DIR / 'bin/basalt', V090_DIR / 'bin/basalt-vision']
     if existing != expected or not all(p.is_file() and os.access(p, os.X_OK) for p in binaries):
-        if V090_DIR.exists():
+        upgrading = V090_DIR.exists() or V090_DIR.is_symlink()
+        if upgrading and (V090_DIR.is_symlink() or not _is_valid_runtime_stamp(existing)):
             raise RuntimeError('v0.9.0 runtime exists without matching verified stamp; refusing overwrite')
-        with tempfile.TemporaryDirectory(prefix='basalt-v090-unpack-', dir=CONTENT) as tmp:
-            with tarfile.open(OUT / archive_name) as package:
-                package.extractall(tmp, filter='data')
-            roots = list(Path(tmp).iterdir())
-            if len(roots) != 1 or not roots[0].is_dir():
-                raise RuntimeError('unexpected v0.9.0 archive layout')
-            roots[0].rename(V090_DIR)
-        if not all(p.is_file() and os.access(p, os.X_OK) for p in binaries):
-            raise RuntimeError('v0.9.0 binaries missing or not executable')
-        atomic_json(stamp, expected)
+        _swap_in_v090_runtime(OUT / archive_name, stamp, expected, upgrading)
     if not (V090_DIR / 'pyproject.toml').is_file() or not (V090_DIR / 'uv.lock').is_file():
         raise RuntimeError('v0.9.0 serve dependency manifest/lock missing')
     if not serve_environment_ready(V090_DIR):
@@ -868,6 +980,7 @@ def main():
         raise RuntimeError('refusing symlink output/cache directory')
     with (CONTENT / '.bootstrap-basalt.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        resolve_latest_basalt_release()
         disk_guard()
         env = dict(os.environ, HF_HOME=str(HF_HOME), HF_XET_HIGH_PERFORMANCE='1',
                    HF_HUB_ENABLE_HF_TRANSFER='1', HF_HUB_DISABLE_PROGRESS_BARS='1')
