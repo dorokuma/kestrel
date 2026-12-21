@@ -265,17 +265,27 @@ if cli_slot:
             sys.exit(f"failed to parse task file {t_path}: {exc}")
 
 env_prof = os.environ.get("COLAB_PROFILE", "").strip()
+task_is_keepalive = (str(task.get("deploy_mode") or "").strip() == "keepalive_only" or str(task.get("profile_id") or "").strip() == "keepalive-only") and not os.environ.get("COLAB_SPEC", "").strip()
 st_prof = str(task.get("profile_id") or "").strip() or read_txt(os.path.join(ka_dir, "state", "tg_bot_profile"))
 if env_prof:
     if env_prof not in profiles:
         sys.exit(f"unknown COLAB_PROFILE: {env_prof}")
     pid = env_prof
+    prof = profiles[pid]
+elif task_is_keepalive:
+    pid = "keepalive-only"
+    prof = {"name": "Kestrel · Colab 算力控制台", "deploy_script": "", "local_port": 0}
+elif st_prof == "keepalive-only" and os.environ.get("COLAB_SPEC", "").strip():
+    d = str(raw.get("default") or "").strip()
+    pid = d if d in profiles else next(iter(profiles))
+    prof = profiles[pid]
 elif st_prof in profiles:
     pid = st_prof
+    prof = profiles[pid]
 else:
     d = str(raw.get("default") or "").strip()
     pid = d if d in profiles else next(iter(profiles))
-prof = profiles[pid]
+    prof = profiles[pid]
 
 env_acct = os.environ.get("COLAB_ACCOUNT", "").strip()
 task_acct = res_acct(task.get("account"))
@@ -307,7 +317,7 @@ raw_spec = (
 spec_id = raw_spec if raw_spec in catalog else ("l4" if "l4" in catalog else next(iter(catalog)))
 scfg = catalog.get(spec_id) or {}
 
-use_task_spec = (not os.environ.get("COLAB_SPEC", "").strip()) and (not env_prof) and (not task.get("spec_id") or str(task.get("spec_id")).strip().lower() == spec_id) and (not task.get("profile_id") or str(task.get("profile_id")).strip() == pid)
+use_task_spec = (not os.environ.get("COLAB_SPEC", "").strip()) and (not env_prof) and (not task.get("spec_id") or str(task.get("spec_id")).strip().lower() == spec_id) and (not task.get("profile_id") or str(task.get("profile_id")).strip() == pid or task_is_keepalive)
 t_sp = task if use_task_spec else {}
 spec_label = str(t_sp.get("spec_label") or scfg.get("short_label") or prof.get("gpu") or spec_id.upper()).strip()
 variant = str(t_sp.get("variant") or scfg.get("variant") or "VARIANT_GPU").strip()
@@ -317,7 +327,9 @@ if variant == "VARIANT_CPU" and gpu in ("", "ACCELERATOR_NONE"):
 shape = str(t_sp.get("shape") or scfg.get("shape") or prof.get("shape") or "SHAPE_STANDARD").strip()
 raw_dpy = t_sp["deploy_script"] if "deploy_script" in t_sp else prof.get("deploy_script")
 deploy_py = str(raw_dpy or "").strip()
-if deploy_py and not any(c in deploy_py for c in "\n\r\0") and not os.path.isabs(deploy_py):
+if task_is_keepalive and not env_prof:
+    deploy_py = ""
+elif deploy_py and not any(c in deploy_py for c in "\n\r\0") and not os.path.isabs(deploy_py):
     deploy_py = os.path.normpath(os.path.join(ka_dir, deploy_py))
 if deploy_py:
     # M2: resolved deploy_script must stay inside realpath(ka_dir)/repo root
@@ -344,6 +356,9 @@ if not deploy_py:
 dep_mode = str(t_sp.get("deploy_mode") or ("deploy" if sup_dep else "keepalive_only")).strip()
 if not sup_dep or dep_mode not in ("deploy", "keepalive_only"):
     dep_mode = "keepalive_only" if not sup_dep else "deploy"
+if task_is_keepalive and not env_prof:
+    sup_dep = False
+    dep_mode = "keepalive_only"
 
 if dep_mode == "keepalive_only":
     port = 0
@@ -584,6 +599,12 @@ update_task_json() {
 import fcntl, json, os, sys, tempfile, time
 clean_args = [a.encode("utf-8", errors="replace").decode("utf-8", errors="replace") for a in sys.argv[1:22]]
 (ka, t_slot, t_status, t_rt, t_err, pid, acct, tier, sid, slbl, var, gpu, shp, dmode, port, rid, peers, logf, own_slot, sup_dep, dpy) = clean_args
+if dmode == "keepalive_only" or pid == "keepalive-only":
+    pid = "keepalive-only"
+    dmode = "keepalive_only"
+    dpy = ""
+    port = "0"
+    sup_dep = "0"
 tasks_dir = os.path.join(ka, "state", "tasks")
 os.makedirs(tasks_dir, exist_ok=True)
 lock_p = os.path.join(ka, "state", "tasks.lock")
@@ -607,6 +628,8 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
             "deploy_mode": dmode, "deploy_script": dpy, "local_port": int(port or 0),
             "race_id": rid, "race_peers": peers.split() if peers else [], "log_file": logf,
         })
+    if dmode == "keepalive_only":
+        data["profile_snapshot"] = None
     data["status"] = t_status
     data["updated_at"] = time.time()
     if t_rt:
