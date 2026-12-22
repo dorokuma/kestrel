@@ -11513,5 +11513,87 @@ class KeepaliveOnlySlotProfileTest(unittest.TestCase):
             "",
         )
 
+class ProfileSpecSyncTest(unittest.TestCase):
+    """切换模型须同步默认卡型；一键开机遇到模型与卡型不兼容时须拦截，而非静默降级为纯保活。"""
+
+    @staticmethod
+    def _fixture() -> dict:
+        cfg = _build_two_account_fixture()
+        cfg["profiles"]["model-g4"] = {
+            "name": "Model G4 Max", "short_name": "ModelG4", "default_account": "secondary_ultra",
+            "gpu": "G4", "shape": "SHAPE_STANDARD", "local_port": 18090,
+            "deploy_script": "examples/post_boot_hook.py", "compatible_specs": ["g4"],
+        }
+        cfg["profiles"]["model-h100"] = {
+            "name": "Model H100", "short_name": "ModelH100",
+            "gpu": "H100", "shape": "SHAPE_STANDARD", "local_port": 18090,
+            "deploy_script": "examples/post_boot_hook.py", "compatible_specs": ["h100"],
+        }
+        return cfg
+
+    def _run(self, spec: str, account: str, profile_id: str, body) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            p_path = os.path.join(tmpdir, "profiles.json")
+            pathlib.Path(p_path).write_text(json.dumps(self._fixture(), ensure_ascii=False), encoding="utf-8")
+            for sub in ("want", "bound", "dead", "logs", "state/tasks"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            st = pathlib.Path(tmpdir, "state")
+            (st / "tg_bot_spec").write_text(spec, encoding="utf-8")
+            (st / "tg_bot_account").write_text(account, encoding="utf-8")
+            (st / "tg_bot_profile").write_text(profile_id, encoding="utf-8")
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "run_cmd", return_value=(0, "")),
+            ):
+                body(st)
+
+    def test_switch_profile_resyncs_incompatible_default_spec(self) -> None:
+        def body(st: pathlib.Path) -> None:
+            np = tg_bot.set_active_profile("model-g4")
+            self.assertEqual(np["spec_id"], "g4")
+            self.assertTrue(np["supports_deploy"])
+            self.assertIn("G4", str(np.get("spec_sync_note") or ""))
+            self.assertEqual((st / "tg_bot_spec").read_text(encoding="utf-8").strip(), "g4")
+            self.assertIsNone(tg_bot.check_profile_spec_mismatch(np, tg_bot._profile_launch_spec(np)))
+        self._run("l4", "secondary_ultra", "hooked-l4", body)
+
+    def test_switch_profile_keeps_compatible_spec_and_keepalive_only(self) -> None:
+        def body(st: pathlib.Path) -> None:
+            np = tg_bot.set_active_profile("hooked-l4")
+            self.assertEqual(np["spec_id"], "a100")
+            self.assertNotIn("spec_sync_note", np)
+            np = tg_bot.set_active_profile("keepalive-only")
+            self.assertEqual(np["spec_id"], "a100")
+            self.assertNotIn("spec_sync_note", np)
+            self.assertEqual((st / "tg_bot_spec").read_text(encoding="utf-8").strip(), "a100")
+        self._run("a100", "secondary_ultra", "hooked-l4", body)
+
+    def test_one_click_up_blocks_incompatible_spec_instead_of_keepalive(self) -> None:
+        def body(st: pathlib.Path) -> None:
+            _, prof, _ = tg_bot.get_active_profile()
+            self.assertEqual((prof["id"], prof["spec_id"], prof["supports_deploy"]), ("model-g4", "l4", False))
+            with mock.patch.object(tg_bot, "launch_slot_task", side_effect=AssertionError("must not launch")):
+                msg, toast = tg_bot.start_sniper_for_profile(prof, "", "")
+            self.assertIn("已拦截开机", msg)
+            self.assertIn("/spec g4", msg)
+            self.assertIn("已拦截", toast)
+            mm = tg_bot.check_profile_spec_mismatch(prof, "l4")
+            self.assertEqual(mm["markup"]["inline_keyboard"][0][0]["callback_data"], "spec:g4")
+            self.assertEqual((st / "tg_bot_spec").read_text(encoding="utf-8").strip(), "l4")
+        self._run("l4", "secondary_ultra", "model-g4", body)
+
+    def test_switch_profile_without_eligible_spec_warns_and_blocks(self) -> None:
+        def body(st: pathlib.Path) -> None:
+            np = tg_bot.set_active_profile("model-h100")
+            self.assertEqual(np["spec_id"], "l4")
+            self.assertIn("无权", str(np.get("spec_sync_note") or ""))
+            self.assertEqual((st / "tg_bot_spec").read_text(encoding="utf-8").strip(), "l4")
+            mm = tg_bot.check_profile_spec_mismatch(np, "l4")
+            self.assertIsNotNone(mm)
+            self.assertIsNone(mm["markup"])
+        self._run("l4", "primary_pro", "hooked-l4", body)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1053,6 +1053,116 @@ def profile_supports_spec_deploy(profile: dict | None, spec_id: str, profiles_pa
     return (not comp) or (sid in comp)
 
 
+def _raw_profile_for(profile: dict | None, profiles_path: str | None = None) -> dict:
+    """Return the on-disk profile entry (bound profiles have gpu/spec overwritten by the active spec)."""
+    if not isinstance(profile, dict):
+        return {}
+    pid = str(profile.get("id") or "").strip()
+    if pid:
+        try:
+            _, loaded_p = load_profiles_config(profiles_path)
+            if pid in loaded_p:
+                return dict(loaded_p[pid])
+        except Exception:
+            pass
+    return dict(profile)
+
+
+def _profile_compatible_specs(profile: dict | None) -> list[str]:
+    if not isinstance(profile, dict):
+        return []
+    raw_cs = profile.get("compatible_specs")
+    if isinstance(raw_cs, (list, tuple, set)):
+        return [str(x).strip().lower() for x in raw_cs if str(x).strip()]
+    if isinstance(raw_cs, str) and raw_cs.strip():
+        return [x.strip().lower() for x in raw_cs.split(",") if x.strip()]
+    return []
+
+
+def profile_spec_candidates(
+    raw_profile: dict, acct: str, acct_cfg: dict | None, catalog: dict[str, dict]
+) -> list[str]:
+    """Compatible specs of a deployable profile, preferred spec (its own `gpu`) first,
+    filtered by the account's eligible specs when an account is known."""
+    comp = [sid for sid in _profile_compatible_specs(raw_profile) if sid in catalog]
+    if not comp:
+        return []
+    pref = resolve_spec_alias(raw_profile.get("gpu"), catalog)
+    order = ([pref] if pref in comp else []) + [sid for sid in comp if sid != pref]
+    if acct:
+        elig = set(get_account_eligible_specs(acct, acct_cfg or {}, catalog))
+        order = [sid for sid in order if sid in elig]
+    return order
+
+
+def _spec_short(catalog: dict[str, dict], sid: str) -> str:
+    return str((catalog.get(sid) or {}).get("short_label") or str(sid).upper())
+
+
+def _sync_spec_for_profile(
+    raw_profile: dict, acct: str, acct_cfg: dict | None, profiles_path: str | None = None
+) -> str:
+    """When the active default spec is incompatible with a deployable profile, switch it to the
+    profile's own (or first compatible, account-eligible) spec. Returns a user-facing note."""
+    comp = _profile_compatible_specs(raw_profile)
+    if not comp or not str(raw_profile.get("deploy_script") or "").strip():
+        return ""
+    cur_sid, _, catalog = get_active_spec(profiles_path=profiles_path)
+    if cur_sid in comp:
+        return ""
+    cands = profile_spec_candidates(raw_profile, acct, acct_cfg, catalog)
+    comp_lbl = "/".join(_spec_short(catalog, sid) for sid in comp)
+    if not cands:
+        return f"⚠️ 当前账号无权使用该模型支持的卡型（{comp_lbl}），一键开机将被拦截，请先切换账号"
+    try:
+        set_active_spec(cands[0], profiles_path=profiles_path)
+    except KeyError:
+        return ""
+    return f"默认卡型 {_spec_short(catalog, cur_sid)} 不兼容该模型，已自动切到 {_spec_short(catalog, cands[0])}"
+
+
+def check_profile_spec_mismatch(profile: dict | None, spec_id: str) -> dict[str, object] | None:
+    """Guard for one-click launch: a deployable profile on an incompatible spec would silently
+    degrade to keepalive_only. Returns an error result (msg/toast/markup) or None when OK."""
+    raw = _raw_profile_for(profile)
+    comp = _profile_compatible_specs(raw)
+    sid = str(spec_id or "").strip().lower()
+    if not comp or not str(raw.get("deploy_script") or "").strip() or sid in comp:
+        return None
+    _, catalog = load_hardware_catalog()
+    all_accts = _safe_load_accounts(profile)
+    acct = str((profile or {}).get("account") or "").strip()
+    acct = acct if acct in all_accts else ""
+    cands = profile_spec_candidates(raw, acct, all_accts.get(acct) or {}, catalog)
+    name = str(raw.get("short_name") or raw.get("name") or raw.get("id") or "当前模型")
+    cur = _spec_short(catalog, sid)
+    comp_lbl = "/".join(_spec_short(catalog, s) for s in comp)
+    msg = (
+        f"⛔ 已拦截开机：模型 <b>{esc(name)}</b> 仅支持 <b>{esc(comp_lbl)}</b>，"
+        f"当前默认卡型为 <b>{esc(cur)}</b>，继续开机只会纯保活、不会部署模型。"
+    )
+    markup = None
+    if cands:
+        msg += "\n请先切换默认卡型后再点一键开机（或发送 " + " / ".join(f"<code>/spec {esc(s)}</code>" for s in cands) + "）。"
+        markup = {"inline_keyboard": [[{"text": f"🎛 切换默认卡型为 {_spec_short(catalog, s)}", "callback_data": f"spec:{s}"}] for s in cands]}
+    else:
+        msg += "\n当前账号无权使用这些卡型，请先切换到有权限的账号。"
+    return {"ok": False, "msg": msg, "toast": f"⛔ {name} 不支持 {cur}，已拦截开机", "markup": markup}
+
+
+def _profile_launch_spec(profile: dict) -> str:
+    return str(profile.get("spec_id") or resolve_spec_alias(profile.get("gpu")) or DEFAULT_SPEC_ID).strip()
+
+
+def _send_up_result(profile: dict, token: str, chat_id: str) -> None:
+    mm = check_profile_spec_mismatch(profile, _profile_launch_spec(profile))
+    if mm is not None:
+        mk = mm.get("markup")
+        send_message(token, chat_id, str(mm["msg"]), reply_markup=mk, with_keyboard=not mk)  # type: ignore[arg-type]
+        return
+    send_message(token, chat_id, start_sniper_for_profile(profile, token, chat_id)[0], with_keyboard=True)
+
+
 def bind_profile_account(profile: dict, acct_cfg: dict, profiles_path: str | None = None) -> dict:
     item = dict(profile)
     spec_id, spec_cfg, _ = get_active_spec(profiles_path=profiles_path)
@@ -1126,8 +1236,12 @@ def set_active_profile(
         raise KeyError(f"unknown profile id: {profile_id}")
     _write_state_atomic(_resolve_ka_file(state_path, PROFILE_STATE_FILE, "state/tg_bot_profile"), profile_id)
     fb = str(profiles[profile_id].get("default_account") or profiles[profile_id].get("account") or "").strip()
-    _, acct_cfg, _ = get_active_account(profiles_path, account_state_path, fb)
-    return bind_profile_account(profiles[profile_id], acct_cfg, profiles_path=profiles_path)
+    aid, acct_cfg, _ = get_active_account(profiles_path, account_state_path, fb)
+    spec_note = _sync_spec_for_profile(profiles[profile_id], aid, acct_cfg, profiles_path=profiles_path)
+    bound = bind_profile_account(profiles[profile_id], acct_cfg, profiles_path=profiles_path)
+    if spec_note:
+        bound["spec_sync_note"] = spec_note
+    return bound
 
 
 def _get_thread_http_session() -> requests.Session:
@@ -5274,10 +5388,13 @@ def _start_legacy_profile_sniper(profile: dict, token: str, chat_id: str) -> tup
 
 def start_sniper_for_profile(profile: dict, token: str, chat_id: str) -> tuple[str, str]:
     acct = str(profile.get("account") or "default").strip()
-    spec_id = str(profile.get("spec_id") or resolve_spec_alias(profile.get("gpu")) or DEFAULT_SPEC_ID).strip()
+    spec_id = _profile_launch_spec(profile)
     has_cfg = os.path.isfile(_resolve_ka_file(None, PROFILES_FILE, "profiles.json"))
     if not has_cfg:
         return _start_legacy_profile_sniper(profile, token, chat_id)
+    mismatch = check_profile_spec_mismatch(profile, spec_id)
+    if mismatch is not None:
+        return str(mismatch["msg"]), str(mismatch["toast"])
     res = launch_slot_task(acct=acct, spec_id=spec_id, profile=profile, token=token, chat_id=chat_id)
     invalidate_read_cache()
     return str(res["msg"]), str(res["toast"])
@@ -7038,7 +7155,10 @@ def _handle_model_command(arg: str, token: str, chat_id: str) -> None:
         return
     try:
         np = set_active_profile(arg)
-        send_panel_card(token, chat_id, np, note=f"已切换模型为 {np.get('name', arg)}")
+        spec_note = str(np.get("spec_sync_note") or "")
+        if spec_note:
+            append_profile_log(np, f"ACTION=switch_spec to={np.get('spec_short', '')} reason=profile_switch", token=token, chat_id=chat_id)
+        send_panel_card(token, chat_id, np, note=f"已切换模型为 {np.get('name', arg)}" + (f"（{spec_note}）" if spec_note else ""))
     except KeyError:
         send_message(token, chat_id, f"❌ 未找到模型：<code>{esc(arg)}</code>", with_keyboard=True)
 
@@ -7051,8 +7171,7 @@ def _handle_bottom_keyboard_button(stripped: str, profile: dict, token: str, cha
         send_message(token, chat_id, handle_status(profile, token, chat_id), with_keyboard=True)
         return True
     if stripped == "🚀 一键开机":
-        msg, _ = start_sniper_for_profile(profile, token, chat_id)
-        send_message(token, chat_id, msg, with_keyboard=True)
+        _send_up_result(profile, token, chat_id)
         return True
     if stripped == "🛑 一键关机":
         slots = discover_slot_states(profile)
@@ -7065,7 +7184,7 @@ def _dispatch_slash_command(cmd: str, arg: str, profile: dict, token: str, chat_
     simple_routes = {
         "/panel": lambda: send_panel_card(token, chat_id, profile),
         "/start": lambda: push_welcome_and_panel(token, chat_id),
-        "/up": lambda: send_message(token, chat_id, start_sniper_for_profile(profile, token, chat_id)[0], with_keyboard=True),
+        "/up": lambda: _send_up_result(profile, token, chat_id),
         "/race": lambda: _handle_race_command(arg, profile, token, chat_id),
         "/down": lambda: _handle_down_command(arg, profile, token, chat_id),
         "/status": lambda: send_message(token, chat_id, handle_status(profile, token, chat_id), with_keyboard=True),
@@ -7317,6 +7436,11 @@ def _handle_refresh_callback(msg_id: object, cb_id: str, token: str, chat_id: st
 
 def _handle_up_callback(msg_id: object, cb_id: str, token: str, chat_id: str) -> None:
     _, profile, _ = get_active_profile()
+    mm = check_profile_spec_mismatch(profile, _profile_launch_spec(profile))
+    if mm is not None:
+        answer_callback_query(None, token, chat_id, cb_id, text=str(mm["toast"]), show_alert=True)
+        _edit_or_send(msg_id, token, chat_id, str(mm["msg"]), mm.get("markup"))  # type: ignore[arg-type]
+        return
     _, toast = start_sniper_for_profile(profile, token, chat_id)
     answer_callback_query(None, token, chat_id, cb_id, text=toast)
     _refresh_panel_msg(msg_id, token, chat_id, profile, note=toast)
@@ -7362,8 +7486,11 @@ def _handle_profile_callback(action: str, msg_id: object, cb_id: str, token: str
         answer_callback_query(None, token, chat_id, cb_id, text=f"❌ 未找到模型：{target_id}", show_alert=True)
         return
     toast = f"✅ 已切换至 {new_profile.get('name', target_id)}"
-    answer_callback_query(None, token, chat_id, cb_id, text=toast)
-    _refresh_panel_msg(msg_id, token, chat_id, new_profile, note=toast)
+    spec_note = str(new_profile.get("spec_sync_note") or "")
+    if spec_note:
+        append_profile_log(new_profile, f"ACTION=switch_spec to={new_profile.get('spec_short', '')} reason=profile_switch", token=token, chat_id=chat_id)
+    answer_callback_query(None, token, chat_id, cb_id, text=(f"{toast}；{spec_note}" if spec_note else toast), show_alert=bool(spec_note))
+    _refresh_panel_msg(msg_id, token, chat_id, new_profile, note=(f"{toast}（{spec_note}）" if spec_note else toast))
 
 
 _CALLBACK_EXACT_GROUPS = (

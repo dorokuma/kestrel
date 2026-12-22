@@ -4,6 +4,13 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.3] - 2026-12-22
+
+### Fixed
+- Fixed one-click launch silently degrading a deployable profile to keepalive-only on the wrong accelerator in `scripts/tg_bot.py`: switching the active model (`set_active_profile`, used by the `use:` console callback and `/model`) left the independent default spec (`state/tg_bot_spec`) untouched, so a G4-only profile selected for an Ultra account still inherited a stale `l4` spec, `bind_profile_account` bound it to L4, and `launch_slot_task` fell back to `keepalive_only` without any warning. Profile switches now run `_sync_spec_for_profile`, which moves an incompatible default spec to the profile's own `gpu` (or the first compatible, account-eligible spec), surfaces the change as an alert/panel note, and logs `ACTION=switch_spec reason=profile_switch`; when the account cannot use any compatible spec the switch warns instead of guessing.
+- Added a launch-time guard `check_profile_spec_mismatch`: `start_sniper_for_profile`, the `🚀 一键开机` keyboard button, `/up`, and the panel `up` callback now refuse to start a deployable profile on a spec outside its `compatible_specs`, replying with the reason plus `spec:<id>` switch buttons and `/spec <id>` hints instead of acquiring a runtime that would only be kept alive. Keepalive-only profiles (no `deploy_script`) and profiles without `compatible_specs` are unaffected.
+- Expanded `tests/test_kestrel.py` with `ProfileSpecSyncTest` (resync on switch, compatible spec preserved, launch blocked on mismatch without starting a task, no-eligible-spec warning).
+
 ## [0.3.2] - 2026-12-21
 
 ### Changed
