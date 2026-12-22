@@ -1683,7 +1683,12 @@ def _normalize_single_model_spec(fallback_id: str, spec: dict, parent_sw: dict |
         raw_cmd = f"{raw_cmd} --port ${{PORT}}"
     check_ep = str(spec.get("check_endpoint") or "").strip() or "/health"
     weights = _normalize_weights_list(_pick_spec_attr(spec, parent_sw, "weights", None))
-    prepull_cmd = str(_pick_spec_attr(spec, parent_sw, "prepull_cmd", "") or "").strip()
+    prepull_cmd = _hook_common.resolve_prepull_cmd(
+        str(_pick_spec_attr(spec, parent_sw, "prepull_cmd", "") or ""),
+        str(_pick_spec_attr(spec, parent_sw, "prepull_cmd_file", "") or ""),
+        KA_DIR,
+        _REPO_ROOT,
+    )
     min_free_gb = float(_pick_spec_attr(spec, parent_sw, "min_free_gb", 0.0) or 0.0)
     min_free_bytes = int(max(0.0, min_free_gb) * (1024**3))
     return {

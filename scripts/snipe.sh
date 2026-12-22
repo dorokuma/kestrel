@@ -1849,11 +1849,20 @@ else
   export KESTREL_DEPLOY_PHASE="full"
   export KESTREL_PROFILE_JSON
   export KESTREL_COMPATIBLE_PROFILES_JSON
+  export KESTREL_COMPATIBLE_PROFILES_FILE=""
   KESTREL_PROFILE_JSON=$(cat "$DEPLOY_PROF_TMP")
-  KESTREL_COMPATIBLE_PROFILES_JSON=$(cat "$DEPLOY_COMPAT_TMP")
-  rm -f "$DEPLOY_PROF_TMP" "$DEPLOY_COMPAT_TMP"
+  rm -f "$DEPLOY_PROF_TMP"
   DEPLOY_PROF_TMP=""
-  DEPLOY_COMPAT_TMP=""
+  _compat_bytes=$(wc -c < "$DEPLOY_COMPAT_TMP" 2>/dev/null || echo 0)
+  if [ "${_compat_bytes:-0}" -gt 100000 ] 2>/dev/null; then
+    chmod 600 "$DEPLOY_COMPAT_TMP" 2>/dev/null || true
+    KESTREL_COMPATIBLE_PROFILES_JSON=""
+    KESTREL_COMPATIBLE_PROFILES_FILE="$DEPLOY_COMPAT_TMP"
+  else
+    KESTREL_COMPATIBLE_PROFILES_JSON=$(cat "$DEPLOY_COMPAT_TMP")
+    rm -f "$DEPLOY_COMPAT_TMP"
+    DEPLOY_COMPAT_TMP=""
+  fi
   _FORCE_REBOUND_HEAL=0
   if should_force_rebound_tunnel_heal; then
     _FORCE_REBOUND_HEAL=1
@@ -1872,6 +1881,11 @@ else
   CHILD_PID=$!
   wait "$CHILD_PID" || DEPLOY_RC=$?
   CHILD_PID=""
+  if [ -n "${DEPLOY_COMPAT_TMP:-}" ]; then
+    rm -f "$DEPLOY_COMPAT_TMP"
+    DEPLOY_COMPAT_TMP=""
+    KESTREL_COMPATIBLE_PROFILES_FILE=""
+  fi
 fi
 
 if [ "$DEPLOY_RC" -eq 0 ] && [ "${LOCAL_PORT:-0}" -gt 0 ] 2>/dev/null && [ "${KESTREL_SKIP_LOCAL_HEALTH:-0}" != "1" ]; then

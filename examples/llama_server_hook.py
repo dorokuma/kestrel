@@ -891,7 +891,12 @@ def extract_direct_server_spec(
     work_dir = str(_pick_block_value(block, parent, "work_dir", DEFAULT_DIRECT_WORK_DIR)).strip() or DEFAULT_DIRECT_WORK_DIR
     legacy_swap_dir = str(_pick_block_value(block, parent, "legacy_swap_dir", LEGACY_SWAP_WORK_DIR)).strip() or LEGACY_SWAP_WORK_DIR
     weights = _normalize_weights_list(_pick_block_value(block, parent, "weights", []))
-    prepull_cmd = str(_pick_block_value(block, parent, "prepull_cmd", "")).strip()
+    prepull_cmd = _hook_common.resolve_prepull_cmd(
+        str(_pick_block_value(block, parent, "prepull_cmd", "")),
+        str(_pick_block_value(block, parent, "prepull_cmd_file", "")),
+        KA_DIR,
+        _REPO_ROOT,
+    )
     min_free_gb = float(_pick_block_value(block, parent, "min_free_gb", 0.0) or 0.0)
     startup_fb = _pick_block_value(block, parent, "health_check_timeout", 240.0)
     startup_to = float(_pick_block_value(block, parent, "startup_timeout_sec", startup_fb) or 240.0)
