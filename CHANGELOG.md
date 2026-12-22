@@ -4,6 +4,13 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-22
+
+### Fixed
+- Prevented `E2BIG` (`Argument list too long`, exit code `126`) in `scripts/snipe.sh` when `KESTREL_COMPATIBLE_PROFILES_JSON` exceeds Linux's 128 KiB single-env-var limit: payloads larger than 100,000 bytes now spill to the `0600` temp file passed via `KESTREL_COMPATIBLE_PROFILES_FILE` (matching `scripts/hot_swap.py`) with `KESTREL_COMPATIBLE_PROFILES_JSON` cleared, and the spill file is removed right after the deploy hook returns and on exit traps.
+- Added `resolve_prepull_cmd` in `examples/_hook_common.py` (used by `examples/llama_server_hook.py` and `examples/llama_swap_hook.py`) so profiles can keep large bootstrap scripts in external files via `prepull_cmd_file` (validated inside `realpath(KESTREL_HOME)` / repo root) instead of inlining tens of kilobytes of base64 into `profiles.json` and task snapshots.
+- Added `PrepullFileAndSnipeSpillTest` in `tests/test_kestrel.py`.
+
 ## [0.3.3] - 2026-12-22
 
 ### Fixed

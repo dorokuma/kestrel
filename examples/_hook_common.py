@@ -915,3 +915,30 @@ def prepull_init_body(variant: str = "server") -> str:
     if variant == "swap":
         return _apply_replacements(_INIT_BODY_CANONICAL, _INIT_SWAP_REPLACEMENTS)
     raise ValueError(f"unknown hook body variant: {variant!r}")
+
+
+def resolve_prepull_cmd(
+    raw_cmd: str,
+    raw_file: str,
+    ka_dir: str,
+    repo_root: str,
+) -> str:
+    """Return inline prepull_cmd if present, else load prepull_cmd_file safely from allowed roots."""
+    inline = str(raw_cmd or "").strip()
+    if inline:
+        return inline
+    rel = str(raw_file or "").strip()
+    if not rel:
+        return ""
+    import os
+
+    roots = [os.path.realpath(r) for r in (ka_dir, repo_root) if r]
+    cands = [rel] if os.path.isabs(rel) else [os.path.join(r, rel) for r in (ka_dir, repo_root) if r]
+    for cand in cands:
+        real = os.path.realpath(cand)
+        if not any(real == rt or real.startswith(rt.rstrip(os.sep) + os.sep) for rt in roots):
+            continue
+        if os.path.isfile(real):
+            with open(real, "r", encoding="utf-8") as fh:
+                return fh.read().strip()
+    raise RuntimeError(f"prepull_cmd_file not found or outside allowed roots: {rel}")

@@ -11595,5 +11595,35 @@ class ProfileSpecSyncTest(unittest.TestCase):
         self._run("l4", "primary_pro", "hooked-l4", body)
 
 
+class PrepullFileAndSnipeSpillTest(unittest.TestCase):
+    """prepull_cmd_file 支持与安全边界；snipe.sh 大 compat profiles 落盘避免 E2BIG。"""
+
+    def test_resolve_prepull_cmd_inline_and_file_and_traversal_reject(self) -> None:
+        sys.path.insert(0, os.path.join(_REPO_ROOT, "examples"))
+        import _hook_common  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            sub = os.path.join(tmpdir, "scripts", "prepull")
+            os.makedirs(sub, exist_ok=True)
+            f = os.path.join(sub, "m1.sh")
+            pathlib.Path(f).write_text("echo ok\n", encoding="utf-8")
+            self.assertEqual(
+                _hook_common.resolve_prepull_cmd("echo inline", "scripts/prepull/m1.sh", tmpdir, _REPO_ROOT),
+                "echo inline",
+            )
+            self.assertEqual(
+                _hook_common.resolve_prepull_cmd("", "scripts/prepull/m1.sh", tmpdir, _REPO_ROOT),
+                "echo ok",
+            )
+            with self.assertRaises(RuntimeError):
+                _hook_common.resolve_prepull_cmd("", "../etc/passwd", tmpdir, _REPO_ROOT)
+
+    def test_snipe_sh_spills_large_compat_profiles_to_file(self) -> None:
+        src = pathlib.Path(_REPO_ROOT, "scripts", "snipe.sh").read_text(encoding="utf-8")
+        self.assertIn("KESTREL_COMPATIBLE_PROFILES_FILE", src)
+        self.assertIn('-gt 100000', src)
+        self.assertIn('KESTREL_COMPATIBLE_PROFILES_JSON=""', src)
+
+
 if __name__ == "__main__":
     unittest.main()
