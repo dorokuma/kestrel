@@ -3773,6 +3773,247 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             finally:
                 httpd.shutdown()
 
+    def _hot_swap_transient_retry_fixture(self, tmpdir: str, ep_port: int) -> None:
+        for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01"):
+            os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+        hook_py = os.path.join(tmpdir, "phase_hook.py")
+        pathlib.Path(hook_py).write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+        os.chmod(hook_py, 0o755)
+        cfg = {
+            "default": "keepalive-only",
+            "default_account": "primary_pro",
+            "default_spec": "l4",
+            "port_pool": [ep_port],
+            "accounts": {
+                "primary_pro": {"tier": "Pro", "slot_prefix": "pro-slot", "slot": "pro-slot-01", "quota_project": "proj-1", "max_slots": 4}
+            },
+            "profiles": {
+                "keepalive-only": {"name": "Keepalive", "deploy_script": ""},
+                "model-flaky": {"name": "Flaky", "local_port": ep_port, "deploy_script": "phase_hook.py", "compatible_specs": ["l4"]},
+            },
+        }
+        pathlib.Path(tmpdir, "profiles.json").write_text(json.dumps(cfg), encoding="utf-8")
+        rt = "runtimes/rt-keep-01"
+        pathlib.Path(tmpdir, "want", "pro-slot-01").write_text("", encoding="utf-8")
+        pathlib.Path(tmpdir, "bound", "pro-slot-01").write_text(rt + "\n", encoding="utf-8")
+        pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").write_text(
+            json.dumps(
+                {
+                    "slot": "pro-slot-01",
+                    "profile_id": "keepalive-only",
+                    "account": "primary_pro",
+                    "tier": "Pro",
+                    "spec_id": "l4",
+                    "spec_label": "L4",
+                    "deploy_mode": "keepalive_only",
+                    "local_port": 0,
+                    "status": "online",
+                    "runtime_name": rt,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def _start_hot_swap_health_server(self):
+        import http.server
+        import socketserver
+        import threading
+
+        class _HealthHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"status":"ok"}')
+
+            def log_message(self, *_a: object) -> None:
+                return
+
+        httpd = socketserver.TCPServer(("127.0.0.1", 0), _HealthHandler)
+        ep_port = int(httpd.server_address[1])
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        return httpd, ep_port
+
+    def test_hot_swap_prepull_transient_retry_then_success(self) -> None:
+        import hot_swap
+
+        transient_stderr = "colab_mcp.ToolError: The service is currently unavailable."
+        httpd, ep_port = self._start_hot_swap_health_server()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                self._hot_swap_transient_retry_fixture(tmpdir, ep_port)
+                pre_calls = {"n": 0}
+
+                def _flaky_prepull_invoke(plan, script_path, phase_profile_id, phase_profile, phase, local_port, force_hook=False):
+                    if phase == "prepull":
+                        pre_calls["n"] += 1
+                        if pre_calls["n"] <= 2:
+                            plan.last_hook_stderr = transient_stderr
+                            return 1
+                        return 0
+                    return 0
+
+                fake_mcp = mock.Mock()
+                fake_mcp.call.return_value = {"sessions": []}
+                fake_mcp.call_reattaching.return_value = {"stdout": "KEEPALIVE_ROLLBACK_CLEAN_OK\n"}
+                with (
+                    mock.patch.object(hot_swap, "_load_colab_mcp", return_value=fake_mcp),
+                    mock.patch.object(hot_swap, "_get_listening_tcp_ports", return_value=set()),
+                    mock.patch.object(hot_swap, "_invoke_hook_phase", side_effect=_flaky_prepull_invoke),
+                    mock.patch.dict(os.environ, {"KESTREL_PREPULL_RETRY_BASE_SEC": "0"}),
+                ):
+                    rc = hot_swap.main(["--slot", "pro-slot-01", "--profile", "model-flaky", "--ka-dir", tmpdir])
+                self.assertEqual(rc, hot_swap.EXIT_OK)
+                self.assertEqual(pre_calls["n"], 3)
+                t = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+                self.assertNotIn("prepull_failed", str(t.get("last_error", "")))
+                self.assertEqual(t["profile_id"], "model-flaky")
+        finally:
+            httpd.shutdown()
+
+    def test_hot_swap_prepull_non_transient_failure_no_retry(self) -> None:
+        import hot_swap
+
+        httpd, ep_port = self._start_hot_swap_health_server()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                self._hot_swap_transient_retry_fixture(tmpdir, ep_port)
+                pre_calls = {"n": 0}
+
+                def _hard_prepull_invoke(plan, script_path, phase_profile_id, phase_profile, phase, local_port, force_hook=False):
+                    if phase == "prepull":
+                        pre_calls["n"] += 1
+                        plan.last_hook_stderr = "sha256 mismatch for weights blob"
+                        return 1
+                    return 0
+
+                fake_mcp = mock.Mock()
+                fake_mcp.call.return_value = {"sessions": []}
+                fake_mcp.call_reattaching.return_value = {"stdout": "KEEPALIVE_ROLLBACK_CLEAN_OK\n"}
+                with (
+                    mock.patch.object(hot_swap, "_load_colab_mcp", return_value=fake_mcp),
+                    mock.patch.object(hot_swap, "_get_listening_tcp_ports", return_value=set()),
+                    mock.patch.object(hot_swap, "_invoke_hook_phase", side_effect=_hard_prepull_invoke),
+                    mock.patch.dict(os.environ, {"KESTREL_PREPULL_RETRY_BASE_SEC": "0"}),
+                ):
+                    rc = hot_swap.main(["--slot", "pro-slot-01", "--profile", "model-flaky", "--ka-dir", tmpdir])
+                self.assertEqual(rc, hot_swap.EXIT_PREPULL_FAILED)
+                self.assertEqual(pre_calls["n"], 1)
+                t = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+                self.assertTrue(str(t.get("last_error", "")).startswith("prepull_failed:"))
+        finally:
+            httpd.shutdown()
+
+    def test_hot_swap_prepull_transient_retry_exhausted(self) -> None:
+        import hot_swap
+
+        transient_stderr = "colab_mcp.ToolError: The service is currently unavailable."
+        httpd, ep_port = self._start_hot_swap_health_server()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                self._hot_swap_transient_retry_fixture(tmpdir, ep_port)
+                pre_calls = {"n": 0}
+
+                def _always_transient_invoke(plan, script_path, phase_profile_id, phase_profile, phase, local_port, force_hook=False):
+                    if phase == "prepull":
+                        pre_calls["n"] += 1
+                        plan.last_hook_stderr = transient_stderr
+                        return 1
+                    return 0
+
+                fake_mcp = mock.Mock()
+                fake_mcp.call.return_value = {"sessions": []}
+                fake_mcp.call_reattaching.return_value = {"stdout": "KEEPALIVE_ROLLBACK_CLEAN_OK\n"}
+                with (
+                    mock.patch.object(hot_swap, "_load_colab_mcp", return_value=fake_mcp),
+                    mock.patch.object(hot_swap, "_get_listening_tcp_ports", return_value=set()),
+                    mock.patch.object(hot_swap, "_invoke_hook_phase", side_effect=_always_transient_invoke),
+                    mock.patch.dict(os.environ, {"KESTREL_PREPULL_RETRY_BASE_SEC": "0"}),
+                ):
+                    rc = hot_swap.main(["--slot", "pro-slot-01", "--profile", "model-flaky", "--ka-dir", tmpdir])
+                self.assertEqual(rc, hot_swap.EXIT_PREPULL_FAILED)
+                self.assertEqual(pre_calls["n"], 6)
+                t = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+                self.assertTrue(str(t.get("last_error", "")).startswith("prepull_failed:"))
+        finally:
+            httpd.shutdown()
+
+    def test_hot_swap_cutover_transient_retry_then_success_no_rollback(self) -> None:
+        import hot_swap
+
+        transient_stderr = "colab_mcp.ToolError: The service is currently unavailable."
+        httpd, ep_port = self._start_hot_swap_health_server()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                self._hot_swap_transient_retry_fixture(tmpdir, ep_port)
+                cut_calls = {"n": 0}
+                rb_calls = {"n": 0}
+
+                def _flaky_cutover_invoke(plan, script_path, phase_profile_id, phase_profile, phase, local_port, force_hook=False):
+                    if phase == "prepull":
+                        return 0
+                    if phase == "cutover":
+                        cut_calls["n"] += 1
+                        if cut_calls["n"] == 1:
+                            plan.last_hook_stderr = transient_stderr
+                            return 1
+                        return 0
+                    rb_calls["n"] += 1
+                    return 0
+
+                fake_mcp = mock.Mock()
+                fake_mcp.call.return_value = {"sessions": []}
+                fake_mcp.call_reattaching.return_value = {"stdout": "KEEPALIVE_ROLLBACK_CLEAN_OK\n"}
+                with (
+                    mock.patch.object(hot_swap, "_load_colab_mcp", return_value=fake_mcp),
+                    mock.patch.object(hot_swap, "_get_listening_tcp_ports", return_value=set()),
+                    mock.patch.object(hot_swap, "_invoke_hook_phase", side_effect=_flaky_cutover_invoke),
+                    mock.patch.dict(os.environ, {"KESTREL_PREPULL_RETRY_BASE_SEC": "0"}),
+                ):
+                    rc = hot_swap.main(["--slot", "pro-slot-01", "--profile", "model-flaky", "--ka-dir", tmpdir])
+                self.assertEqual(rc, hot_swap.EXIT_OK)
+                self.assertEqual(cut_calls["n"], 2)
+                self.assertEqual(rb_calls["n"], 0)
+                t = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+                self.assertEqual((t["profile_id"], t["deploy_mode"]), ("model-flaky", "deploy"))
+        finally:
+            httpd.shutdown()
+
+    def test_hot_swap_cutover_non_transient_failure_rolls_back_without_retry(self) -> None:
+        import hot_swap
+
+        httpd, ep_port = self._start_hot_swap_health_server()
+        try:
+            with tempfile.TemporaryDirectory() as tmpdir:
+                self._hot_swap_transient_retry_fixture(tmpdir, ep_port)
+                cut_calls = {"n": 0}
+
+                def _hard_cutover_invoke(plan, script_path, phase_profile_id, phase_profile, phase, local_port, force_hook=False):
+                    if phase == "prepull":
+                        return 0
+                    if phase == "cutover":
+                        cut_calls["n"] += 1
+                        plan.last_hook_stderr = "sha256 mismatch for weights blob"
+                        return 1
+                    return 0
+
+                fake_mcp = mock.Mock()
+                fake_mcp.call.return_value = {"sessions": []}
+                fake_mcp.call_reattaching.return_value = {"stdout": "KEEPALIVE_ROLLBACK_CLEAN_OK\n"}
+                with (
+                    mock.patch.object(hot_swap, "_load_colab_mcp", return_value=fake_mcp),
+                    mock.patch.object(hot_swap, "_get_listening_tcp_ports", return_value=set()),
+                    mock.patch.object(hot_swap, "_invoke_hook_phase", side_effect=_hard_cutover_invoke),
+                    mock.patch.dict(os.environ, {"KESTREL_PREPULL_RETRY_BASE_SEC": "0"}),
+                ):
+                    rc = hot_swap.main(["--slot", "pro-slot-01", "--profile", "model-flaky", "--ka-dir", tmpdir])
+                self.assertEqual(rc, hot_swap.EXIT_CUTOVER_FAILED)
+                self.assertEqual(cut_calls["n"], 1)
+                t = json.loads(pathlib.Path(tmpdir, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+                self.assertIn("hot_swap_rolled_back:model-flaky", str(t.get("last_error", "")))
+                self.assertEqual((t["profile_id"], t["deploy_mode"]), ("keepalive-only", "keepalive_only"))
+        finally:
+            httpd.shutdown()
+
     def test_hot_swap_slot_lock_mutex_and_midflight_slot_down_abort(self) -> None:
         import fcntl
         import signal
@@ -11623,6 +11864,56 @@ class PrepullFileAndSnipeSpillTest(unittest.TestCase):
         self.assertIn("KESTREL_COMPATIBLE_PROFILES_FILE", src)
         self.assertIn('-gt 100000', src)
         self.assertIn('KESTREL_COMPATIBLE_PROFILES_JSON=""', src)
+
+
+class DownConfirmDynamicSlotTest(unittest.TestCase):
+    """确认关机页按真实活跃槽位渲染；0 槽位走无开卡文案与全账号兜底清场按钮。"""
+
+    _DEFAULT_PROFILE = {
+        "id": "glimmer15-g4-max", "short_name": "Glimmer15-G4-Max", "gpu": "G4",
+        "tier": "Ultra", "account": "primary_ultra",
+    }
+
+    def test_confirm_text_lists_real_active_slots_not_default_profile(self) -> None:
+        slots = [
+            {
+                "slot": "pro-slot-01", "account": "primary_pro", "tier": "Pro", "spec_short": "L4",
+                "state": "online", "local_port": 18090, "profile_id": "qwen4-l4", "profile_short": "Qwen4",
+                "display_badge": "Qwen4", "deploy_mode": "tunnel",
+            },
+            {
+                "slot": "ultra-slot-04", "account": "secondary_ultra", "tier": "Ultra", "spec_short": "A100-80G",
+                "state": "sniping", "local_port": 0, "profile_id": "qwen4-l4-m2", "profile_short": "Qwen4-M2",
+                "display_badge": "Qwen4 Abliterated", "deploy_mode": "keepalive_only",
+            },
+        ]
+        text = tg_bot.build_down_confirm_text(self._DEFAULT_PROFILE, slots)
+        for expected in (
+            "活跃 2 个槽位", "pro-slot-01", "Pro", "L4", "Qwen4", "端口 :18090", "online",
+            "ultra-slot-04", "Ultra", "A100-80G", "Qwen4 Abliterated", "纯保活", "sniping",
+            "立即停止扣费（CU）", "当前在线推理连接将断开",
+        ):
+            self.assertIn(expected, text)
+        self.assertNotIn("Glimmer15", text)
+        self.assertNotIn("G4", text)
+        markup = tg_bot.build_down_confirm_markup(slots)
+        self.assertEqual(
+            [b["callback_data"] for row in markup["inline_keyboard"] for b in row],
+            ["down_confirm", "refresh"],
+        )
+        self.assertIn("确认关机并释放显卡", markup["inline_keyboard"][0][0]["text"])
+
+    def test_zero_slot_confirm_text_has_no_model_and_fallback_markup(self) -> None:
+        text = tg_bot.build_down_confirm_text(self._DEFAULT_PROFILE, [])
+        self.assertIn("当前无开卡/无活跃槽位", text)
+        self.assertIn("全账号兜底清场", text)
+        for banned in ("Glimmer15", "G4", "Ultra", "L4", "18090", "pro-slot-01"):
+            self.assertNotIn(banned, text)
+        markup = tg_bot.build_down_confirm_markup([])
+        btn = markup["inline_keyboard"][0][0]
+        self.assertEqual(btn["callback_data"], "down_confirm")
+        self.assertIn("兜底清场", btn["text"])
+        self.assertEqual(markup["inline_keyboard"][0][1], {"text": "↩️ 取消", "callback_data": "refresh"})
 
 
 class IdleRuntimeGuardTest(unittest.TestCase):

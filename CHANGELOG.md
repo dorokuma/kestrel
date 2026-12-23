@@ -4,10 +4,28 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
-## [0.3.5] - 2026-12-23
+## [0.4.2] - 2026-12-23
 
 ### Added
 - Two-stage idle runtime warning and automatic protective shutdown (`bin/kestrel_common.py`, `keepalive.sh`, `scripts/tg_bot.py`, `scripts/snipe.sh`, `scripts/hot_swap.py`): piggybacks a lock-guarded in-kernel activity sampler (`KESTREL_IDLE_SAMPLER`, polling NVML/GPU compute utilization, real inference `POST` log lines while ignoring `/health`, `/v1/models`, and `/running` probes, plus sustained non-GPU compute) onto existing keepalive heartbeats with zero extra Colab MCP calls and clock-skew-safe remote elapsed mapping; sends an interactive Telegram warning card with `⏳ 续期 1 小时` (`idle_ext:<slot>` / `idle_ext_h:<sha1_12>`) and `🛑 立即关机` (`idle_off:<slot>` / `idle_off_h:<sha1_12>`) buttons after `KESTREL_IDLE_WARN_SEC` (default `3600`s, `0` to disable), tightens polling on warned slots during the `KESTREL_IDLE_SHUTDOWN_GRACE_SEC` (default `300`s) countdown with quota-backoff-aware retry deferral, cancels automatically on resumed traffic or manual 1-hour snooze, preserves idle timers across background tunnel self-heals, and safely stops identity-verified runtimes on expiry while exempting `Free` tier accounts and `0.00/hr` free-quota assignments and pausing during active deployments, hot-swaps, and model loading windows.
+
+## [0.4.1] - 2026-12-23
+
+### Fixed
+- `scripts/tg_bot.py`: the Telegram "confirm shutdown and release GPU" card no longer renders the default profile's model, GPU and tier. `build_down_confirm_text(profile, slot_states)` and `build_down_confirm_markup(slot_states)` now take the real active slot states (defaulting to `discover_slot_states(profile)` so existing callers keep working): with active slots the card shows an active-slot count header plus one line per slot (slot, tier, spec, model badge or profile short name or a dash placeholder, port or keepalive-only, state) followed by the unchanged CU and in-flight connection warnings, and the `down_ask` / `down_all_ask` callbacks pass `discover_slot_states(profile)` through.
+- With zero active slots the confirm card shows an idle notice stating that no slot is open and no GPU needs to be released, mentions the all-account fallback sweep below, and renders no model name, GPU type or account; the confirm button switches to the fallback-sweep wording (same `down_confirm` callback, cancel button unchanged), and `down_confirm` answers with the fallback-sweep toast instead of the release toast.
+- Expanded `tests/test_kestrel.py` with `DownConfirmDynamicSlotTest` (2 tests): two active slots on different accounts/models render their own slot names, model badges and ports without the default profile's model name, and the zero-slot card carries the idle notice plus the fallback-sweep button with no model/GPU/account text.
+
+## [0.4.0] - 2026-12-23
+
+### Added
+- Added `examples/image_server_hook.py`: a Colab MCP deploy hook for image-generation workloads that runs `prepull` / `cutover` / `rollback` phases, prepares the Krea 2 Turbo FP8 cache (venv/deps, `pipeline.py`, LoRA/SNOFS handling, base-model FP8 quantization with the SNOFS LoKr merged into the transformer via `scripts/prepull/krea2-nsfw-l4.sh`), and serves an image MCP endpoint on the slot's local port.
+- Added `examples/remote/krea2_server.py`: a FastAPI server exposing the Krea 2 Turbo FP8 pipeline behind an MCP `/mcp` endpoint for remote image generation.
+- Added `scripts/prepull/krea2-nsfw-l4.sh`: idempotent prepull script that builds the Krea 2 Turbo FP8 + SNOFS v1.6 merged-quantization cache under `/content/krea2-cache` (skips work whose marker files already exist).
+
+### Fixed
+- `scripts/hot_swap.py` now retries `prepull` and `cutover` hook phases when the Colab control plane returns transient errors (matched against the hook stderr tail for markers such as `unavailable`, `deadline_exceeded`, `too many requests`, `429`, `502`, `503`, `connection reset`, `timed out`): up to 5 retries by default (`KESTREL_PREPULL_RETRIES`), with a 15/30/60/90/120 second backoff ladder scaled by `KESTREL_PREPULL_RETRY_BASE_SEC` (default `15`) and capped by `KESTREL_PREPULL_RETRY_MAX_SEC` (default `120`), plus ±20% jitter. Non-transient failures are not retried, and the previous model keeps serving until the first retry is exhausted; Telegram is notified only on the first retry, and automatic rollback still triggers only after the final failure.
+- Expanded `tests/test_kestrel.py` with 5 tests covering prepull retry-then-success, non-transient no-retry, retry exhaustion, cutover retry-then-success without rollback, and non-transient cutover failure rolling back without retry.
 
 ## [0.3.4] - 2026-12-22
 

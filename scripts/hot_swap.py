@@ -24,6 +24,7 @@ import json
 import os
 import pathlib
 import pwd
+import random
 import re
 import signal
 import subprocess
@@ -44,6 +45,7 @@ import kestrel_common  # noqa: E402
 
 SAFE_ID_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 DEFAULT_PORT_POOL = (18090, 18091, 18092, 18093, 18094, 18095, 18096, 18097, 18098, 18099)
+_HOOK_STDERR_TAIL_BYTES = 8192
 
 EXIT_OK = 0
 EXIT_CUTOVER_FAILED = 1
@@ -206,6 +208,7 @@ class SwapPlan:
     port_pool: list[int]
     notify_tg: bool
     force: bool
+    last_hook_stderr: str = ""
 
 
 @contextlib.contextmanager
@@ -750,6 +753,10 @@ def _invoke_hook_phase(
     # Creation, write AND Popen live in one try/finally so ANY failure (including
     # a spawn error) still removes the secret-carrying spill file. os.open gives
     # the file 0600 from the very first instant instead of a 0644-then-chmod window.
+    # Hook stderr is captured to a temp file instead of being inherited so the
+    # caller can inspect the tail for transient Colab control-plane errors; the
+    # tail is then replayed verbatim to our own stderr to preserve log behavior.
+    err_fp = tempfile.TemporaryFile()
     try:
         if compat_file:
             compat_fd = os.open(compat_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -760,18 +767,29 @@ def _invoke_hook_phase(
                 with contextlib.suppress(OSError):
                     os.close(compat_fd)
                 raise
-        proc = subprocess.Popen(cmd, env=env, start_new_session=True, stdin=subprocess.DEVNULL)
+        proc = subprocess.Popen(cmd, env=env, start_new_session=True, stdin=subprocess.DEVNULL, stderr=err_fp)
         try:
-            return int(proc.wait())
+            rc = int(proc.wait())
         finally:
             if proc.poll() is None:
                 _terminate_child_proc_group(proc)
     finally:
+        try:
+            err_fp.seek(0)
+            tail = err_fp.read()[-_HOOK_STDERR_TAIL_BYTES:]
+        finally:
+            err_fp.close()
         if compat_file:
             # The compat JSON carries tunnel material; never leave a third secret copy
             # lying around in state/<slot>/ after the hook has consumed it.
             with contextlib.suppress(OSError):
                 os.unlink(compat_file)
+    tail_text = tail.decode("utf-8", "replace")
+    if tail_text:
+        sys.stderr.write(tail_text)
+        sys.stderr.flush()
+    plan.last_hook_stderr = tail_text
+    return rc
 
 
 def _get_listening_tcp_ports() -> set[int]:
@@ -1419,6 +1437,45 @@ def _is_noop_same_profile(plan: SwapPlan) -> bool:
     )
 
 
+_PREPULL_TRANSIENT_MARKERS = (
+    "service is currently unavailable",
+    "currently unavailable",
+    "unavailable",
+    "deadline_exceeded",
+    "too many requests",
+    "429",
+    "502",
+    "503",
+    "connection reset",
+    "timed out",
+    "temporarily unavailable",
+)
+_PREPULL_RETRY_LADDER_SEC = (15.0, 30.0, 60.0, 90.0, 120.0)
+
+
+def _is_transient_prepull_failure(text: str) -> bool:
+    low = (text or "").lower()
+    return any(marker in low for marker in _PREPULL_TRANSIENT_MARKERS)
+
+
+def _env_number(name: str, default: float) -> float:
+    raw = str(os.environ.get(name, "")).strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        return default
+
+
+def _prepull_retry_delay(attempt: int, base_sec: float, max_sec: float) -> float:
+    if base_sec <= 0 or max_sec <= 0:
+        return 0.0
+    idx = min(max(attempt - 1, 0), len(_PREPULL_RETRY_LADDER_SEC) - 1)
+    delay = min(_PREPULL_RETRY_LADDER_SEC[idx] * (base_sec / 15.0), max_sec)
+    return max(0.0, delay * random.uniform(0.8, 1.2))
+
+
 def _run_prepull_step(plan: SwapPlan, started_at: float, prev_name: str, tgt_name: str) -> int:
     _write_switch_progress(plan, "prepull", started_at)
     _append_slot_log(plan, f"[deploy] STAGE=prepull from={plan.prev_profile_id or 'keepalive-only'} to={plan.target_profile_id}")
@@ -1427,6 +1484,21 @@ def _run_prepull_step(plan: SwapPlan, started_at: float, prev_name: str, tgt_nam
     else:
         pre_port = plan.prev_local_port or int(plan.target_profile.get("local_port") or 18090)
     pre_rc = _invoke_hook_phase(plan, plan.target_script_path, plan.target_profile_id, plan.target_profile, "prepull", pre_port)
+    max_retries = int(_env_number("KESTREL_PREPULL_RETRIES", 5.0))
+    base_sec = _env_number("KESTREL_PREPULL_RETRY_BASE_SEC", 15.0)
+    max_sec = _env_number("KESTREL_PREPULL_RETRY_MAX_SEC", 120.0)
+    attempt = 0
+    while pre_rc != 0 and attempt < max_retries and _is_transient_prepull_failure(plan.last_hook_stderr):
+        attempt += 1
+        delay = _prepull_retry_delay(attempt, base_sec, max_sec)
+        _append_slot_log(plan, f"[deploy] STAGE=prepull_retry attempt={attempt}/{max_retries} delay={delay:.0f}s")
+        if not _update_task_locked(plan, {"last_error": f"prepull_retry_failed:{plan.target_profile_id}:rc={pre_rc}:attempt={attempt}"}):
+            return EXIT_SLOT_ABORTED
+        if attempt == 1:
+            _notify_telegram(plan, f"⚠️ 预加载新模型 {tgt_name} 遇到 Colab 控制面瞬时错误，自动重试中（{attempt}/{max_retries}），当前 {prev_name} 继续可用未中断")
+        if delay > 0:
+            time.sleep(delay)
+        pre_rc = _invoke_hook_phase(plan, plan.target_script_path, plan.target_profile_id, plan.target_profile, "prepull", pre_port)
     if pre_rc == 0:
         return 0
     if not _update_task_locked(plan, {"last_error": f"prepull_failed:{plan.target_profile_id}:rc={pre_rc}"}):
@@ -1532,7 +1604,32 @@ def _run_swap_phases_locked(plan: SwapPlan, pid_path: str, cutover_tracker: dict
         target_port,
         force_hook=force_cut,
     )
-    if cut_rc != 0 or not _wait_local_health(target_port, plan.target_profile):
+    cut_ok = cut_rc == 0 and _wait_local_health(target_port, plan.target_profile)
+    cut_max_retries = int(_env_number("KESTREL_PREPULL_RETRIES", 5.0))
+    cut_base_sec = _env_number("KESTREL_PREPULL_RETRY_BASE_SEC", 15.0)
+    cut_max_sec = _env_number("KESTREL_PREPULL_RETRY_MAX_SEC", 120.0)
+    cut_attempt = 0
+    while not cut_ok and cut_attempt < cut_max_retries and _is_transient_prepull_failure(plan.last_hook_stderr):
+        cut_attempt += 1
+        cut_delay = _prepull_retry_delay(cut_attempt, cut_base_sec, cut_max_sec)
+        _append_slot_log(plan, f"[deploy] STAGE=cutover_retry attempt={cut_attempt}/{cut_max_retries} delay={cut_delay:.0f}s")
+        if not _update_task_locked(plan, {"last_error": f"cutover_retry_failed:{plan.target_profile_id}:rc={cut_rc}:attempt={cut_attempt}"}):
+            return EXIT_SLOT_ABORTED
+        if cut_attempt == 1:
+            _notify_telegram(plan, f"⚠️ 切换 {tgt_name} 遇到 Colab 控制面瞬时错误，自动重试中（{cut_attempt}/{cut_max_retries}），当前 {prev_name} 继续可用未中断")
+        if cut_delay > 0:
+            time.sleep(cut_delay)
+        cut_rc = _invoke_hook_phase(
+            plan,
+            plan.target_script_path,
+            plan.target_profile_id,
+            plan.target_profile,
+            "cutover",
+            target_port,
+            force_hook=force_cut,
+        )
+        cut_ok = cut_rc == 0 and _wait_local_health(target_port, plan.target_profile)
+    if not cut_ok:
         _append_slot_log(plan, f"ERROR: cutover failed for {plan.target_profile_id} (rc={cut_rc}); starting automatic rollback")
         rc = _execute_rollback(plan, started_at, target_port=target_port)
         if cutover_tracker is not None:

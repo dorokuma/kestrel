@@ -219,9 +219,10 @@ LOG_PATHS = (
     "/content/kestrel-direct/dual-model1.log",
     "/content/kestrel-direct/dual-model2.log",
     "/content/kestrel-swap/llama-swap.log",
+    "/content/krea2/krea2-server.log",
 )
 _REAL_CALL_RE = re.compile(
-    r'(?:POST\s+/(?:v1/|completion|tokenize|detokenize|embedding|rerank|infill|api/chat|api/generate)'
+    r'(?:POST\s+/(?:v1/|completion|tokenize|detokenize|embedding|rerank|infill|api/chat|api/generate|generate\b|edit\b|mcp\b)'
     r'|prompt eval time\s*=|slot release:)',
     re.IGNORECASE,
 )
