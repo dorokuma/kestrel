@@ -4392,24 +4392,39 @@ def build_hwlogs_markup(slot_states: list[dict] | None = None) -> dict:
     return {"inline_keyboard": rows}
 
 
-def build_down_confirm_text(profile: dict) -> str:
-    short_name = get_model_short_name(profile)
-    gpu = str(profile.get("gpu") or "L4").strip()
-    tier = get_account_tier(profile)
-    return (
-        f"⚠️ <b>确认关机释放</b>\n"
-        f"{esc(short_name)} · {esc(gpu)} · {esc(tier)}\n\n"
-        "确认要停止抢卡/推理并释放当前显卡吗？\n\n"
-        "• 立即停止扣费（CU）\n"
-        "• 当前在线推理连接将断开"
-    )
+def build_down_confirm_text(profile: dict, slot_states: list[dict] | None = None) -> str:
+    states = discover_slot_states(profile) if slot_states is None else slot_states
+    if not states:
+        return (
+            "⚠️ <b>确认关机释放</b>\n\n"
+            "当前无开卡/无活跃槽位（所有账号空闲），无需释放显卡。\n"
+            "仍可点击下方按钮执行全账号兜底清场（清理残留实例与隧道，停止任何残余扣费）。"
+        )
+    lines = ["⚠️ <b>确认关机释放</b>", f"活跃 {len(states)} 个槽位", ""]
+    for s in states:
+        badge = str(s.get("display_badge") or s.get("profile_short") or "—")
+        port = int(s.get("local_port") or 0)
+        p_lbl = f"端口 :{port}" if port > 0 else "纯保活"
+        lines.append(
+            f"• <code>{esc(s.get('slot', ''))}</code> · {esc(s.get('tier', ''))} · "
+            f"<b>{esc(s.get('spec_short', ''))}</b> · 模型 {esc(badge)} · {esc(p_lbl)} · {esc(s.get('state', ''))}"
+        )
+    lines.extend([
+        "",
+        "确认要停止抢卡/推理并释放当前显卡吗？",
+        "",
+        "• 立即停止扣费（CU）",
+        "• 当前在线推理连接将断开",
+    ])
+    return "\n".join(lines)
 
 
-def build_down_confirm_markup() -> dict:
+def build_down_confirm_markup(slot_states: list[dict] | None = None) -> dict:
+    ok_lbl = "⚠️ 确认关机并释放显卡" if (slot_states is None or slot_states) else "🧹 全账号兜底清场（无活跃槽位）"
     return {
         "inline_keyboard": [
             [
-                {"text": "⚠️ 确认关机并释放显卡", "callback_data": "down_confirm"},
+                {"text": ok_lbl, "callback_data": "down_confirm"},
                 {"text": "↩️ 取消", "callback_data": "refresh"},
             ]
         ]
@@ -7413,12 +7428,15 @@ def _handle_down_callback(action: str, msg_id: object, cb_id: str, token: str, c
         return
 
     if action in ("down_ask", "down_all_ask"):
+        slots = discover_slot_states(profile)
         answer_callback_query(None, token, chat_id, cb_id, text="⚠️ 请确认是否全部关机停费")
-        _edit_or_send(msg_id, token, chat_id, build_down_confirm_text(profile), build_down_confirm_markup())
+        _edit_or_send(msg_id, token, chat_id, build_down_confirm_text(profile, slots), build_down_confirm_markup(slots))
         return
 
     if action in ("down_confirm", "down_all_ok"):
-        answer_callback_query(None, token, chat_id, cb_id, text="🛑 正在停抢并释放全部显卡...")
+        slots = discover_slot_states(profile)
+        toast = "🛑 正在停抢并释放全部显卡..." if slots else "🧹 当前无活跃槽位，已执行兜底清场"
+        answer_callback_query(None, token, chat_id, cb_id, text=toast)
         _, rt_desc, warnings = execute_all_down(profile=profile, token=token, chat_id=chat_id)
         note = f"已全部关机释放 ({rt_desc})" + (f"；告警: {warnings[0]}" if warnings else "")
         _refresh_panel_msg(msg_id, token, chat_id, profile, note=note)

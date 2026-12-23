@@ -11866,5 +11866,55 @@ class PrepullFileAndSnipeSpillTest(unittest.TestCase):
         self.assertIn('KESTREL_COMPATIBLE_PROFILES_JSON=""', src)
 
 
+class DownConfirmDynamicSlotTest(unittest.TestCase):
+    """确认关机页按真实活跃槽位渲染；0 槽位走无开卡文案与全账号兜底清场按钮。"""
+
+    _DEFAULT_PROFILE = {
+        "id": "glimmer15-g4-max", "short_name": "Glimmer15-G4-Max", "gpu": "G4",
+        "tier": "Ultra", "account": "primary_ultra",
+    }
+
+    def test_confirm_text_lists_real_active_slots_not_default_profile(self) -> None:
+        slots = [
+            {
+                "slot": "pro-slot-01", "account": "primary_pro", "tier": "Pro", "spec_short": "L4",
+                "state": "online", "local_port": 18090, "profile_id": "qwen4-l4", "profile_short": "Qwen4",
+                "display_badge": "Qwen4", "deploy_mode": "tunnel",
+            },
+            {
+                "slot": "ultra-slot-04", "account": "secondary_ultra", "tier": "Ultra", "spec_short": "A100-80G",
+                "state": "sniping", "local_port": 0, "profile_id": "qwen4-l4-m2", "profile_short": "Qwen4-M2",
+                "display_badge": "Qwen4 Abliterated", "deploy_mode": "keepalive_only",
+            },
+        ]
+        text = tg_bot.build_down_confirm_text(self._DEFAULT_PROFILE, slots)
+        for expected in (
+            "活跃 2 个槽位", "pro-slot-01", "Pro", "L4", "Qwen4", "端口 :18090", "online",
+            "ultra-slot-04", "Ultra", "A100-80G", "Qwen4 Abliterated", "纯保活", "sniping",
+            "立即停止扣费（CU）", "当前在线推理连接将断开",
+        ):
+            self.assertIn(expected, text)
+        self.assertNotIn("Glimmer15", text)
+        self.assertNotIn("G4", text)
+        markup = tg_bot.build_down_confirm_markup(slots)
+        self.assertEqual(
+            [b["callback_data"] for row in markup["inline_keyboard"] for b in row],
+            ["down_confirm", "refresh"],
+        )
+        self.assertIn("确认关机并释放显卡", markup["inline_keyboard"][0][0]["text"])
+
+    def test_zero_slot_confirm_text_has_no_model_and_fallback_markup(self) -> None:
+        text = tg_bot.build_down_confirm_text(self._DEFAULT_PROFILE, [])
+        self.assertIn("当前无开卡/无活跃槽位", text)
+        self.assertIn("全账号兜底清场", text)
+        for banned in ("Glimmer15", "G4", "Ultra", "L4", "18090", "pro-slot-01"):
+            self.assertNotIn(banned, text)
+        markup = tg_bot.build_down_confirm_markup([])
+        btn = markup["inline_keyboard"][0][0]
+        self.assertEqual(btn["callback_data"], "down_confirm")
+        self.assertIn("兜底清场", btn["text"])
+        self.assertEqual(markup["inline_keyboard"][0][1], {"text": "↩️ 取消", "callback_data": "refresh"})
+
+
 if __name__ == "__main__":
     unittest.main()

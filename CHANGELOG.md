@@ -4,6 +4,13 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-23
+
+### Fixed
+- `scripts/tg_bot.py`: the Telegram "confirm shutdown and release GPU" card no longer renders the default profile's model, GPU and tier. `build_down_confirm_text(profile, slot_states)` and `build_down_confirm_markup(slot_states)` now take the real active slot states (defaulting to `discover_slot_states(profile)` so existing callers keep working): with active slots the card shows an active-slot count header plus one line per slot (slot, tier, spec, model badge or profile short name or a dash placeholder, port or keepalive-only, state) followed by the unchanged CU and in-flight connection warnings, and the `down_ask` / `down_all_ask` callbacks pass `discover_slot_states(profile)` through.
+- With zero active slots the confirm card shows an idle notice stating that no slot is open and no GPU needs to be released, mentions the all-account fallback sweep below, and renders no model name, GPU type or account; the confirm button switches to the fallback-sweep wording (same `down_confirm` callback, cancel button unchanged), and `down_confirm` answers with the fallback-sweep toast instead of the release toast.
+- Expanded `tests/test_kestrel.py` with `DownConfirmDynamicSlotTest` (2 tests): two active slots on different accounts/models render their own slot names, model badges and ports without the default profile's model name, and the zero-slot card carries the idle notice plus the fallback-sweep button with no model/GPU/account text.
+
 ## [0.4.0] - 2026-12-23
 
 ### Added
