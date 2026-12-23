@@ -180,7 +180,7 @@ Kestrel 按账号调用 `list_runtime_specs` 缓存 30 分钟内的实时 `eligi
 - `scripts/hot_swap.py`：支持单槽锁、预拉不断流与失败自动回滚的原机换模引擎。
 - `scripts/tg_bot.py`：Telegram 算力控制台与后台在途建机回收器。
 - `bin/`：`colab_mcp.py`、`colab_token.py`、`colab_keyring.py`、`mcp_lib.sh`、`mcp_acct.sh`、`kestrel-login` 与 `tg_notify.sh`（单向告警优先经 `postbox` 发送，未安装时回退 `curl`）。
-- `examples/`：`llama_server_hook.py`（原生 `llama-server` 直连）、`llama_swap_hook.py` 与 `post_boot_hook.py` 启动后脚本示例。
+- `examples/`：`llama_server_hook.py`（原生 `llama-server` 直连）、`llama_swap_hook.py`、`image_server_hook.py`（Krea 2 Turbo FP8 图像 MCP 服务，支持 `prepull`/`cutover`/`rollback` 三阶段）与 `post_boot_hook.py` 启动后脚本示例。
 
 在本地运行完整语法校验、文档检查、打包校验与单元测试：
 
