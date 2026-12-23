@@ -11,7 +11,7 @@
     <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-0f766e?style=flat-square&labelColor=18181b"></a>
     <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-2563eb?style=flat-square&labelColor=18181b">
     <img alt="Transport: Colab MCP" src="https://img.shields.io/badge/Transport-Colab_MCP-0284c7?style=flat-square&labelColor=18181b">
-    <img alt="Release: v0.3.0" src="https://img.shields.io/badge/Release-v0.3.0-10b981?style=flat-square&labelColor=18181b">
+    <img alt="Release: v0.4.2" src="https://img.shields.io/badge/Release-v0.4.2-10b981?style=flat-square&labelColor=18181b">
   </p>
 
   <p>English | <a href="README.zh-CN.md">简体中文</a></p>
@@ -31,7 +31,7 @@ Running long training, interactive SSH, or inference jobs on Google Colab hits t
 
 - **Adaptive `1..N` Account Scaling**: Works out of the box with a single Free, Pro, or Ultra account, and scales to multiple accounts. Single-account setups hide multi-account race buttons automatically. Two or more accounts unlock first-win racing (where the first winner stops peers and cleans up late in-flight allocations) and parallel multi-card allocation.
 - **Streamable HTTP Colab MCP Transport**: `bin/colab_mcp.py` speaks JSON-RPC and SSE streaming. On `DEADLINE_EXCEEDED`, `UNAVAILABLE`, HTTP `429` rate limits, or local timeout responses, it backs off and reattaches with the same `requestId` or `executionId` so runtimes and kernel snippets are never duplicated.
-- **Verified Kernel Keepalive, Tunnel Self-Healing & Balance Guard**: `keepalive.sh` runs a lightweight kernel heartbeat every 240 seconds, confirms real disconnects across repeated checks before marking a slot offline, and heals broken local `/health` reverse tunnels automatically via `scripts/hot_swap.py --force`. It checks live balances via `colab usage` and stops only runtimes verified against their bound slot identity when an account drops below `KESTREL_CU_MIN` (default `5` CU). `Free` tier accounts and `0.00/hr` free-quota runtimes are automatically exempted.
+- **Verified Kernel Keepalive, Tunnel Self-Healing, Idle & Balance Guard**: `keepalive.sh` runs a lightweight kernel heartbeat every 240 seconds, confirms real disconnects across repeated checks before marking a slot offline, and heals broken local `/health` reverse tunnels automatically via `scripts/hot_swap.py --force`. When a paid runtime has no real inference or compute activity for `KESTREL_IDLE_WARN_SEC` (default `3600` seconds, `0` to disable), Kestrel sends a Telegram warning with one-tap 1-hour extend and immediate shutdown buttons, then safely releases the bound runtime if no activity arrives within `KESTREL_IDLE_SHUTDOWN_GRACE_SEC` (default `300` seconds). Live balance checks via `colab usage` also stop verified runtimes below `KESTREL_CU_MIN` (default `5` CU); `Free` tier accounts and `0.00/hr` free-quota runtimes are automatically exempted from both guards.
 - **Decoupled Hardware & Workload Profiles**: Queries `list_runtime_specs` per account across all 11 official Colab GPU, TPU, and CPU specs without hardcoded rate guesses. Run pure keepalive by default, or attach a post-boot hook (`deploy_script` such as `examples/llama_server_hook.py`, `examples/llama_swap_hook.py`, or `examples/post_boot_hook.py`) with automatic local port pooling (`18090..18099`).
 - **Native Direct `llama-server` Hot-Swap & Optional Queuing**: Switch models in place on an already-bound GPU via `/switch`, `/redeploy`, or `scripts/hot_swap.py` without releasing the Colab runtime or dropping `keepalive.sh` heartbeats. Use `examples/llama_server_hook.py` for direct zero-proxy `llama-server` serving on `:18080` with resumable HTTP `Range` weight caching and auto-reconnecting SSH tunnels, or `examples/llama_swap_hook.py` when you want `llama-swap` FIFO request queuing during swaps.
 - **Rootless User `systemd`, System Services, or Foreground Mode**: Run without `sudo` under `systemd --user` (`kestrel-keepalive.service`, `kestrel-bot.service`, `kestrel-sniper@.service`), install as non-root system services, or run directly in foreground containers with automatic background process fallback.
@@ -66,6 +66,8 @@ TG_BOT_TOKEN=1234567890:replace_with_your_botfather_token
 TG_CHAT_ID=123456789
 KESTREL_INTERVAL=240
 KESTREL_CU_MIN=5
+KESTREL_IDLE_WARN_SEC=3600
+KESTREL_IDLE_SHUTDOWN_GRACE_SEC=300
 ```
 
 Edit `profiles.json` to list one or more accounts (Free, Pro, or Ultra) and set each account's `quota_project`. Built-in defaults cover the 11-spec hardware catalog and the `keepalive-only` profile, so this minimal file works directly:

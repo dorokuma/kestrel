@@ -1277,7 +1277,7 @@ arm_slot_keepalive() {
     "$KA/state/$SLOT/identity-alert" \
     "$KA/state/$SLOT/unknown-alert"
   if [ "$REBOUND_SAME_RUNTIME" -eq 0 ]; then
-    rm -f "$KA/state/$SLOT/tunnel-fails" "$KA/state/$SLOT/tunnel-loading-since"
+    rm -f "$KA/state/$SLOT/tunnel-fails" "$KA/state/$SLOT/tunnel-loading-since" "$KA/state/$SLOT/idle_guard.json"
   fi
   if [ -f "$KA/state/$SLOT/mcp_session" ]; then
     _cur_sess=$(tr -d '[:space:]' < "$KA/state/$SLOT/mcp_session" 2>/dev/null || true)
@@ -1914,7 +1914,7 @@ if [ "$DEPLOY_RC" -eq 0 ] && [ "${LOCAL_PORT:-0}" -gt 0 ] 2>/dev/null && [ "${KE
 fi
 
 if [ "$DEPLOY_RC" -eq 0 ]; then
-  rm -f "$KA/state/$SLOT/tunnel-fails" "$KA/state/$SLOT/tunnel-loading-since"
+  rm -f "$KA/state/$SLOT/tunnel-fails" "$KA/state/$SLOT/tunnel-loading-since" "$KA/state/$SLOT/idle_guard.json"
   _DEPLOY_READY=0
   if [ -f "$KA/want/$SLOT" ]; then
     update_task_json "$SLOT" "online" "$RUNTIME_NAME"

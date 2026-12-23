@@ -289,6 +289,20 @@ if [[ ! "$CU_MIN" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
   printf '%s\n' "keepalive: invalid CU_MIN value '${CU_MIN}' (KESTREL_CU_MIN/KA_CU_MIN); falling back to safe default 5" >&2
   CU_MIN=5
 fi
+IDLE_WARN_SEC=${KESTREL_IDLE_WARN_SEC:-3600}
+if [[ ! "$IDLE_WARN_SEC" =~ ^[0-9]+$ ]]; then
+  printf '%s\n' "keepalive: invalid KESTREL_IDLE_WARN_SEC '${IDLE_WARN_SEC}'; falling back to safe default 3600" >&2
+  IDLE_WARN_SEC=3600
+fi
+IDLE_GRACE_SEC=${KESTREL_IDLE_SHUTDOWN_GRACE_SEC:-300}
+if [[ ! "$IDLE_GRACE_SEC" =~ ^[0-9]+$ ]] || [ "$IDLE_GRACE_SEC" -le 0 ]; then
+  printf '%s\n' "keepalive: invalid KESTREL_IDLE_SHUTDOWN_GRACE_SEC '${IDLE_GRACE_SEC}'; falling back to safe default 300" >&2
+  IDLE_GRACE_SEC=300
+fi
+IDLE_POLL_SEC=${KESTREL_IDLE_POLL_SEC:-30}
+if [[ ! "$IDLE_POLL_SEC" =~ ^[0-9]+$ ]] || [ "$IDLE_POLL_SEC" -le 0 ]; then
+  IDLE_POLL_SEC=30
+fi
 if [ -z "${TG_NOTIFY:-}" ]; then
   if [ -x "${KA_TG_NOTIFY:-}" ]; then
     TG_NOTIFY="$KA_TG_NOTIFY"
@@ -299,7 +313,7 @@ if [ -z "${TG_NOTIFY:-}" ]; then
   fi
 fi
 
-declare -A FAILS GONE_STREAK UNKNOWN_SINCE LAST_OK
+declare -A FAILS GONE_STREAK UNKNOWN_SINCE LAST_OK LAST_PROBE_EPOCH NEXT_IDLE_EPOCH LAST_CU_EPOCH ACCT_FREE_EXEMPT
 is_valid_slot_name(){
   local s="$1"
   [[ "$s" != *..* ]] && [[ "$s" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]]
@@ -342,6 +356,8 @@ discover_machines(){
       GONE_STREAK[$_m]=0
       UNKNOWN_SINCE[$_m]=""
       LAST_OK[$_m]=""
+      LAST_PROBE_EPOCH[$_m]=""
+      NEXT_IDLE_EPOCH[$_m]=""
     fi
   done
 }
@@ -552,10 +568,24 @@ gate_stop_identity(){
 }
 protective_stop_machine(){
   # Stop ONLY this machine; never exits the loop. Returns 0 on a real stop.
-  local reason=$1 was_pending=0 stop_bound=""
-  [ -f "$M_STOP_PENDING" ] && was_pending=1
+  local reason=$1 err_tag="${2:-}" was_pending=0 stop_bound="" pend_tag=""
+  if [ -f "$M_STOP_PENDING" ]; then
+    was_pending=1
+    pend_tag=$(tr -d '[:space:]' < "$M_STOP_PENDING" 2>/dev/null || true)
+  fi
+  if [ -z "$err_tag" ]; then
+    if [ "$pend_tag" = "idle_timeout" ]; then
+      err_tag="protective_stop_idle_timeout"
+    else
+      err_tag="protective_stop_low_cu"
+    fi
+  fi
   stop_bound=$(resolve_protective_stop_bound)
-  touch "$M_STOP_PENDING"
+  if [ "$err_tag" = "protective_stop_idle_timeout" ]; then
+    printf 'idle_timeout\n' > "$M_STOP_PENDING"
+  else
+    touch "$M_STOP_PENDING"
+  fi
   log "[$M] protective stop ($reason): stop-pending set; attempting stop (want kept until success)"
   if ! gate_stop_identity "protective:$reason" "$stop_bound"; then
     log "[$M] ALERT protective stop ($reason) blocked by identity; stop-pending kept, want kept"
@@ -597,6 +627,7 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
         os.path.join(ka, "state", slot, "tunnel-fails"),
         os.path.join(ka, "state", slot, "tunnel-loading-since"),
         os.path.join(ka, "state", slot, "tunnel-heal.cooldown"),
+        os.path.join(ka, "state", slot, "idle_guard.json"),
         os.path.join(ka, "state", slot, "mcp_session"),
         os.path.join(ka, "state", slot, "connection.json"),
     ):
@@ -610,9 +641,13 @@ PY
       log "[$M] protective stop ($reason): stop ok but bound/<slot> was replaced concurrently; skipped cleanup to protect the new binding (stop-pending cleared)"
       return 0
     fi
-    clear_protective_stop_task
+    clear_protective_stop_task "$err_tag"
     log "[$M] protective stop ($reason): stop ok; want+bound+task cleared"
-    notify_tg "🛑 Colab 保护性停机完成 [$M]（账户: $M_ACCT）：$reason，已释放 want/$M 与 bound/$M"
+    if [ "$err_tag" = "protective_stop_idle_timeout" ]; then
+      notify_tg "🛑 Colab 闲置超时已自动关机 [$M]（账户: $M_ACCT）：$reason，已释放云端实例并停止计费"
+    else
+      notify_tg "🛑 Colab 保护性停机完成 [$M]（账户: $M_ACCT）：$reason，已释放 want/$M 与 bound/$M"
+    fi
     return 0
   fi
   log "[$M] ALERT protective stop ($reason) FAILED; stop-pending kept, want kept (retry next loop)"
@@ -629,10 +664,11 @@ resolve_protective_stop_bound(){
 }
 
 clear_protective_stop_task(){
+  local stop_err="${1:-protective_stop_low_cu}"
   [ -f "$KA/state/tasks/$M.json" ] || return 0
-  python3 - "$KA" "$M" <<'PY' >/dev/null 2>&1 || true
+  python3 - "$KA" "$M" "$stop_err" <<'PY' >/dev/null 2>&1 || true
 import fcntl, json, os, sys, tempfile, time
-ka, slot = sys.argv[1], sys.argv[2]
+ka, slot, stop_err = sys.argv[1], sys.argv[2], sys.argv[3]
 t_dir = os.path.join(ka, "state", "tasks")
 t_path = os.path.join(t_dir, f"{slot}.json")
 lock_p = os.path.join(ka, "state", "tasks.lock")
@@ -644,7 +680,7 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
             data = json.load(rf) or {}
         if isinstance(data, dict):
             data["status"] = "stopped"
-            data["last_error"] = "protective_stop_low_cu"
+            data["last_error"] = stop_err
             data["updated_at"] = time.time()
             data.pop("runtime_name", None)
             fd, tmp = tempfile.mkstemp(prefix=f".{slot}.", dir=t_dir)
@@ -815,7 +851,7 @@ trigger_slot_tunnel_self_heal(){
   # budget itself (deferred-health profiles get max(1200s, their configured
   # timeout), plain profiles 15s, and an operator value above 1200s is never
   # truncated), so no unconditional :-1200 override may be baked in here.
-  ( exec 9>&-; "$MCP_PY" "$hs_py" --slot "$M" --profile "$_tw_prof" --ka-dir "$KA" --force --notify-tg </dev/null >/dev/null 2>&1 & )
+  ( exec 9>&-; KESTREL_TUNNEL_SELF_HEAL=1 "$MCP_PY" "$hs_py" --slot "$M" --profile "$_tw_prof" --ka-dir "$KA" --force --notify-tg </dev/null >/dev/null 2>&1 & )
 }
 
 resolve_slot_tunnel_probe_path(){
@@ -971,10 +1007,16 @@ PY
 }
 
 probe_exec(){
-  cat > "$KA_TMP" <<'PY'
+  if [ "$IDLE_WARN_SEC" -gt 0 ] && [ -f "${KA_BIN_DIR:-$KA/bin}/kestrel_common.py" ]; then
+    if ! "${MCP_PY:-python3}" "${KA_BIN_DIR:-$KA/bin}/kestrel_common.py" probe-code > "$KA_TMP" 2>/dev/null || [ ! -s "$KA_TMP" ]; then
+      printf 'import time\nprint("ka", time.time())\n' > "$KA_TMP"
+    fi
+  else
+    cat > "$KA_TMP" <<'PY'
 import time
 print("ka", time.time())
 PY
+  fi
   : > "$OUT"
   local session="" s_rc=0 s_err
   session=$(mcp_ensure_session 2>"$OUT") || s_rc=$?
@@ -1163,7 +1205,7 @@ mark_dead(){
   fi
   if declare -p FAILS 2>/dev/null | grep -q 'declare -A'; then FAILS[$M]=0; fi
   touch "$M_DEAD"
-  rm -f "${M_EXEC_ALERT:-$M_STATE/exec-alert}" "${M_EXEC_FAILS:-$M_STATE/exec-fails}" "$M_STATE/tunnel-fails" "$M_STATE/tunnel-loading-since" "$M_STATE/tunnel-heal.cooldown" "$M_STATE/mcp_session" "$M_STATE/connection.json"
+  rm -f "${M_EXEC_ALERT:-$M_STATE/exec-alert}" "${M_EXEC_FAILS:-$M_STATE/exec-fails}" "$M_STATE/tunnel-fails" "$M_STATE/tunnel-loading-since" "$M_STATE/tunnel-heal.cooldown" "$M_STATE/idle_guard.json" "$M_STATE/mcp_session" "$M_STATE/connection.json"
   if [ -f "$KA/state/tasks/$M.json" ]; then
     python3 - "$KA" "$M" <<'PY' >/dev/null 2>&1 || true
 import fcntl, json, os, sys, tempfile, time
@@ -1246,17 +1288,176 @@ machine_wanted_alive(){
   [ -f "$KA/want/$1" ] && [ ! -f "$KA/dead/$1" ]
 }
 
+resolve_ka_py(){
+  if [ -n "${MCP_PY:-}" ] && [ -x "${MCP_PY}" ]; then
+    printf '%s' "$MCP_PY"
+  elif [ -x "$KA/.venv/bin/python" ]; then
+    printf '%s' "$KA/.venv/bin/python"
+  elif [ -x "$KA/venv/bin/python" ]; then
+    printf '%s' "$KA/venv/bin/python"
+  elif [ -x "$DEFAULT_KA/.venv/bin/python" ]; then
+    printf '%s' "$DEFAULT_KA/.venv/bin/python"
+  else
+    command -v python3 || printf 'python3'
+  fi
+}
+
+resolve_ka_tg_bot(){
+  if [ -f "$KA/scripts/tg_bot.py" ]; then
+    printf '%s' "$KA/scripts/tg_bot.py"
+  elif [ -f "$DEFAULT_KA/scripts/tg_bot.py" ]; then
+    printf '%s' "$DEFAULT_KA/scripts/tg_bot.py"
+  else
+    printf ''
+  fi
+}
+
+extract_probe_act_ts(){
+  local line="$1"
+  if [[ "$line" =~ act=([0-9]+) ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  else
+    printf '0'
+  fi
+}
+
+extract_probe_remote_now(){
+  local line="$1"
+  if [[ "$line" =~ ^ka[[:space:]]+([0-9]+) ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  else
+    printf '0'
+  fi
+}
+
+slot_idle_warned_on_disk(){
+  local ig="$KA/state/$1/idle_guard.json"
+  [ -f "$ig" ] && grep -Fq '"warned"' "$ig" 2>/dev/null
+}
+
+slot_probe_is_due(){
+  local s="$1" cur_now="$2" lp="${LAST_PROBE_EPOCH[$1]:-}" nd="${NEXT_IDLE_EPOCH[$1]:-}"
+  [ "$ONCE_MODE" -eq 1 ] && return 0
+  [ -z "$lp" ] && return 0
+  [ $(( cur_now - lp )) -ge "$INT" ] && return 0
+  if [ "$IDLE_WARN_SEC" -gt 0 ]; then
+    if [ -n "$nd" ]; then
+      [ "$cur_now" -ge "$nd" ] && return 0
+      return 1
+    fi
+    slot_idle_warned_on_disk "$s" && return 0
+  fi
+  return 1
+}
+
+quota_backoff_remaining_sec(){
+  local acct="$1" bf until_s now_s rem
+  [ -n "$acct" ] || { printf '0'; return 0; }
+  bf="$KA/state/quota-backoff/${acct}.json"
+  [ -f "$bf" ] || { printf '0'; return 0; }
+  until_s=$("${MCP_PY:-python3}" -c '
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        print(int(float((json.load(f) or {}).get("until") or 0)))
+except Exception:
+    print(0)
+' "$bf" 2>/dev/null || echo 0)
+  now_s=$(date +%s)
+  rem=$(( ${until_s:-0} - now_s ))
+  if [ "$rem" -gt 0 ]; then printf '%s' "$rem"; else printf '0'; fi
+}
+
+defer_slot_idle_retry(){
+  local s="$1" acct="$2" now_s delay bo_rem cur_nd="${NEXT_IDLE_EPOCH[$1]:-}"
+  if [ "$IDLE_WARN_SEC" -le 0 ] || [ ! -f "$KA/want/$s" ] || [ -f "$KA/dead/$s" ] || [ -f "$KA/state/$s/auth-stopped" ]; then
+    NEXT_IDLE_EPOCH[$s]=""
+    return 0
+  fi
+  if [ -z "$cur_nd" ] && ! slot_idle_warned_on_disk "$s"; then
+    return 0
+  fi
+  now_s=$(date +%s)
+  delay="$IDLE_POLL_SEC"
+  bo_rem=$(quota_backoff_remaining_sec "$acct")
+  if [ "${bo_rem:-0}" -gt "$delay" ] 2>/dev/null; then
+    delay="$bo_rem"
+  fi
+  [ "$delay" -lt 1 ] && delay=1
+  if [ -z "$cur_nd" ] || [ "$cur_nd" -lt $(( now_s + delay )) ]; then
+    NEXT_IDLE_EPOCH[$s]=$(( now_s + delay ))
+  fi
+}
+
+slot_idle_loading_or_deploying(){
+  _slot_swap_active && return 0
+  local ls_p="$M_STATE/tunnel-loading-since" grace="${KESTREL_TUNNEL_LOADING_GRACE_SEC:-600}" now_ts first_ts
+  if [ -f "$ls_p" ]; then
+    now_ts=$(date +%s)
+    first_ts=$(tr -dc '0-9' < "$ls_p" 2>/dev/null || echo "")
+    if [ -n "$first_ts" ] && [ $(( now_ts - first_ts )) -le "$grace" ] 2>/dev/null; then
+      return 0
+    fi
+  fi
+  local t_json="$KA/state/tasks/$M.json"
+  [ -f "$t_json" ] || return 1
+  "${MCP_PY:-python3}" -c '
+import json, pathlib, sys
+try:
+    st = str((json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}).get("status") or "")
+except Exception:
+    st = ""
+sys.exit(0 if st in ("sniping", "deploying") else 1)
+' "$t_json" 2>/dev/null
+}
+
+dispatch_idle_tg_warn(){
+  local slot="$1" idle_s="$2" grace_s="$3" py_b bot_py idle_m grace_m
+  py_b=$(resolve_ka_py)
+  bot_py=$(resolve_ka_tg_bot)
+  if [ -n "$bot_py" ] && KESTREL_HOME="$KA" KA_DIR="$KA" timeout 20 "$py_b" "$bot_py" --idle-warn "$slot" --idle-sec "$idle_s" --grace-sec "$grace_s" >/dev/null 2>&1; then
+    return 0
+  fi
+  idle_m=$(( (idle_s + 59) / 60 ))
+  grace_m=$(( (grace_s + 59) / 60 ))
+  notify_tg "⏰ Colab 闲置预警 [$slot]（账户: $M_ACCT）：已连续闲置约 ${idle_m} 分钟，若 ${grace_m} 分钟内仍无新调用将自动关机释放实例"
+}
+
+dispatch_idle_tg_clear(){
+  local slot="$1" mode="$2" msg_id="${3:-0}" py_b bot_py
+  py_b=$(resolve_ka_py)
+  bot_py=$(resolve_ka_tg_bot)
+  if [ -n "$bot_py" ] && KESTREL_HOME="$KA" KA_DIR="$KA" timeout 20 "$py_b" "$bot_py" --idle-clear "$slot" --idle-clear-mode "$mode" --message-id "$msg_id" >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ "$mode" = "resumed" ]; then
+    notify_tg "🟢 Colab 检测到新调用 [$slot]（账户: $M_ACCT）：已恢复活跃，取消本次闲置自动关机"
+  fi
+}
+
+cleanup_idle_stopped_ports(){
+  local slot="$1" py_b bot_py
+  py_b=$(resolve_ka_py)
+  bot_py=$(resolve_ka_tg_bot)
+  if [ -n "$bot_py" ]; then
+    KESTREL_HOME="$KA" KA_DIR="$KA" timeout 15 "$py_b" "$bot_py" --cleanup-slot-ports "$slot" >/dev/null 2>&1 || true
+  fi
+}
+
 while true; do
   check_gen
   discover_machines
   now=$(date +%s); gap=$(( now - last_loop )); last_loop=$now
   [ $gap -gt $GAPX ] && log "GAP ${gap}s since previous loop (box suspended/frozen? no keepalive exec in that window)"
+  declare -A _PASS_PROBED=() _PASS_ACT=() _PASS_RNOW=() _PASS_BOUND=() _ATTEMPTED_PROBE=()
 
   for _m in $MACHINES; do
     setup_machine "$_m" || continue
     if [ -f "$M_STOP_PENDING" ]; then
+      NEXT_IDLE_EPOCH[$M]=""
       log "[$M] stop-pending present; retrying protective stop"
       if protective_stop_machine "pending-retry"; then
+        cleanup_idle_stopped_ports "$M"
         log "[$M] stop-pending cleared after successful stop"
       else
         log "[$M] ALERT stop-pending retry FAILED; will retry next loop"
@@ -1265,24 +1466,29 @@ while true; do
     fi
     if [ ! -f "$M_WANT" ]; then
       FAILS[$M]=0
+      NEXT_IDLE_EPOCH[$M]=""
       continue
     fi
-    [ -f "$M_DEAD" ] && continue
-    if [ -f "$M_AUTH_STOPPED" ]; then
+    if [ -f "$M_DEAD" ] || [ -f "$M_AUTH_STOPPED" ]; then
+      NEXT_IDLE_EPOCH[$M]=""
       continue
     fi
     orig_bound=$(read_bound_runtime)
     if [ -z "$orig_bound" ]; then
+      NEXT_IDLE_EPOCH[$M]=""
       log "[$M] want set but no bound runtime identity; cannot heartbeat (driver should have written bound/$M)"
       continue
     fi
+    slot_probe_is_due "$M" "$(date +%s)" || continue
     if [ ! -f "$M_EXEC_FAILS" ] && [ "${FAILS[$M]:-0}" -gt 0 ]; then
       FAILS[$M]=0
     fi
     prc=0
+    _ATTEMPTED_PROBE[$M]=1
     _ka_t0=$(date +%s.%N 2>/dev/null || true)
     case "$_ka_t0" in *N*|'') _ka_t0=$(date +%s) ;; esac
     out=$(probe_exec) || prc=$?
+    LAST_PROBE_EPOCH[$M]=$(date +%s)
     _ka_t1=$(date +%s.%N 2>/dev/null || true)
     case "$_ka_t1" in *N*|'') _ka_t1=$(date +%s) ;; esac
     _ka_hb_elapsed=$(LC_ALL=C awk -v t0="$_ka_t0" -v t1="$_ka_t1" 'BEGIN{d=t1-t0; if(d<0)d=0; printf "%.1f", d}' 2>/dev/null || echo "0")
@@ -1307,7 +1513,13 @@ while true; do
         continue
       fi
       [ $irc -eq 0 ] && rm -f "$M_IDENTITY_ALERT"
-      slot_binding_unchanged "$orig_bound" && check_slot_tunnel_watchdog
+      if slot_binding_unchanged "$orig_bound"; then
+        check_slot_tunnel_watchdog
+        _PASS_PROBED[$M]=1
+        _PASS_BOUND[$M]="$orig_bound"
+        _PASS_ACT[$M]=$(extract_probe_act_ts "$out")
+        _PASS_RNOW[$M]=$(extract_probe_remote_now "$out")
+      fi
     elif [ $prc -eq 3 ]; then
       handle_auth "$(sanitize_exec_err "$out")"
     elif [ $prc -eq 2 ]; then
@@ -1356,6 +1568,12 @@ while true; do
     fi
   done
 
+  for _m in $MACHINES; do
+    if [ "${_ATTEMPTED_PROBE[$_m]:-0}" = "1" ] && [ "${_PASS_PROBED[$_m]:-0}" != "1" ]; then
+      defer_slot_idle_retry "$_m" "$(acct_of "$_m")"
+    fi
+  done
+
   declare -A _SEEN_ACCTS=()
   _ACCT_ARR=()
   _CFG_ARR=()
@@ -1384,19 +1602,29 @@ while true; do
     [ "$_wanted" -eq 1 ] || continue
     _atier=$(tier_of "$_acct" | tr '[:upper:]' '[:lower:]')
     if [ "$_atier" = "free" ] || [ "$_atier" = "subscription_tier_free" ]; then
+      ACCT_FREE_EXEMPT[$_acct]=1
       continue
     fi
+    _cu_now=$(date +%s)
+    _last_cu="${LAST_CU_EPOCH[$_acct]:-}"
+    if [ "$ONCE_MODE" -ne 1 ] && [ -n "$_last_cu" ] && [ $(( _cu_now - _last_cu )) -lt "$INT" ]; then
+      continue
+    fi
+    LAST_CU_EPOCH[$_acct]="$_cu_now"
     _U_RAW=$(cu_balance "$_acct" raw)
     _STIER=$(printf '%s\n' "$_U_RAW" | sed -n 's/^Subscription tier: *\([^\r\n]*\).*/\1/p' | head -1)
     if [ -n "$_STIER" ] && printf '%s' "$_STIER" | grep -qiE 'free|none'; then
+      ACCT_FREE_EXEMPT[$_acct]=1
       continue
     fi
     B=$(printf '%s\n' "$_U_RAW" | sed -n 's/^Current balance: *\([0-9][0-9.]*\).*/\1/p' | head -1)
     R=$(printf '%s\n' "$_U_RAW" | sed -n 's/^Usage rate: *\([0-9][0-9.]*\).*/\1/p' | head -1)
     A=$(printf '%s\n' "$_U_RAW" | sed -n 's/^Active assignments: *\([0-9][0-9]*\).*/\1/p' | head -1)
     if [ -n "$R" ] && [ -n "$A" ] && awk -v r="$R" -v a="$A" 'BEGIN{exit !(r+0 == 0 && a+0 >= 1)}'; then
+      ACCT_FREE_EXEMPT[$_acct]=1
       continue
     fi
+    ACCT_FREE_EXEMPT[$_acct]=0
     if [ -n "$B" ] && awk -v b="$B" -v m="$CU_MIN" 'BEGIN{exit !(b+0 < m+0)}'; then
       for _m in $MACHINES; do
         [ "$(acct_of "$_m")" = "$_acct" ] || continue
@@ -1416,8 +1644,82 @@ while true; do
       done
     fi
   done
+
+  if [ "$IDLE_WARN_SEC" -gt 0 ] && [ -f "${KA_BIN_DIR:-$KA/bin}/kestrel_common.py" ]; then
+    for _m in $MACHINES; do
+      [ "${_PASS_PROBED[$_m]:-0}" = "1" ] || continue
+      setup_machine "$_m" || continue
+      if [ -f "$M_STOP_PENDING" ] || [ -f "$M_DEAD" ] || ! slot_binding_unchanged "${_PASS_BOUND[$_m]}"; then
+        NEXT_IDLE_EPOCH[$M]=""
+        continue
+      fi
+      if slot_idle_loading_or_deploying; then
+        if slot_idle_warned_on_disk "$M"; then
+          NEXT_IDLE_EPOCH[$M]=$(( $(date +%s) + IDLE_POLL_SEC ))
+        else
+          NEXT_IDLE_EPOCH[$M]=""
+        fi
+        continue
+      fi
+      _id_exempt=0
+      if [ "${ACCT_FREE_EXEMPT[$M_ACCT]:-0}" = "1" ]; then
+        _id_exempt=1
+      fi
+      _id_now=$(date +%s)
+      _id_res=$("${MCP_PY:-python3}" "${KA_BIN_DIR:-$KA/bin}/kestrel_common.py" idle-eval "$KA" "$M" "${_PASS_BOUND[$_m]}" "$_id_now" "$IDLE_WARN_SEC" "$IDLE_GRACE_SEC" "${_PASS_ACT[$_m]:-0}" "$_id_exempt" "${_PASS_RNOW[$_m]:-0}" 2>/dev/null || true)
+      [ -n "$_id_res" ] || continue
+      read -r _id_act _id_st _id_sec _id_due _id_msg <<< "$_id_res"
+      case "$_id_act" in
+        warn)
+          log "[$M] ALERT idle ${_id_sec}s (>= ${IDLE_WARN_SEC}s); sending Telegram idle warning (${IDLE_GRACE_SEC}s grace)"
+          dispatch_idle_tg_warn "$M" "$_id_sec" "$IDLE_GRACE_SEC"
+          ;;
+        resumed)
+          log "[$M] idle activity resumed during warning grace; auto-shutdown cancelled"
+          dispatch_idle_tg_clear "$M" "resumed" "$_id_msg"
+          ;;
+        shutdown)
+          log "[$M] idle grace expired (${_id_sec}s idle, grace ${IDLE_GRACE_SEC}s); initiating protective idle shutdown"
+          if protective_stop_machine "闲置 $(( (_id_sec + 59) / 60 )) 分钟无调用" "protective_stop_idle_timeout"; then
+            NEXT_IDLE_EPOCH[$M]=""
+            [ "${_id_msg:-0}" -gt 0 ] 2>/dev/null && dispatch_idle_tg_clear "$M" "stopped" "$_id_msg"
+            cleanup_idle_stopped_ports "$M"
+            continue
+          fi
+          _id_due="$IDLE_POLL_SEC"
+          ;;
+      esac
+      if [ "$_id_st" = "warned" ]; then
+        _id_step="$IDLE_POLL_SEC"
+        if [ "${_id_due:-0}" -gt 0 ] 2>/dev/null && [ "$_id_due" -lt "$_id_step" ]; then
+          _id_step="$_id_due"
+        fi
+        [ "$_id_step" -lt 1 ] && _id_step=1
+        NEXT_IDLE_EPOCH[$M]=$(( _id_now + _id_step ))
+      elif [ "${_id_due:-0}" -gt 0 ] 2>/dev/null; then
+        NEXT_IDLE_EPOCH[$M]=$(( _id_now + _id_due ))
+      else
+        NEXT_IDLE_EPOCH[$M]=""
+      fi
+    done
+  fi
+
   if [ "$ONCE_MODE" -eq 1 ]; then
     break
   fi
-  ( exec 9>&-; sleep "$INT" ) & cpid=$!; wait "$cpid" 2>/dev/null || true; cpid=""
+  _sleep_sec="$INT"
+  if [ "$IDLE_WARN_SEC" -gt 0 ]; then
+    _sl_now=$(date +%s)
+    for _m in $MACHINES; do
+      machine_wanted_alive "$_m" || continue
+      _nd="${NEXT_IDLE_EPOCH[$_m]:-}"
+      [ -n "$_nd" ] || continue
+      _rem=$(( _nd - _sl_now ))
+      [ "$_rem" -lt 1 ] && _rem=1
+      if [ "$_rem" -lt "$_sleep_sec" ]; then
+        _sleep_sec="$_rem"
+      fi
+    done
+  fi
+  ( exec 9>&-; sleep "$_sleep_sec" ) & cpid=$!; wait "$cpid" 2>/dev/null || true; cpid=""
 done

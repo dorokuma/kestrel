@@ -11916,5 +11916,301 @@ class DownConfirmDynamicSlotTest(unittest.TestCase):
         self.assertEqual(markup["inline_keyboard"][0][1], {"text": "↩️ 取消", "callback_data": "refresh"})
 
 
+class IdleRuntimeGuardTest(unittest.TestCase):
+    """1 小时闲置 TG 预警（续期 / 立即关机按钮）与 5 分钟无调用自动安全关机测试。"""
+
+    def test_idle_sampler_log_filter_state_machine_and_tg_callbacks(self) -> None:
+        import time
+        import kestrel_common  # noqa: PLC0415
+
+        ns: dict[str, object] = {}
+        sampler_defs = kestrel_common.REMOTE_IDLE_SAMPLER_CODE.split("\nif __name__", 1)[0]
+        exec(sampler_defs, ns)  # noqa: S102
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_log = os.path.join(tmp, "llama-server.log")
+            pathlib.Path(fake_log).write_text("boot\n", encoding="utf-8")
+            ns["LOG_PATHS"] = (fake_log,)
+            offsets: dict = {}
+            logs_fn = ns["_logs_had_inference"]
+            self.assertFalse(logs_fn(offsets))
+            with open(fake_log, "a", encoding="utf-8") as wf:
+                wf.write("GET /v1/models 200\nGET /health 200\nGET /running 200\nDUAL_HEALTH_OK model1\n")
+            self.assertFalse(logs_fn(offsets))
+            with open(fake_log, "a", encoding="utf-8") as wf:
+                wf.write("POST /v1/chat/completions 200\n")
+            self.assertTrue(logs_fn(offsets))
+
+            for d in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01"):
+                os.makedirs(os.path.join(tmp, d), exist_ok=True)
+            _write_two_account_fixture(os.path.join(tmp, "profiles.json"))
+            pathlib.Path(tmp, "want", "pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmp, "bound", "pro-slot-01").write_text("runtimes/rt-idle-1", encoding="utf-8")
+            pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(
+                json.dumps({"slot": "pro-slot-01", "account": "primary_pro", "status": "online", "spec_label": "L4"}),
+                encoding="utf-8",
+            )
+
+            t0 = 1_700_000_000
+            r0 = kestrel_common.evaluate_slot_idle_guard(tmp, "pro-slot-01", "runtimes/rt-idle-1", t0, 3600, 300, 0, False)
+            self.assertEqual((r0["action"], r0["state"]), ("none", "active"))
+            r1 = kestrel_common.evaluate_slot_idle_guard(tmp, "pro-slot-01", "runtimes/rt-idle-1", t0 + 3600, 3600, 300, 0, False)
+            self.assertEqual((r1["action"], r1["state"]), ("warn", "warned"))
+            self.assertTrue(kestrel_common.set_slot_idle_warn_message_id(tmp, "pro-slot-01", "runtimes/rt-idle-1", 777))
+
+            # New inference call inside the 5-minute grace window cancels auto-shutdown
+            r2 = kestrel_common.evaluate_slot_idle_guard(
+                tmp, "pro-slot-01", "runtimes/rt-idle-1", t0 + 3720, 3600, 300, t0 + 3660, False
+            )
+            self.assertEqual((r2["action"], r2["state"], r2["warn_message_id"]), ("resumed", "active", 777))
+
+            # Re-enter warned state and test Telegram interactive callbacks (idle_ext / idle_off)
+            r3 = kestrel_common.evaluate_slot_idle_guard(
+                tmp, "pro-slot-01", "runtimes/rt-idle-1", t0 + 7300, 3600, 300, 0, False
+            )
+            self.assertEqual(r3["action"], "warn")
+            mk = tg_bot.build_idle_warn_markup("s" * 29 + "-01")
+            for btn in mk["inline_keyboard"][0]:
+                self.assertLessEqual(len(("cb:" + btn["callback_data"]).encode("utf-8")), 64)
+
+            edits: list[str] = []
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmp),
+                mock.patch.object(tg_bot, "PROFILES_FILE", os.path.join(tmp, "profiles.json")),
+                mock.patch.object(tg_bot, "answer_callback_query"),
+                mock.patch.object(tg_bot, "_edit_or_send", side_effect=lambda _m, _t, _c, txt, _mk=None: edits.append(txt)),
+                mock.patch.object(tg_bot, "execute_slot_down", return_value=("⏹ 已关停 pro-slot-01", "rt-idle-1", [])) as m_down,
+            ):
+                slot_rec = tg_bot.discover_slot_states()[0]
+                self.assertIsNotNone(slot_rec["idle_warn"])
+                tg_bot.handle_callback_action(
+                    {"id": "cb1", "data": "idle_ext:pro-slot-01", "message": {"message_id": 88}}, "tok", "123"
+                )
+                self.assertTrue(any("已续期 1 小时" in e for e in edits))
+                after_ext = kestrel_common.read_slot_idle_guard(tmp, "pro-slot-01", "runtimes/rt-idle-1")
+                self.assertEqual(after_ext["state"], "active")
+                self.assertGreater(after_ext["snooze_until"], int(time.time()))
+
+                tg_bot.handle_callback_action(
+                    {"id": "cb2", "data": "idle_off:pro-slot-01", "message": {"message_id": 88}}, "tok", "123"
+                )
+                m_down.assert_called_once()
+
+    def test_keepalive_idle_warn_free_tier_exemption_and_protective_shutdown(self) -> None:
+        import subprocess as sp
+        import time
+
+        ka_sh = os.path.join(_REPO_ROOT, "keepalive.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            for d in (
+                "want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01", "state/free-slot-01",
+                "accounts/primary_pro/.config/colab-cli", "accounts/free_acct/.config/colab-cli",
+            ):
+                os.makedirs(os.path.join(tmp, d), exist_ok=True)
+            for aid in ("primary_pro", "free_acct"):
+                pathlib.Path(tmp, f"accounts/{aid}/.config/colab-cli/token.json").write_text('{"access_token":"x"}', encoding="utf-8")
+            pathlib.Path(tmp, "profiles.json").write_text(
+                json.dumps({
+                    "default": "keepalive-only",
+                    "default_account": "primary_pro",
+                    "accounts": {
+                        "primary_pro": {"tier": "Pro", "slot_prefix": "pro-slot", "slot": "pro-slot-01", "quota_project": "proj"},
+                        "free_acct": {"tier": "Free", "slot_prefix": "free-slot", "slot": "free-slot-01", "quota_project": "proj"},
+                    },
+                }),
+                encoding="utf-8",
+            )
+            for sl, aid, rt in (("pro-slot-01", "primary_pro", "runtimes/rt-pro-1"), ("free-slot-01", "free_acct", "runtimes/rt-free-1")):
+                pathlib.Path(tmp, "want", sl).write_text("", encoding="utf-8")
+                pathlib.Path(tmp, "bound", sl).write_text(rt + "\n", encoding="utf-8")
+                pathlib.Path(tmp, "state", sl, "mcp_session").write_text(f"{rt}/sessions/{sl}\n", encoding="utf-8")
+                pathlib.Path(tmp, "state", "tasks", f"{sl}.json").write_text(
+                    json.dumps({"slot": sl, "account": aid, "status": "online", "runtime_name": rt}),
+                    encoding="utf-8",
+                )
+            fake_mcp = os.path.join(tmp, "fake_mcp.py")
+            pathlib.Path(fake_mcp).write_text(
+                "import json, sys\n"
+                "tool = sys.argv[2] if len(sys.argv) > 2 else ''\n"
+                "if tool == 'list_runtimes':\n"
+                "    print(json.dumps({'runtimes': [{'name': 'runtimes/rt-pro-1'}, {'name': 'runtimes/rt-free-1'}]}))\n"
+                "elif tool == 'execute_code':\n"
+                "    print(json.dumps({'stdout': 'ka 12345.0 act=0\\n'}))\n"
+                "else:\n"
+                "    print('{}')\n",
+                encoding="utf-8",
+            )
+            fake_colab = os.path.join(tmp, "fake_colab.sh")
+            pathlib.Path(fake_colab).write_text(
+                "#!/bin/bash\n"
+                "printf 'Subscription tier: Pro\\nCurrent balance: 88.0\\nUsage rate: 2.10/hr\\nActive assignments: 1\\n'\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_colab, 0o755)
+            notify_log = os.path.join(tmp, "notify.log")
+            fake_notify = os.path.join(tmp, "fake_notify.sh")
+            pathlib.Path(fake_notify).write_text(
+                f"#!/bin/bash\nprintf '%s\\n' \"$*\" >> {notify_log!r}\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_notify, 0o755)
+            stopped_log = os.path.join(tmp, "stopped.log")
+            env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith(("TG_", "KESTREL_IDLE_"))
+            }
+            env.update({
+                "KESTREL_HOME": tmp,
+                "KA_DIR": tmp,
+                "MCP_PY": sys.executable,
+                "MCP_BIN": fake_mcp,
+                "KESTREL_COLAB_BIN": fake_colab,
+                "KA_TG_NOTIFY": fake_notify,
+                "KA_STOP_CMD": f'echo "$M" >> {stopped_log!r}',
+                "KESTREL_IDLE_WARN_SEC": "3600",
+                "KESTREL_IDLE_SHUTDOWN_GRACE_SEC": "300",
+            })
+
+            # Pass 1: initializes idle_guard.json
+            r1 = sp.run(["bash", ka_sh, "--once"], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            ig_pro_p = pathlib.Path(tmp, "state", "pro-slot-01", "idle_guard.json")
+            self.assertTrue(ig_pro_p.is_file())
+
+            # Backdate pro-slot-01 by 3610s -> Pass 2 sends idle warning, keeps VM alive during 5m grace
+            now_i = int(time.time())
+            ig_data = json.loads(ig_pro_p.read_text(encoding="utf-8"))
+            ig_data["last_active_ts"] = now_i - 3610
+            ig_pro_p.write_text(json.dumps(ig_data), encoding="utf-8")
+            ig_free_p = pathlib.Path(tmp, "state", "free-slot-01", "idle_guard.json")
+            ig_free = json.loads(ig_free_p.read_text(encoding="utf-8"))
+            ig_free["last_active_ts"] = now_i - 9999
+            ig_free_p.write_text(json.dumps(ig_free), encoding="utf-8")
+
+            r2 = sp.run(["bash", ka_sh, "--once"], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r2.returncode, 0, r2.stderr)
+            self.assertEqual(json.loads(ig_pro_p.read_text(encoding="utf-8"))["state"], "warned")
+            self.assertEqual(json.loads(ig_free_p.read_text(encoding="utf-8"))["state"], "active")
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "want", "pro-slot-01")))
+            self.assertFalse(os.path.exists(stopped_log))
+            self.assertIn("闲置预警", pathlib.Path(notify_log).read_text(encoding="utf-8"))
+
+            # Expire 5m grace -> Pass 3 shuts down pro-slot-01 safely; free-slot-01 remains untouched
+            ig_warned = json.loads(ig_pro_p.read_text(encoding="utf-8"))
+            ig_warned["warned_at"] = now_i - 310
+            ig_warned["shutdown_at"] = now_i - 10
+            ig_pro_p.write_text(json.dumps(ig_warned), encoding="utf-8")
+
+            r3 = sp.run(["bash", ka_sh, "--once"], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            self.assertEqual(pathlib.Path(stopped_log).read_text(encoding="utf-8").split(), ["pro-slot-01"])
+            self.assertFalse(os.path.exists(os.path.join(tmp, "want", "pro-slot-01")))
+            self.assertFalse(os.path.exists(os.path.join(tmp, "bound", "pro-slot-01")))
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "want", "free-slot-01")))
+            t_pro = json.loads(pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+            self.assertEqual((t_pro["status"], t_pro["last_error"]), ("stopped", "protective_stop_idle_timeout"))
+
+    def test_gate_c_lock_inode_retry_deferral_clock_skew_long_slot_and_self_heal(self) -> None:
+        import fcntl
+        import subprocess as sp
+        import time
+        from types import SimpleNamespace
+        import kestrel_common  # noqa: PLC0415
+        import hot_swap  # noqa: PLC0415
+
+        ka_sh = os.path.join(_REPO_ROOT, "keepalive.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            long_slot = "s" * 57 + "-01"
+            for d in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01", f"state/{long_slot}", "state/quota-backoff"):
+                os.makedirs(os.path.join(tmp, d), exist_ok=True)
+            _write_two_account_fixture(os.path.join(tmp, "profiles.json"))
+
+            # 1) Lock inode must survive transient state cleanup (never unlinked while held)
+            lk_p = os.path.join(tmp, "state", "pro-slot-01", "idle_guard.lock")
+            ig_p = os.path.join(tmp, "state", "pro-slot-01", "idle_guard.json")
+            pathlib.Path(ig_p).write_text("{}", encoding="utf-8")
+            with open(lk_p, "a+", encoding="utf-8") as lf1:
+                fcntl.flock(lf1.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with mock.patch.object(tg_bot, "KA_DIR", tmp):
+                    tg_bot._clear_slot_transient_state("pro-slot-01")
+                self.assertFalse(os.path.exists(ig_p))
+                self.assertTrue(os.path.isfile(lk_p))
+                with open(lk_p, "a+", encoding="utf-8") as lf2:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(lf2.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            # 2) Warned-state probe failure / 429 backoff defers NEXT_IDLE_EPOCH (no 1s retry storm)
+            now_s = int(time.time())
+            pathlib.Path(tmp, "want", "pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(ig_p).write_text('{"state": "warned"}\n', encoding="utf-8")
+            pathlib.Path(tmp, "state", "quota-backoff", "primary_pro.json").write_text(
+                json.dumps({"until": now_s + 50}), encoding="utf-8"
+            )
+            ka_src = pathlib.Path(ka_sh).read_text(encoding="utf-8")
+            idle_fns = "slot_idle_warned_on_disk(){" + ka_src.split("slot_idle_warned_on_disk(){", 1)[1].split("\nslot_idle_loading_or_deploying(){", 1)[0]
+            bash_out = sp.check_output(
+                [
+                    "bash", "-c",
+                    f"KA={tmp!r}; ONCE_MODE=0; INT=240; IDLE_WARN_SEC=3600; IDLE_POLL_SEC=30; "
+                    f"declare -A LAST_PROBE_EPOCH NEXT_IDLE_EPOCH; LAST_PROBE_EPOCH[pro-slot-01]={now_s}; NEXT_IDLE_EPOCH[pro-slot-01]={now_s - 5}; "
+                    + idle_fns
+                    + f"\ndefer_slot_idle_retry pro-slot-01 primary_pro; echo \"${{NEXT_IDLE_EPOCH[pro-slot-01]}}\"; "
+                    f"IDLE_WARN_SEC=0; slot_probe_is_due pro-slot-01 {now_s + 5} && echo DUE || echo NOT_DUE",
+                ],
+                text=True,
+            ).strip().splitlines()
+            self.assertGreaterEqual(int(bash_out[0]) - now_s, 45)
+            self.assertEqual(bash_out[1], "NOT_DUE")
+
+            # 3) Positive & negative remote container clock skew safety
+            t0 = 1_700_000_000
+            kestrel_common.evaluate_slot_idle_guard(
+                tmp, "pro-slot-01", "runtimes/rt-skew", t0, 3600, 300, t0 + 5000, False, remote_now_ts=t0 + 7200
+            )
+            r_pos = kestrel_common.evaluate_slot_idle_guard(
+                tmp, "pro-slot-01", "runtimes/rt-skew", t0 + 3600, 3600, 300, t0 + 5000, False, remote_now_ts=t0 + 10800
+            )
+            self.assertEqual(r_pos["action"], "warn")
+            r_neg = kestrel_common.evaluate_slot_idle_guard(
+                tmp, "pro-slot-01", "runtimes/rt-skew", t0 + 3660, 3600, 300, t0 - 3545, False, remote_now_ts=t0 - 3540
+            )
+            self.assertEqual(r_neg["action"], "resumed")
+
+            # 4) 60-char slot ID stays within 64-byte callback_data budget via digest & resolves on tap
+            pathlib.Path(tmp, "want", long_slot).write_text("", encoding="utf-8")
+            pathlib.Path(tmp, "bound", long_slot).write_text("runtimes/rt-long-1", encoding="utf-8")
+            kestrel_common.evaluate_slot_idle_guard(tmp, long_slot, "runtimes/rt-long-1", t0, 3600, 300, 0, False)
+            kestrel_common.evaluate_slot_idle_guard(tmp, long_slot, "runtimes/rt-long-1", t0 + 3600, 3600, 300, 0, False)
+            mk_long = tg_bot.build_idle_warn_markup(long_slot)
+            ext_cb = mk_long["inline_keyboard"][0][0]["callback_data"]
+            self.assertTrue(ext_cb.startswith("idle_ext_h:"))
+            self.assertLessEqual(len(("cb:" + ext_cb).encode("utf-8")), 64)
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmp),
+                mock.patch.object(tg_bot, "PROFILES_FILE", os.path.join(tmp, "profiles.json")),
+                mock.patch.object(tg_bot, "answer_callback_query"),
+                mock.patch.object(tg_bot, "_edit_or_send"),
+            ):
+                tg_bot.handle_callback_action({"id": "cbl", "data": ext_cb, "message": {"message_id": 91}}, "tok", "123")
+                self.assertEqual(kestrel_common.read_slot_idle_guard(tmp, long_slot, "runtimes/rt-long-1")["state"], "active")
+
+            # 5) Background tunnel self-heal preserves idle_guard.json while user hot-swap resets it
+            pathlib.Path(ig_p).write_text('{"state": "warned"}\n', encoding="utf-8")
+            plan_stub = SimpleNamespace(
+                ka_dir=tmp, slot="pro-slot-01", target_profile_id="hooked-l4", target_profile={},
+                target_raw_script="examples/post_boot_hook.py", runtime="runtimes/rt-1", prev_profile_id="hooked-l4",
+            )
+            with (
+                mock.patch.object(hot_swap, "_update_task_locked", return_value=True),
+                mock.patch.object(hot_swap, "_append_slot_log"),
+                mock.patch.object(hot_swap, "_notify_telegram"),
+            ):
+                with mock.patch.dict(os.environ, {"KESTREL_TUNNEL_SELF_HEAL": "1"}):
+                    hot_swap._commit_cutover_success(plan_stub, 18090, "Old", "New")
+                self.assertTrue(os.path.isfile(ig_p))
+                with mock.patch.dict(os.environ, {"KESTREL_TUNNEL_SELF_HEAL": ""}):
+                    hot_swap._commit_cutover_success(plan_stub, 18090, "Old", "New")
+                self.assertFalse(os.path.exists(ig_p))
+
+
 if __name__ == "__main__":
     unittest.main()
