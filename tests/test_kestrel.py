@@ -11818,6 +11818,108 @@ class IdleRuntimeGuardTest(unittest.TestCase):
             t_pro = json.loads(pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
             self.assertEqual((t_pro["status"], t_pro["last_error"]), ("stopped", "protective_stop_idle_timeout"))
 
+    def test_gate_c_lock_inode_retry_deferral_clock_skew_long_slot_and_self_heal(self) -> None:
+        import fcntl
+        import subprocess as sp
+        import time
+        from types import SimpleNamespace
+        import kestrel_common  # noqa: PLC0415
+        import hot_swap  # noqa: PLC0415
+
+        ka_sh = os.path.join(_REPO_ROOT, "keepalive.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            long_slot = "s" * 57 + "-01"
+            for d in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01", f"state/{long_slot}", "state/quota-backoff"):
+                os.makedirs(os.path.join(tmp, d), exist_ok=True)
+            _write_two_account_fixture(os.path.join(tmp, "profiles.json"))
+
+            # 1) Lock inode must survive transient state cleanup (never unlinked while held)
+            lk_p = os.path.join(tmp, "state", "pro-slot-01", "idle_guard.lock")
+            ig_p = os.path.join(tmp, "state", "pro-slot-01", "idle_guard.json")
+            pathlib.Path(ig_p).write_text("{}", encoding="utf-8")
+            with open(lk_p, "a+", encoding="utf-8") as lf1:
+                fcntl.flock(lf1.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with mock.patch.object(tg_bot, "KA_DIR", tmp):
+                    tg_bot._clear_slot_transient_state("pro-slot-01")
+                self.assertFalse(os.path.exists(ig_p))
+                self.assertTrue(os.path.isfile(lk_p))
+                with open(lk_p, "a+", encoding="utf-8") as lf2:
+                    with self.assertRaises(BlockingIOError):
+                        fcntl.flock(lf2.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            # 2) Warned-state probe failure / 429 backoff defers NEXT_IDLE_EPOCH (no 1s retry storm)
+            now_s = int(time.time())
+            pathlib.Path(tmp, "want", "pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(ig_p).write_text('{"state": "warned"}\n', encoding="utf-8")
+            pathlib.Path(tmp, "state", "quota-backoff", "primary_pro.json").write_text(
+                json.dumps({"until": now_s + 50}), encoding="utf-8"
+            )
+            ka_src = pathlib.Path(ka_sh).read_text(encoding="utf-8")
+            idle_fns = "slot_idle_warned_on_disk(){" + ka_src.split("slot_idle_warned_on_disk(){", 1)[1].split("\nslot_idle_loading_or_deploying(){", 1)[0]
+            bash_out = sp.check_output(
+                [
+                    "bash", "-c",
+                    f"KA={tmp!r}; ONCE_MODE=0; INT=240; IDLE_WARN_SEC=3600; IDLE_POLL_SEC=30; "
+                    f"declare -A LAST_PROBE_EPOCH NEXT_IDLE_EPOCH; LAST_PROBE_EPOCH[pro-slot-01]={now_s}; NEXT_IDLE_EPOCH[pro-slot-01]={now_s - 5}; "
+                    + idle_fns
+                    + f"\ndefer_slot_idle_retry pro-slot-01 primary_pro; echo \"${{NEXT_IDLE_EPOCH[pro-slot-01]}}\"; "
+                    f"IDLE_WARN_SEC=0; slot_probe_is_due pro-slot-01 {now_s + 5} && echo DUE || echo NOT_DUE",
+                ],
+                text=True,
+            ).strip().splitlines()
+            self.assertGreaterEqual(int(bash_out[0]) - now_s, 45)
+            self.assertEqual(bash_out[1], "NOT_DUE")
+
+            # 3) Positive & negative remote container clock skew safety
+            t0 = 1_700_000_000
+            kestrel_common.evaluate_slot_idle_guard(
+                tmp, "pro-slot-01", "runtimes/rt-skew", t0, 3600, 300, t0 + 5000, False, remote_now_ts=t0 + 7200
+            )
+            r_pos = kestrel_common.evaluate_slot_idle_guard(
+                tmp, "pro-slot-01", "runtimes/rt-skew", t0 + 3600, 3600, 300, t0 + 5000, False, remote_now_ts=t0 + 10800
+            )
+            self.assertEqual(r_pos["action"], "warn")
+            r_neg = kestrel_common.evaluate_slot_idle_guard(
+                tmp, "pro-slot-01", "runtimes/rt-skew", t0 + 3660, 3600, 300, t0 - 3545, False, remote_now_ts=t0 - 3540
+            )
+            self.assertEqual(r_neg["action"], "resumed")
+
+            # 4) 60-char slot ID stays within 64-byte callback_data budget via digest & resolves on tap
+            pathlib.Path(tmp, "want", long_slot).write_text("", encoding="utf-8")
+            pathlib.Path(tmp, "bound", long_slot).write_text("runtimes/rt-long-1", encoding="utf-8")
+            kestrel_common.evaluate_slot_idle_guard(tmp, long_slot, "runtimes/rt-long-1", t0, 3600, 300, 0, False)
+            kestrel_common.evaluate_slot_idle_guard(tmp, long_slot, "runtimes/rt-long-1", t0 + 3600, 3600, 300, 0, False)
+            mk_long = tg_bot.build_idle_warn_markup(long_slot)
+            ext_cb = mk_long["inline_keyboard"][0][0]["callback_data"]
+            self.assertTrue(ext_cb.startswith("idle_ext_h:"))
+            self.assertLessEqual(len(("cb:" + ext_cb).encode("utf-8")), 64)
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmp),
+                mock.patch.object(tg_bot, "PROFILES_FILE", os.path.join(tmp, "profiles.json")),
+                mock.patch.object(tg_bot, "answer_callback_query"),
+                mock.patch.object(tg_bot, "_edit_or_send"),
+            ):
+                tg_bot.handle_callback_action({"id": "cbl", "data": ext_cb, "message": {"message_id": 91}}, "tok", "123")
+                self.assertEqual(kestrel_common.read_slot_idle_guard(tmp, long_slot, "runtimes/rt-long-1")["state"], "active")
+
+            # 5) Background tunnel self-heal preserves idle_guard.json while user hot-swap resets it
+            pathlib.Path(ig_p).write_text('{"state": "warned"}\n', encoding="utf-8")
+            plan_stub = SimpleNamespace(
+                ka_dir=tmp, slot="pro-slot-01", target_profile_id="hooked-l4", target_profile={},
+                target_raw_script="examples/post_boot_hook.py", runtime="runtimes/rt-1", prev_profile_id="hooked-l4",
+            )
+            with (
+                mock.patch.object(hot_swap, "_update_task_locked", return_value=True),
+                mock.patch.object(hot_swap, "_append_slot_log"),
+                mock.patch.object(hot_swap, "_notify_telegram"),
+            ):
+                with mock.patch.dict(os.environ, {"KESTREL_TUNNEL_SELF_HEAL": "1"}):
+                    hot_swap._commit_cutover_success(plan_stub, 18090, "Old", "New")
+                self.assertTrue(os.path.isfile(ig_p))
+                with mock.patch.dict(os.environ, {"KESTREL_TUNNEL_SELF_HEAL": ""}):
+                    hot_swap._commit_cutover_success(plan_stub, 18090, "Old", "New")
+                self.assertFalse(os.path.exists(ig_p))
+
 
 if __name__ == "__main__":
     unittest.main()

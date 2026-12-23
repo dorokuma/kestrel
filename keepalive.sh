@@ -628,7 +628,6 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
         os.path.join(ka, "state", slot, "tunnel-loading-since"),
         os.path.join(ka, "state", slot, "tunnel-heal.cooldown"),
         os.path.join(ka, "state", slot, "idle_guard.json"),
-        os.path.join(ka, "state", slot, "idle_guard.lock"),
         os.path.join(ka, "state", slot, "mcp_session"),
         os.path.join(ka, "state", slot, "connection.json"),
     ):
@@ -852,7 +851,7 @@ trigger_slot_tunnel_self_heal(){
   # budget itself (deferred-health profiles get max(1200s, their configured
   # timeout), plain profiles 15s, and an operator value above 1200s is never
   # truncated), so no unconditional :-1200 override may be baked in here.
-  ( exec 9>&-; "$MCP_PY" "$hs_py" --slot "$M" --profile "$_tw_prof" --ka-dir "$KA" --force --notify-tg </dev/null >/dev/null 2>&1 & )
+  ( exec 9>&-; KESTREL_TUNNEL_SELF_HEAL=1 "$MCP_PY" "$hs_py" --slot "$M" --profile "$_tw_prof" --ka-dir "$KA" --force --notify-tg </dev/null >/dev/null 2>&1 & )
 }
 
 resolve_slot_tunnel_probe_path(){
@@ -1206,7 +1205,7 @@ mark_dead(){
   fi
   if declare -p FAILS 2>/dev/null | grep -q 'declare -A'; then FAILS[$M]=0; fi
   touch "$M_DEAD"
-  rm -f "${M_EXEC_ALERT:-$M_STATE/exec-alert}" "${M_EXEC_FAILS:-$M_STATE/exec-fails}" "$M_STATE/tunnel-fails" "$M_STATE/tunnel-loading-since" "$M_STATE/tunnel-heal.cooldown" "$M_STATE/idle_guard.json" "$M_STATE/idle_guard.lock" "$M_STATE/mcp_session" "$M_STATE/connection.json"
+  rm -f "${M_EXEC_ALERT:-$M_STATE/exec-alert}" "${M_EXEC_FAILS:-$M_STATE/exec-fails}" "$M_STATE/tunnel-fails" "$M_STATE/tunnel-loading-since" "$M_STATE/tunnel-heal.cooldown" "$M_STATE/idle_guard.json" "$M_STATE/mcp_session" "$M_STATE/connection.json"
   if [ -f "$KA/state/tasks/$M.json" ]; then
     python3 - "$KA" "$M" <<'PY' >/dev/null 2>&1 || true
 import fcntl, json, os, sys, tempfile, time
@@ -1322,6 +1321,15 @@ extract_probe_act_ts(){
   fi
 }
 
+extract_probe_remote_now(){
+  local line="$1"
+  if [[ "$line" =~ ^ka[[:space:]]+([0-9]+) ]]; then
+    printf '%s' "${BASH_REMATCH[1]}"
+  else
+    printf '0'
+  fi
+}
+
 slot_idle_warned_on_disk(){
   local ig="$KA/state/$1/idle_guard.json"
   [ -f "$ig" ] && grep -Fq '"warned"' "$ig" 2>/dev/null
@@ -1332,11 +1340,53 @@ slot_probe_is_due(){
   [ "$ONCE_MODE" -eq 1 ] && return 0
   [ -z "$lp" ] && return 0
   [ $(( cur_now - lp )) -ge "$INT" ] && return 0
-  if [ -n "$nd" ] && [ "$cur_now" -ge "$nd" ]; then
+  if [ "$IDLE_WARN_SEC" -gt 0 ]; then
+    if [ -n "$nd" ]; then
+      [ "$cur_now" -ge "$nd" ] && return 0
+      return 1
+    fi
+    slot_idle_warned_on_disk "$s" && return 0
+  fi
+  return 1
+}
+
+quota_backoff_remaining_sec(){
+  local acct="$1" bf until_s now_s rem
+  [ -n "$acct" ] || { printf '0'; return 0; }
+  bf="$KA/state/quota-backoff/${acct}.json"
+  [ -f "$bf" ] || { printf '0'; return 0; }
+  until_s=$("${MCP_PY:-python3}" -c '
+import json, sys
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        print(int(float((json.load(f) or {}).get("until") or 0)))
+except Exception:
+    print(0)
+' "$bf" 2>/dev/null || echo 0)
+  now_s=$(date +%s)
+  rem=$(( ${until_s:-0} - now_s ))
+  if [ "$rem" -gt 0 ]; then printf '%s' "$rem"; else printf '0'; fi
+}
+
+defer_slot_idle_retry(){
+  local s="$1" acct="$2" now_s delay bo_rem cur_nd="${NEXT_IDLE_EPOCH[$1]:-}"
+  if [ "$IDLE_WARN_SEC" -le 0 ] || [ ! -f "$KA/want/$s" ] || [ -f "$KA/dead/$s" ] || [ -f "$KA/state/$s/auth-stopped" ]; then
+    NEXT_IDLE_EPOCH[$s]=""
     return 0
   fi
-  slot_idle_warned_on_disk "$s" && return 0
-  return 1
+  if [ -z "$cur_nd" ] && ! slot_idle_warned_on_disk "$s"; then
+    return 0
+  fi
+  now_s=$(date +%s)
+  delay="$IDLE_POLL_SEC"
+  bo_rem=$(quota_backoff_remaining_sec "$acct")
+  if [ "${bo_rem:-0}" -gt "$delay" ] 2>/dev/null; then
+    delay="$bo_rem"
+  fi
+  [ "$delay" -lt 1 ] && delay=1
+  if [ -z "$cur_nd" ] || [ "$cur_nd" -lt $(( now_s + delay )) ]; then
+    NEXT_IDLE_EPOCH[$s]=$(( now_s + delay ))
+  fi
 }
 
 slot_idle_loading_or_deploying(){
@@ -1399,7 +1449,7 @@ while true; do
   discover_machines
   now=$(date +%s); gap=$(( now - last_loop )); last_loop=$now
   [ $gap -gt $GAPX ] && log "GAP ${gap}s since previous loop (box suspended/frozen? no keepalive exec in that window)"
-  declare -A _PASS_PROBED=() _PASS_ACT=() _PASS_BOUND=()
+  declare -A _PASS_PROBED=() _PASS_ACT=() _PASS_RNOW=() _PASS_BOUND=() _ATTEMPTED_PROBE=()
 
   for _m in $MACHINES; do
     setup_machine "$_m" || continue
@@ -1434,6 +1484,7 @@ while true; do
       FAILS[$M]=0
     fi
     prc=0
+    _ATTEMPTED_PROBE[$M]=1
     _ka_t0=$(date +%s.%N 2>/dev/null || true)
     case "$_ka_t0" in *N*|'') _ka_t0=$(date +%s) ;; esac
     out=$(probe_exec) || prc=$?
@@ -1467,6 +1518,7 @@ while true; do
         _PASS_PROBED[$M]=1
         _PASS_BOUND[$M]="$orig_bound"
         _PASS_ACT[$M]=$(extract_probe_act_ts "$out")
+        _PASS_RNOW[$M]=$(extract_probe_remote_now "$out")
       fi
     elif [ $prc -eq 3 ]; then
       handle_auth "$(sanitize_exec_err "$out")"
@@ -1513,6 +1565,12 @@ while true; do
           note_exec_failure "$_clean_err"
         fi
       fi
+    fi
+  done
+
+  for _m in $MACHINES; do
+    if [ "${_ATTEMPTED_PROBE[$_m]:-0}" = "1" ] && [ "${_PASS_PROBED[$_m]:-0}" != "1" ]; then
+      defer_slot_idle_retry "$_m" "$(acct_of "$_m")"
     fi
   done
 
@@ -1595,12 +1653,20 @@ while true; do
         NEXT_IDLE_EPOCH[$M]=""
         continue
       fi
+      if slot_idle_loading_or_deploying; then
+        if slot_idle_warned_on_disk "$M"; then
+          NEXT_IDLE_EPOCH[$M]=$(( $(date +%s) + IDLE_POLL_SEC ))
+        else
+          NEXT_IDLE_EPOCH[$M]=""
+        fi
+        continue
+      fi
       _id_exempt=0
-      if [ "${ACCT_FREE_EXEMPT[$M_ACCT]:-0}" = "1" ] || slot_idle_loading_or_deploying; then
+      if [ "${ACCT_FREE_EXEMPT[$M_ACCT]:-0}" = "1" ]; then
         _id_exempt=1
       fi
       _id_now=$(date +%s)
-      _id_res=$("${MCP_PY:-python3}" "${KA_BIN_DIR:-$KA/bin}/kestrel_common.py" idle-eval "$KA" "$M" "${_PASS_BOUND[$_m]}" "$_id_now" "$IDLE_WARN_SEC" "$IDLE_GRACE_SEC" "${_PASS_ACT[$_m]:-0}" "$_id_exempt" 2>/dev/null || true)
+      _id_res=$("${MCP_PY:-python3}" "${KA_BIN_DIR:-$KA/bin}/kestrel_common.py" idle-eval "$KA" "$M" "${_PASS_BOUND[$_m]}" "$_id_now" "$IDLE_WARN_SEC" "$IDLE_GRACE_SEC" "${_PASS_ACT[$_m]:-0}" "$_id_exempt" "${_PASS_RNOW[$_m]:-0}" 2>/dev/null || true)
       [ -n "$_id_res" ] || continue
       read -r _id_act _id_st _id_sec _id_due _id_msg <<< "$_id_res"
       case "$_id_act" in

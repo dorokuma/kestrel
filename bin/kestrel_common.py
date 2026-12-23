@@ -388,10 +388,11 @@ if __name__ == "__main__":
 def build_keepalive_probe_code() -> str:
     """Build the Python snippet executed inside Colab by keepalive.sh probe_exec()."""
     return (
-        "import json, os, pathlib, sys, tempfile, time\n"
+        "import fcntl, json, os, pathlib, sys, tempfile, time\n"
         f"SAMPLER_CODE = {REMOTE_IDLE_SAMPLER_CODE!r}\n"
         "ACT_P = '/tmp/kestrel_idle_activity.json'\n"
         "PID_P = '/tmp/kestrel_idle_sampler.pid'\n"
+        "LOCK_P = '/tmp/kestrel_idle_sampler.lock'\n"
         "HB_P = '/tmp/kestrel_idle_heartbeat'\n"
         "def _proc_start(pid):\n"
         "    try:\n"
@@ -417,35 +418,46 @@ def build_keepalive_probe_code() -> str:
         "def _ensure_sampler():\n"
         "    if os.environ.get('KESTREL_DISABLE_REMOTE_SAMPLER') == '1' or _sampler_alive():\n"
         "        return\n"
-        "    rfd, wfd = os.pipe()\n"
-        "    p1 = os.fork()\n"
-        "    if p1 == 0:\n"
+        "    lfd = os.open(LOCK_P, os.O_WRONLY | os.O_CREAT, 0o600)\n"
+        "    try:\n"
         "        try:\n"
-        "            os.close(rfd)\n"
-        "            if os.fork() > 0:\n"
-        "                os._exit(0)\n"
-        "            os.setsid()\n"
-        "            os.write(wfd, f'{os.getpid()}\\n'.encode('ascii'))\n"
-        "            os.close(wfd)\n"
-        "            nfd = os.open(os.devnull, os.O_RDWR)\n"
-        "            for tfd in (0, 1, 2):\n"
-        "                os.dup2(nfd, tfd)\n"
-        "            os.closerange(3, 4096)\n"
-        "            os.execv(sys.executable, [sys.executable, '-c', SAMPLER_CODE])\n"
-        "        except BaseException:\n"
-        "            os._exit(127)\n"
-        "    os.close(wfd)\n"
-        "    raw = os.read(rfd, 64)\n"
-        "    os.close(rfd)\n"
-        "    os.waitpid(p1, 0)\n"
-        "    gpid = int(raw.decode('ascii', errors='ignore').strip() or '0')\n"
-        "    if gpid > 1:\n"
-        "        _, st_tok = _proc_start(gpid)\n"
-        "        fd, tmp = tempfile.mkstemp(prefix='.ksmp.', dir='/tmp')\n"
-        "        os.fchmod(fd, 0o600)\n"
-        "        with os.fdopen(fd, 'w', encoding='utf-8') as wf:\n"
-        "            wf.write(f'{gpid} {st_tok}\\n' if st_tok else f'{gpid}\\n')\n"
-        "        os.replace(tmp, PID_P)\n"
+        "            fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+        "        except OSError:\n"
+        "            return\n"
+        "        if _sampler_alive():\n"
+        "            return\n"
+        "        rfd, wfd = os.pipe()\n"
+        "        p1 = os.fork()\n"
+        "        if p1 == 0:\n"
+        "            try:\n"
+        "                os.close(rfd)\n"
+        "                if os.fork() > 0:\n"
+        "                    os._exit(0)\n"
+        "                os.setsid()\n"
+        "                os.write(wfd, f'{os.getpid()}\\n'.encode('ascii'))\n"
+        "                os.close(wfd)\n"
+        "                nfd = os.open(os.devnull, os.O_RDWR)\n"
+        "                for tfd in (0, 1, 2):\n"
+        "                    os.dup2(nfd, tfd)\n"
+        "                os.closerange(3, 4096)\n"
+        "                os.execv(sys.executable, [sys.executable, '-c', SAMPLER_CODE])\n"
+        "            except BaseException:\n"
+        "                os._exit(127)\n"
+        "        os.close(wfd)\n"
+        "        raw = os.read(rfd, 64)\n"
+        "        os.close(rfd)\n"
+        "        os.waitpid(p1, 0)\n"
+        "        gpid = int(raw.decode('ascii', errors='ignore').strip() or '0')\n"
+        "        if gpid > 1:\n"
+        "            _, st_tok = _proc_start(gpid)\n"
+        "            fd, tmp = tempfile.mkstemp(prefix='.ksmp.', dir='/tmp')\n"
+        "            os.fchmod(fd, 0o600)\n"
+        "            with os.fdopen(fd, 'w', encoding='utf-8') as wf:\n"
+        "                wf.write(f'{gpid} {st_tok}\\n' if st_tok else f'{gpid}\\n')\n"
+        "            os.replace(tmp, PID_P)\n"
+        "    finally:\n"
+        "        try: os.close(lfd)\n"
+        "        except OSError: pass\n"
         "try:\n"
         "    pathlib.Path(HB_P).write_text(str(int(time.time())), encoding='utf-8')\n"
         "    os.chmod(HB_P, 0o600)\n"
@@ -525,6 +537,24 @@ def _evaluate_warned_idle_record(
     return "grace_wait", rec, max(1, shutdown_at - now_ts)
 
 
+def _resolve_mapped_remote_activity(
+    now_ts: int,
+    prev_last: int,
+    prev_remote_raw: int,
+    remote_act_ts: int,
+    remote_now_ts: int,
+) -> tuple[int, int]:
+    if remote_act_ts <= 0 or remote_act_ts == prev_remote_raw:
+        return prev_last, prev_remote_raw
+    if remote_now_ts > 0:
+        mapped = now_ts - max(0, remote_now_ts - remote_act_ts)
+    else:
+        if remote_act_ts < prev_remote_raw:
+            return prev_last, prev_remote_raw
+        mapped = min(remote_act_ts, now_ts)
+    return max(prev_last, mapped), remote_act_ts
+
+
 def evaluate_slot_idle_guard(
     ka_dir: str,
     slot: str,
@@ -534,6 +564,7 @@ def evaluate_slot_idle_guard(
     grace_sec: int,
     remote_act_ts: int = 0,
     is_exempt: bool = False,
+    remote_now_ts: int = 0,
 ) -> dict:
     """Advance per-slot two-stage idle guard state under exclusive flock."""
     def _step(st_path: str) -> dict:
@@ -547,12 +578,14 @@ def evaluate_slot_idle_guard(
         prev_state = str(prev.get("state") or "active")
         prev_msg_id = int(prev.get("warn_message_id") or 0)
         snooze_until = int(prev.get("snooze_until") or 0)
+        prev_remote_raw = int(prev.get("last_remote_act_raw") or 0)
         if is_exempt:
             rec = {
                 "slot": slot,
                 "runtime": bound_runtime,
                 "state": "active",
                 "last_active_ts": now_ts,
+                "last_remote_act_raw": max(prev_remote_raw, max(0, remote_act_ts)),
                 "warned_at": 0,
                 "shutdown_at": 0,
                 "snooze_until": snooze_until,
@@ -563,14 +596,16 @@ def evaluate_slot_idle_guard(
             act = "resumed" if prev_state == "warned" else "none"
             return {"action": act, "state": "active", "idle_sec": 0, "next_due_sec": warn_sec, "warn_message_id": prev_msg_id}
         prev_last = int(prev.get("last_active_ts") or now_ts)
-        clamped_remote = min(remote_act_ts, now_ts) if remote_act_ts > 0 else 0
-        last_act = max(prev_last, clamped_remote)
+        last_act, new_remote_raw = _resolve_mapped_remote_activity(
+            now_ts, prev_last, prev_remote_raw, remote_act_ts, remote_now_ts
+        )
         warn_deadline = max(last_act + warn_sec, snooze_until)
         rec = {
             "slot": slot,
             "runtime": bound_runtime,
             "state": prev_state if prev_state == "warned" else "active",
             "last_active_ts": last_act,
+            "last_remote_act_raw": new_remote_raw,
             "warned_at": int(prev.get("warned_at") or 0),
             "shutdown_at": int(prev.get("shutdown_at") or 0),
             "snooze_until": snooze_until,
@@ -645,6 +680,7 @@ def extend_slot_idle_guard(
             "runtime": bound_runtime,
             "state": "active",
             "last_active_ts": max(int(prev.get("last_active_ts") or 0), eff_now),
+            "last_remote_act_raw": int(prev.get("last_remote_act_raw") or 0),
             "warned_at": 0,
             "shutdown_at": 0,
             "snooze_until": snooze_until,
@@ -708,6 +744,7 @@ def main(argv: list[str] | None = None) -> int:
             grace_sec=int(rest[5]),
             remote_act_ts=int(rest[6] or 0),
             is_exempt=(rest[7] == "1"),
+            remote_now_ts=(int(rest[8] or 0) if len(rest) >= 9 else 0),
         )
         print(
             f"{res['action']} {res['state']} {res['idle_sec']} {res['next_due_sec']} {res['warn_message_id']}"

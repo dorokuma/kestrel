@@ -146,7 +146,6 @@ SLOT_TRANSIENT_STATE_FILES = (
     "tunnel-loading-since",
     "tunnel-heal.cooldown",
     "idle_guard.json",
-    "idle_guard.lock",
 )
 _INFLIGHT_REAPERS_LOCK = threading.Lock()
 _ACTIVE_INFLIGHT_REAPERS: dict[str, str] = {}
@@ -4334,10 +4333,10 @@ def build_panel_markup(
     for ws in (states or []):
         if isinstance(ws, dict) and ws.get("state") == "online" and isinstance(ws.get("idle_warn"), dict) and ws.get("idle_warn"):
             wsl = str(ws.get("slot") or "").strip()
-            if wsl and SAFE_ID_RE.match(wsl) and len(wsl.encode("utf-8")) <= 52:
+            if wsl and SAFE_ID_RE.match(wsl):
                 rows.append([
-                    {"text": f"⏳ 续期 1 小时 [{wsl}]"[:60], "callback_data": f"idle_ext:{wsl}"},
-                    {"text": f"🛑 立即关机 [{wsl}]"[:60], "callback_data": f"idle_off:{wsl}"},
+                    {"text": f"⏳ 续期 1 小时 [{wsl}]"[:60], "callback_data": _idle_callback_data("ext", wsl)},
+                    {"text": f"🛑 立即关机 [{wsl}]"[:60], "callback_data": _idle_callback_data("off", wsl)},
                 ])
     return {"inline_keyboard": rows}
 
@@ -7522,6 +7521,71 @@ def _handle_profile_callback(action: str, msg_id: object, cb_id: str, token: str
 IDLE_EXTEND_DEFAULT_SEC = 3600
 
 
+def _idle_slot_digest(slot: str) -> str:
+    return hashlib.sha1(slot.encode("utf-8")).hexdigest()[:12]
+
+
+def _idle_callback_data(kind: str, slot: str) -> str:
+    prefix = "idle_ext" if kind == "ext" else "idle_off"
+    if len(slot.encode("utf-8")) <= 52:
+        return f"{prefix}:{slot}"
+    return f"{prefix}_h:{_idle_slot_digest(slot)}"
+
+
+def _resolve_idle_callback_slot(action: str, profile: dict) -> str:
+    raw = action.split(":", 1)[1].strip() if ":" in action else ""
+    if not action.startswith(("idle_ext_h:", "idle_off_h:")):
+        return raw
+    if not re.fullmatch(r"[0-9a-f]{12}", raw):
+        return ""
+    accts = _safe_load_accounts(profile)
+    max_slots, _ = load_pool_settings()
+    cands = list(_collect_candidate_slot_names(accts, max_slots))
+    for sdir in (f"{KA_DIR}/state", f"{KA_DIR}/bound", f"{KA_DIR}/want"):
+        if os.path.isdir(sdir):
+            with contextlib.suppress(OSError):
+                for fn in sorted(os.listdir(sdir)):
+                    if SAFE_ID_RE.match(fn) and fn not in cands:
+                        cands.append(fn)
+    for cand in cands:
+        if _idle_slot_digest(cand) == raw:
+            return cand
+    return ""
+
+
+def _load_optional_tg_proxy(path: str | None = None) -> str:
+    for key in ("TG_PROXY", "POSTBOX_PROXY"):
+        env_v = os.environ.get(key, "").strip()
+        if env_v:
+            return env_v
+    eff_path = path if path is not None else _resolve_ka_file(None, ENV_FILE, ".env")
+    if not os.path.isfile(eff_path):
+        return ""
+    with contextlib.suppress(OSError):
+        with open(eff_path, "r", encoding="utf-8") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                k = k.strip().removeprefix("export ").strip()
+                if k in ("TG_PROXY", "POSTBOX_PROXY"):
+                    v = v.strip()
+                    if len(v) >= 2 and ((v[0] == v[-1] == '"') or (v[0] == v[-1] == "'")):
+                        v = v[1:-1]
+                    if v:
+                        return v
+    return ""
+
+
+def _build_cli_tg_session() -> requests.Session:
+    sess = requests.Session()
+    proxy = _load_optional_tg_proxy()
+    if proxy:
+        sess.proxies.update({"http": proxy, "https": proxy})
+    return sess
+
+
 def _resolve_idle_slot_summary(slot: str, profile: dict | None = None) -> tuple[str, str, str]:
     prof = profile if profile is not None else get_active_profile()[1]
     all_accts = _safe_load_accounts(prof)
@@ -7541,8 +7605,8 @@ def build_idle_warn_markup(slot: str) -> dict:
     return {
         "inline_keyboard": [
             [
-                {"text": "⏳ 续期 1 小时", "callback_data": f"idle_ext:{slot}"},
-                {"text": "🛑 立即关机", "callback_data": f"idle_off:{slot}"},
+                {"text": "⏳ 续期 1 小时", "callback_data": _idle_callback_data("ext", slot)},
+                {"text": "🛑 立即关机", "callback_data": _idle_callback_data("off", slot)},
             ]
         ]
     }
@@ -7574,10 +7638,16 @@ def push_idle_warning_card(
     if not SAFE_ID_RE.match(s):
         raise ValueError(f"invalid slot: {slot!r}")
     bound_rt = load_bound_runtime(s)
+    wanted = os.path.isfile(f"{KA_DIR}/want/{s}") and not os.path.isfile(f"{KA_DIR}/dead/{s}")
+    if not bound_rt or not wanted:
+        return 0
+    ig_rec = kestrel_common.read_slot_idle_guard(KA_DIR, s, bound_rt)
+    if ig_rec and ig_rec.get("state") != "warned":
+        return 0
     text = build_idle_warn_text(s, idle_sec, grace_sec)
     resp = send_message(token, chat_id, text, reply_markup=build_idle_warn_markup(s), session=session)
     msg_id = int(((resp or {}).get("result") or {}).get("message_id") or 0) if isinstance(resp, dict) else 0
-    if msg_id > 0 and bound_rt:
+    if msg_id > 0:
         kestrel_common.set_slot_idle_warn_message_id(KA_DIR, s, bound_rt, msg_id)
     return msg_id
 
@@ -7659,14 +7729,14 @@ def _handle_idle_extend_callback(
 def _handle_idle_callback(action: str, msg_id: object, cb_id: str, token: str, chat_id: str) -> None:
     _, profile, _ = get_active_profile()
     panel_btn = {"inline_keyboard": [[{"text": "🎛 打开主面板", "callback_data": "refresh"}]]}
-    slot = action.split(":", 1)[1].strip() if ":" in action else ""
-    if not SAFE_ID_RE.match(slot):
-        answer_callback_query(None, token, chat_id, cb_id, text="❌ 非法槽位名称", show_alert=True)
+    slot = _resolve_idle_callback_slot(action, profile)
+    if not slot or not SAFE_ID_RE.match(slot):
+        answer_callback_query(None, token, chat_id, cb_id, text="❌ 非法或已失效的槽位", show_alert=True)
         return
-    if action.startswith("idle_ext:"):
+    if action.startswith(("idle_ext:", "idle_ext_h:")):
         _handle_idle_extend_callback(slot, profile, panel_btn, msg_id, cb_id, token, chat_id)
         return
-    if action.startswith("idle_off:"):
+    if action.startswith(("idle_off:", "idle_off_h:")):
         answer_callback_query(None, token, chat_id, cb_id, text=f"🛑 正在关停 {slot}...")
         msg, _, _ = execute_slot_down(slot, token=token, chat_id=chat_id, profile=profile)
         _edit_or_send(msg_id, token, chat_id, msg, panel_btn)
@@ -7679,7 +7749,7 @@ _CALLBACK_EXACT_GROUPS = (
         _handle_launch_callback,
     ),
     ({"down_menu", "down_ask", "down_all_ask", "down_confirm", "down_all_ok"}, ("down_slot_ask:", "down_slot_ok:"), _handle_down_callback),
-    (set(), ("idle_ext:", "idle_off:"), _handle_idle_callback),
+    (set(), ("idle_ext:", "idle_off:", "idle_ext_h:", "idle_off_h:"), _handle_idle_callback),
     ({"specs"}, ("spec:",), _handle_spec_callback),
     ({"sw_menu", "sw_slots"}, ("sw_slot:", "sw_go:"), _handle_swap_callback),
     ({"rd_menu"}, ("rd_slot:",), _handle_redeploy_callback),
@@ -7963,7 +8033,7 @@ def main(argv: list[str] | None = None) -> int:
     token, auth_chat_id = load_telegram_env()
 
     if parsed.idle_warn:
-        with requests.Session() as session:
+        with _build_cli_tg_session() as session:
             push_idle_warning_card(
                 parsed.idle_warn,
                 parsed.idle_sec,
@@ -7975,7 +8045,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if parsed.idle_clear:
-        with requests.Session() as session:
+        with _build_cli_tg_session() as session:
             resolve_idle_warning_card(
                 parsed.idle_clear,
                 parsed.idle_clear_mode,
@@ -7987,7 +8057,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if parsed.push_panel:
-        with requests.Session() as session:
+        with _build_cli_tg_session() as session:
             push_welcome_and_panel(token, auth_chat_id, session=session)
         log("pushed welcome + inline panel card", token, auth_chat_id)
         return 0
