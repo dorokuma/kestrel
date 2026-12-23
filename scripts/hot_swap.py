@@ -1469,6 +1469,8 @@ def _commit_cutover_success(plan: SwapPlan, target_port: int, prev_name: str, tg
         os.unlink(os.path.join(plan.ka_dir, "state", plan.slot, "tunnel-fails"))
     with contextlib.suppress(OSError):
         os.unlink(os.path.join(plan.ka_dir, "state", plan.slot, "tunnel-loading-since"))
+    with contextlib.suppress(OSError):
+        os.unlink(os.path.join(plan.ka_dir, "state", plan.slot, "idle_guard.json"))
     _append_slot_log(
         plan, f"ACTION=switch slot={plan.slot} from={plan.prev_profile_id or 'keepalive-only'} to={plan.target_profile_id} port={target_port}"
     )

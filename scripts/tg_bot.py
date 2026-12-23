@@ -145,6 +145,8 @@ SLOT_TRANSIENT_STATE_FILES = (
     "tunnel-fails",
     "tunnel-loading-since",
     "tunnel-heal.cooldown",
+    "idle_guard.json",
+    "idle_guard.lock",
 )
 _INFLIGHT_REAPERS_LOCK = threading.Lock()
 _ACTIVE_INFLIGHT_REAPERS: dict[str, str] = {}
@@ -3623,6 +3625,13 @@ def _read_slot_liveness_flags(slot: str) -> tuple[str, bool, bool, bool, bool]:
     return bound_rt, wanted, dead, inflight, unit_busy
 
 
+def _read_slot_idle_warn(slot: str, bound_rt: str = "") -> dict | None:
+    if not slot or not SAFE_ID_RE.match(slot):
+        return None
+    rec = kestrel_common.read_slot_idle_guard(KA_DIR, slot, bound_rt)
+    return rec if (isinstance(rec, dict) and rec.get("state") == "warned") else None
+
+
 def _build_discovered_slot_record(
     slot: str,
     accts: dict[str, dict],
@@ -3677,6 +3686,7 @@ def _build_discovered_slot_record(
         "running_short": live_meta["running_short"],
         "switch_state": sw_state,
         "exec_alert": _read_slot_exec_alert(slot) if state == "online" else None,
+        "idle_warn": _read_slot_idle_warn(slot, bound_rt) if state == "online" else None,
         "last_error": str(td.get("last_error", "")),
         "token_file": acfg["token_file"],
         "quota_project": acfg["quota_project"],
@@ -3901,10 +3911,15 @@ _ALERT_SLOT_REASONS = {
 
 
 def _slot_needs_detail_line(s: dict) -> bool:
-    """单槽位面板在存在热切进度或心跳异常时退回详情行展示。"""
+    """单槽位面板在存在热切进度、闲置预警或心跳异常时退回详情行展示。"""
     ea = s.get("exec_alert")
     sw = s.get("switch_state")
-    return bool(isinstance(ea, dict) and ea) or bool(isinstance(sw, dict) and sw.get("to_profile"))
+    iw = s.get("idle_warn")
+    return (
+        bool(isinstance(ea, dict) and ea)
+        or bool(isinstance(sw, dict) and sw.get("to_profile"))
+        or bool(isinstance(iw, dict) and iw)
+    )
 
 
 def _format_slot_swap_badge(sw: object) -> str:
@@ -3925,6 +3940,9 @@ def _format_slot_status_line(s: dict, name: str, cfg: str) -> str:
     sw_badge = _format_slot_swap_badge(s.get("switch_state"))
     if sw_badge:
         return f"• 🟢 {name}{cfg}{sw_badge}"
+    iw = s.get("idle_warn")
+    if isinstance(iw, dict) and iw:
+        return f"• ⏰ 闲置预警 · {name}{cfg} · 无新调用即将自动关机"
     st = str(s.get("state") or "")
     if st in ("sniping", "deploying"):
         return f"• ⏳ 启动中 · {name}{cfg}"
@@ -4313,6 +4331,14 @@ def build_panel_markup(
         rows.append([{"text": f"🩹 原机重部署 [{sl}] 服务异常"[:60], "callback_data": f"rd_slot:{sl}"}])
     elif len(deg_slots) > 1:
         rows.append([{"text": f"🩹 原机重部署 ({len(deg_slots)}) 服务异常", "callback_data": "rd_menu"}])
+    for ws in (states or []):
+        if isinstance(ws, dict) and ws.get("state") == "online" and isinstance(ws.get("idle_warn"), dict) and ws.get("idle_warn"):
+            wsl = str(ws.get("slot") or "").strip()
+            if wsl and SAFE_ID_RE.match(wsl) and len(wsl.encode("utf-8")) <= 52:
+                rows.append([
+                    {"text": f"⏳ 续期 1 小时 [{wsl}]"[:60], "callback_data": f"idle_ext:{wsl}"},
+                    {"text": f"🛑 立即关机 [{wsl}]"[:60], "callback_data": f"idle_off:{wsl}"},
+                ])
     return {"inline_keyboard": rows}
 
 
@@ -7493,6 +7519,159 @@ def _handle_profile_callback(action: str, msg_id: object, cb_id: str, token: str
     _refresh_panel_msg(msg_id, token, chat_id, new_profile, note=(f"{toast}（{spec_note}）" if spec_note else toast))
 
 
+IDLE_EXTEND_DEFAULT_SEC = 3600
+
+
+def _resolve_idle_slot_summary(slot: str, profile: dict | None = None) -> tuple[str, str, str]:
+    prof = profile if profile is not None else get_active_profile()[1]
+    all_accts = _safe_load_accounts(prof)
+    acct, tier, spec_short, _ = _resolve_down_slot_meta(slot, prof, all_accts)
+    td = read_slot_task(slot)
+    dep_mode = str(td.get("deploy_mode") or "")
+    prof_id = str(td.get("profile_id") or "").strip()
+    profiles_map = _safe_load_raw_profiles_map()
+    model_short = _resolve_profile_short_badge(prof_id, profiles_map, dep_mode or "deploy")
+    if not model_short:
+        model_short = "纯保活" if dep_mode == "keepalive_only" else get_model_short_name(prof)
+    tier_lbl = _sanitize_panel_tier(tier, acct, all_accts) or tier
+    return model_short, tier_lbl, spec_short
+
+
+def build_idle_warn_markup(slot: str) -> dict:
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "⏳ 续期 1 小时", "callback_data": f"idle_ext:{slot}"},
+                {"text": "🛑 立即关机", "callback_data": f"idle_off:{slot}"},
+            ]
+        ]
+    }
+
+
+def build_idle_warn_text(slot: str, idle_sec: int, grace_sec: int, profile: dict | None = None) -> str:
+    model_short, tier_lbl, spec_short = _resolve_idle_slot_summary(slot, profile)
+    idle_min = max(1, (int(idle_sec) + 59) // 60)
+    grace_min = max(1, (int(grace_sec) + 59) // 60)
+    return (
+        f"⏰ <b>算力闲置预警</b> · <code>{esc(slot)}</code>\n"
+        f"{esc(model_short)} · {esc(tier_lbl)} · <b>{esc(spec_short)}</b>\n\n"
+        f"该实例已连续约 <b>{idle_min} 分钟</b>无真实推理或算力调用。\n"
+        f"若 <b>{grace_min} 分钟</b>内仍无新调用，将自动校验实例身份并安全关机停费。\n\n"
+        "• 发送任意推理请求将自动解除预警\n"
+        "• 也可点击下方按钮一键续期或立即关机"
+    )
+
+
+def push_idle_warning_card(
+    slot: str,
+    idle_sec: int,
+    grace_sec: int,
+    token: str,
+    chat_id: str,
+    session: requests.Session | None = None,
+) -> int:
+    s = str(slot or "").strip()
+    if not SAFE_ID_RE.match(s):
+        raise ValueError(f"invalid slot: {slot!r}")
+    bound_rt = load_bound_runtime(s)
+    text = build_idle_warn_text(s, idle_sec, grace_sec)
+    resp = send_message(token, chat_id, text, reply_markup=build_idle_warn_markup(s), session=session)
+    msg_id = int(((resp or {}).get("result") or {}).get("message_id") or 0) if isinstance(resp, dict) else 0
+    if msg_id > 0 and bound_rt:
+        kestrel_common.set_slot_idle_warn_message_id(KA_DIR, s, bound_rt, msg_id)
+    return msg_id
+
+
+def resolve_idle_warning_card(
+    slot: str,
+    mode: str,
+    message_id: int,
+    token: str,
+    chat_id: str,
+    session: requests.Session | None = None,
+) -> bool:
+    s = str(slot or "").strip()
+    if not SAFE_ID_RE.match(s):
+        return False
+    model_short, tier_lbl, spec_short = _resolve_idle_slot_summary(s)
+    panel_btn = {"inline_keyboard": [[{"text": "🎛 打开主面板", "callback_data": "refresh"}]]}
+    if mode == "stopped":
+        txt = (
+            f"🛑 <b>闲置超时已自动关机</b> · <code>{esc(s)}</code>\n"
+            f"{esc(model_short)} · {esc(tier_lbl)} · <b>{esc(spec_short)}</b> 已释放并停止计费。"
+        )
+        if message_id > 0:
+            return edit_message_text(session, token, chat_id, message_id, txt, reply_markup=panel_btn)
+        return False
+    txt = (
+        f"🟢 <b>已检测到新调用，自动关机已取消</b> · <code>{esc(s)}</code>\n"
+        f"{esc(model_short)} · {esc(tier_lbl)} · <b>{esc(spec_short)}</b> 已恢复活跃并重新计时。"
+    )
+    if message_id > 0:
+        return edit_message_text(session, token, chat_id, message_id, txt, reply_markup=panel_btn)
+    send_message(token, chat_id, txt, reply_markup=panel_btn, session=session)
+    return True
+
+
+def cleanup_slot_all_ports(slot: str, profile: dict | None = None) -> None:
+    s = str(slot or "").strip()
+    if not SAFE_ID_RE.match(s):
+        return
+    prof = profile if profile is not None else get_active_profile()[1]
+    all_accts = _safe_load_accounts(prof)
+    td = read_slot_task(s)
+    ports = [_resolve_down_slot_port(s, td, prof)]
+    extras = td.get("extra_local_ports")
+    if isinstance(extras, list):
+        for item in extras:
+            with contextlib.suppress(TypeError, ValueError):
+                ep = int(item)
+                if ep > 0 and ep not in ports:
+                    ports.append(ep)
+    for pt in ports:
+        if pt > 0:
+            _clean_unused_slot_port(s, pt, prof, all_accts)
+
+
+def _handle_idle_extend_callback(
+    slot: str, profile: dict, panel_btn: dict, msg_id: object, cb_id: str, token: str, chat_id: str
+) -> None:
+    bound_rt = load_bound_runtime(slot)
+    wanted = os.path.isfile(f"{KA_DIR}/want/{slot}") and not os.path.isfile(f"{KA_DIR}/dead/{slot}")
+    if not bound_rt or not wanted:
+        answer_callback_query(None, token, chat_id, cb_id, text=f"ℹ️ 槽位 {slot} 已关机或离线", show_alert=True)
+        _edit_or_send(msg_id, token, chat_id, f"ℹ️ 槽位 <code>{esc(slot)}</code> 当前已不在线，无需续期。", panel_btn)
+        return
+    kestrel_common.extend_slot_idle_guard(KA_DIR, slot, bound_rt, extend_sec=IDLE_EXTEND_DEFAULT_SEC)
+    model_short, tier_lbl, spec_short = _resolve_idle_slot_summary(slot, profile)
+    append_profile_log(profile, f"ACTION=idle_extend slot={slot} sec={IDLE_EXTEND_DEFAULT_SEC}", token=token, chat_id=chat_id, slot=slot)
+    answer_callback_query(None, token, chat_id, cb_id, text=f"✅ 已为 {slot} 续期 1 小时，取消自动关机")
+    _edit_or_send(
+        msg_id,
+        token,
+        chat_id,
+        f"✅ <b>已续期 1 小时</b> · <code>{esc(slot)}</code>\n"
+        f"{esc(model_short)} · {esc(tier_lbl)} · <b>{esc(spec_short)}</b> 已重置闲置计时并取消本次自动关机。",
+        panel_btn,
+    )
+
+
+def _handle_idle_callback(action: str, msg_id: object, cb_id: str, token: str, chat_id: str) -> None:
+    _, profile, _ = get_active_profile()
+    panel_btn = {"inline_keyboard": [[{"text": "🎛 打开主面板", "callback_data": "refresh"}]]}
+    slot = action.split(":", 1)[1].strip() if ":" in action else ""
+    if not SAFE_ID_RE.match(slot):
+        answer_callback_query(None, token, chat_id, cb_id, text="❌ 非法槽位名称", show_alert=True)
+        return
+    if action.startswith("idle_ext:"):
+        _handle_idle_extend_callback(slot, profile, panel_btn, msg_id, cb_id, token, chat_id)
+        return
+    if action.startswith("idle_off:"):
+        answer_callback_query(None, token, chat_id, cb_id, text=f"🛑 正在关停 {slot}...")
+        msg, _, _ = execute_slot_down(slot, token=token, chat_id=chat_id, profile=profile)
+        _edit_or_send(msg_id, token, chat_id, msg, panel_btn)
+
+
 _CALLBACK_EXACT_GROUPS = (
     (
         {"launch_menu", "ln_race_menu", "ln_dual_l4"},
@@ -7500,6 +7679,7 @@ _CALLBACK_EXACT_GROUPS = (
         _handle_launch_callback,
     ),
     ({"down_menu", "down_ask", "down_all_ask", "down_confirm", "down_all_ok"}, ("down_slot_ask:", "down_slot_ok:"), _handle_down_callback),
+    (set(), ("idle_ext:", "idle_off:"), _handle_idle_callback),
     ({"specs"}, ("spec:",), _handle_spec_callback),
     ({"sw_menu", "sw_slots"}, ("sw_slot:", "sw_go:"), _handle_swap_callback),
     ({"rd_menu"}, ("rd_slot:",), _handle_redeploy_callback),
@@ -7652,6 +7832,13 @@ def _build_cli_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Push welcome banner + inline control panel card to TG_CHAT_ID and exit.",
     )
+    parser.add_argument("--idle-warn", default="", help="Send interactive idle warning card for a slot and exit.")
+    parser.add_argument("--idle-sec", type=int, default=3600, help="Observed idle duration in seconds for --idle-warn.")
+    parser.add_argument("--grace-sec", type=int, default=300, help="Shutdown grace window in seconds for --idle-warn.")
+    parser.add_argument("--idle-clear", default="", help="Resolve an active idle warning card for a slot and exit.")
+    parser.add_argument("--idle-clear-mode", choices=("resumed", "stopped"), default="resumed", help="Resolution mode for --idle-clear.")
+    parser.add_argument("--message-id", type=int, default=0, help="Optional warning message_id to edit in place.")
+    parser.add_argument("--cleanup-slot-ports", default="", help="Clean unused local relay ports for a stopped slot and exit.")
     return parser
 
 
@@ -7770,7 +7957,34 @@ def _dispatch_polled_update(
 def main(argv: list[str] | None = None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     parsed = _build_cli_parser().parse_args(args)
+    if parsed.cleanup_slot_ports:
+        cleanup_slot_all_ports(parsed.cleanup_slot_ports)
+        return 0
     token, auth_chat_id = load_telegram_env()
+
+    if parsed.idle_warn:
+        with requests.Session() as session:
+            push_idle_warning_card(
+                parsed.idle_warn,
+                parsed.idle_sec,
+                parsed.grace_sec,
+                token,
+                auth_chat_id,
+                session=session,
+            )
+        return 0
+
+    if parsed.idle_clear:
+        with requests.Session() as session:
+            resolve_idle_warning_card(
+                parsed.idle_clear,
+                parsed.idle_clear_mode,
+                parsed.message_id,
+                token,
+                auth_chat_id,
+                session=session,
+            )
+        return 0
 
     if parsed.push_panel:
         with requests.Session() as session:

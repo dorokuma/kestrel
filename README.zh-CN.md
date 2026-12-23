@@ -31,7 +31,7 @@
 
 - **`1..N` 账号自适应管理**：单账号（仅 Free、仅 Pro 或仅 Ultra）开箱即用，面板自动隐藏多号竞速按钮。配置 2 个及以上账号时自动开启多号竞速抢卡（先抢到者保留，其余槽位立即停止并自动清理后台在途建机）与多卡并行同开。
 - **官方 Colab MCP 流式直连与限流退避**：`bin/colab_mcp.py` 支持 JSON-RPC 与 SSE 事件流。遇到 `DEADLINE_EXCEEDED`、`UNAVAILABLE`、HTTP `429` 速率限制或本地等待超时时，自动退避并携带原 `requestId` 或 `executionId` 重连，避免重复开出多台机器或二次执行代码。
-- **实例身份校验保活、隧道自愈与低余额保护**：`keepalive.sh` 默认每 240 秒发送一次轻量内核心跳，经多轮复核确认真掉线，并在本地 `/health` 隧道连续失联时后台触发 `scripts/hot_swap.py --force` 自动重拉隧道。余额巡检基于 `colab usage` 按账号独立运行，低于 `KESTREL_CU_MIN`（默认 `5` CU）时先核对槽位绑定的实例身份再安全停机；`Free` 档位账号与 `0.00/hr` 免费配额实例自动豁免低余额停机。
+- **实例身份校验保活、隧道自愈、闲置与低余额保护**：`keepalive.sh` 默认每 240 秒发送一次轻量内核心跳，经多轮复核确认真掉线，并在本地 `/health` 隧道连续失联时后台触发 `scripts/hot_swap.py --force` 自动重拉隧道。付费实例连续无真实推理或算力调用满 `KESTREL_IDLE_WARN_SEC`（默认 `3600` 秒，设为 `0` 可关闭）时，会自动向 Telegram 推送带续期 1 小时与立即关机按钮的提示，满 `KESTREL_IDLE_SHUTDOWN_GRACE_SEC`（默认 `300` 秒）仍无调用则校验绑定实例身份后自动关机停费。余额巡检基于 `colab usage` 按账号独立运行，低于 `KESTREL_CU_MIN`（默认 `5` CU）时同样经身份核验后安全停机；`Free` 档位账号与 `0.00/hr` 免费配额实例自动豁免闲置与低余额停机。
 - **硬件规格与业务任务分离**：通过 `list_runtime_specs` 动态探测各账号对 11 种官方 GPU / TPU / CPU 规格的真实可用权限，不写死任何静态费率估算。默认提供纯抢卡保活，也可在 `profiles.json` 中配置 `deploy_script`（如 `examples/llama_server_hook.py`、`examples/llama_swap_hook.py` 或 `examples/post_boot_hook.py`）实现抢到卡后自动拉起服务并分配 `18090..18099` 本地端口。
 - **原生 `llama-server` 直连换模与可选排队路由**：对已绑定的在线显卡，可通过 `/switch`、`/redeploy`、面板按钮或 `scripts/hot_swap.py` 在原机器上直接切换模型或重拉服务，无需释放重抢显卡，也不影响 `keepalive.sh` 心跳。默认推荐 `examples/llama_server_hook.py` 在 `:18080` 零代理直连 `llama-server`（支持 `.part` 断点续传与反向隧道断线自动重连），需要切模期间按序挂起请求时也可切换为 `examples/llama_swap_hook.py`。
 - **免 `sudo` 用户级守护与前台直跑**：原生支持普通用户 `systemd --user` 常驻（`kestrel-keepalive.service`、`kestrel-bot.service`、`kestrel-sniper@.service`），也支持安装为非 `root` 系统级服务，或在容器及无 `systemd` 环境下直接前台运行。
@@ -66,6 +66,8 @@ TG_BOT_TOKEN=1234567890:replace_with_your_botfather_token
 TG_CHAT_ID=123456789
 KESTREL_INTERVAL=240
 KESTREL_CU_MIN=5
+KESTREL_IDLE_WARN_SEC=3600
+KESTREL_IDLE_SHUTDOWN_GRACE_SEC=300
 ```
 
 编辑 `profiles.json` 填入你实际持有的 `1..N` 个账号与对应的 `quota_project`。系统已内置 11 种硬件目录和默认纯保活配置，下面这段极简配置可直接启动：

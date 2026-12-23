@@ -4,6 +4,9 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
+### Added
+- Two-stage idle runtime warning and automatic protective shutdown (`bin/kestrel_common.py`, `keepalive.sh`, `scripts/tg_bot.py`, `scripts/snipe.sh`, `scripts/hot_swap.py`): piggybacks a lightweight in-kernel activity sampler (`KESTREL_IDLE_SAMPLER`, polling NVML/GPU compute utilization, real inference `POST` log lines while ignoring `/health`, `/v1/models`, and `/running` probes, plus sustained non-GPU compute) onto existing keepalive heartbeats with zero extra Colab MCP calls; sends an interactive Telegram warning card with `⏳ 续期 1 小时` (`idle_ext:<slot>`) and `🛑 立即关机` (`idle_off:<slot>`) buttons after `KESTREL_IDLE_WARN_SEC` (default `3600`s, `0` to disable), tightens polling on warned slots during the `KESTREL_IDLE_SHUTDOWN_GRACE_SEC` (default `300`s) countdown, cancels automatically on resumed traffic or manual 1-hour snooze, and safely stops identity-verified runtimes on expiry while exempting `Free` tier accounts, `0.00/hr` free-quota assignments, active deployments, hot-swaps, and model loading windows.
+
 ## [0.3.4] - 2026-12-22
 
 ### Fixed
