@@ -180,7 +180,7 @@ Once a slot is bound, you can switch models in place from the panel (`🔄 原�
 - `scripts/hot_swap.py`: In-place model hot-swap orchestrator with per-slot lock and automatic rollback.
 - `scripts/tg_bot.py`: Authorized Telegram console and late-allocation cleanup worker.
 - `bin/`: Streamable HTTP `colab_mcp.py`, lock-guarded `colab_token.py` (atomic `0600` token refresh under per-token file lock), per-account `colab_keyring.py`, `mcp_lib.sh`, `mcp_acct.sh`, `kestrel-login`, and `tg_notify.sh` (one-way alerts routed through `postbox` when available, with `curl` fallback).
-- `examples/`: Reference `llama_server_hook.py` (direct `llama-server`), `llama_swap_hook.py`, and `post_boot_hook.py` workload hooks over Colab MCP.
+- `examples/`: Reference `llama_server_hook.py` (direct `llama-server`), `llama_swap_hook.py`, `image_server_hook.py` (Krea 2 Turbo FP8 image MCP serving with `prepull`/`cutover`/`rollback` phases), and `post_boot_hook.py` workload hooks over Colab MCP.
 
 Run the full syntax, documentation, packaging, and unit test checks locally:
 
