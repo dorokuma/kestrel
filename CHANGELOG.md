@@ -4,6 +4,17 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-23
+
+### Added
+- Added `examples/image_server_hook.py`: a Colab MCP deploy hook for image-generation workloads that runs `prepull` / `cutover` / `rollback` phases, prepares the Krea 2 Turbo FP8 cache (venv/deps, `pipeline.py`, LoRA/SNOFS handling, base-model FP8 quantization with the SNOFS LoKr merged into the transformer via `scripts/prepull/krea2-nsfw-l4.sh`), and serves an image MCP endpoint on the slot's local port.
+- Added `examples/remote/krea2_server.py`: a FastAPI server exposing the Krea 2 Turbo FP8 pipeline behind an MCP `/mcp` endpoint for remote image generation.
+- Added `scripts/prepull/krea2-nsfw-l4.sh`: idempotent prepull script that builds the Krea 2 Turbo FP8 + SNOFS v1.6 merged-quantization cache under `/content/krea2-cache` (skips work whose marker files already exist).
+
+### Fixed
+- `scripts/hot_swap.py` now retries `prepull` and `cutover` hook phases when the Colab control plane returns transient errors (matched against the hook stderr tail for markers such as `unavailable`, `deadline_exceeded`, `too many requests`, `429`, `502`, `503`, `connection reset`, `timed out`): up to 5 retries by default (`KESTREL_PREPULL_RETRIES`), with a 15/30/60/90/120 second backoff ladder scaled by `KESTREL_PREPULL_RETRY_BASE_SEC` (default `15`) and capped by `KESTREL_PREPULL_RETRY_MAX_SEC` (default `120`), plus ±20% jitter. Non-transient failures are not retried, and the previous model keeps serving until the first retry is exhausted; Telegram is notified only on the first retry, and automatic rollback still triggers only after the final failure.
+- Expanded `tests/test_kestrel.py` with 5 tests covering prepull retry-then-success, non-transient no-retry, retry exhaustion, cutover retry-then-success without rollback, and non-transient cutover failure rolling back without retry.
+
 ## [0.3.4] - 2026-12-22
 
 ### Fixed
