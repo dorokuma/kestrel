@@ -149,16 +149,16 @@ Daily operations work straight from the `/panel` buttons, backed by these comman
 
 | Command | Description |
 | :--- | :--- |
-| `/panel` | Send or refresh the multi-slot control panel |
-| `/up` | Allocate a new runtime slot using the default account and spec |
-| `/race [spec]` | Race all eligible accounts for one shared spec; first winner stops peers |
-| `/down [all\|slot]` | Release runtimes and stop billing (`all` by default, or one slot) |
-| `/status` | Show live slot states, unbound runtimes, and Compute Unit balances |
-| `/hw` | Concurrently query GPU VRAM, power, host RAM, disk, and TPU status across active slots |
-| `/logs` | View merged multi-slot timeline milestones and redacted debug tails |
+| `/panel` | Send or refresh the multi-instance control panel |
+| `/up` | Start a new instance with the default account and spec |
+| `/race [spec]` | Start the same spec concurrently on all eligible accounts; the first winner keeps, peers cancel automatically |
+| `/down [all\|instance]` | Stop instances and billing (`all` by default, or one instance id from Hardware and Logs, Technical details) |
+| `/status` | Show live instance states, unmanaged runtimes, and Compute Unit balances |
+| `/hw` | Concurrently query GPU VRAM, power, host RAM, disk, and TPU status across active instances |
+| `/logs` | View merged multi-instance timeline milestones and redacted debug tails |
 | `/spec [spec]` | View or switch the default hardware spec (alias `/specs`) |
-| `/switch [slot] [profile]` | Hot-swap the active model on a bound slot without releasing the runtime |
-| `/redeploy [slot]` | Force-restart remote model serving and reverse tunnel on a bound slot without releasing it |
+| `/switch [instance] [profile]` | Switch the model in place on an active instance (instance kept); instance ids are listed under Hardware and Logs, Technical details |
+| `/redeploy [instance]` | Redeploy remote model serving and the reverse tunnel (instance kept); instance ids are listed under Hardware and Logs, Technical details |
 | `/account [id]` | Switch default account with busy-runtime handover confirmation |
 | `/help` | Show command summary and active profile settings |
 
@@ -166,20 +166,20 @@ Daily operations work straight from the `/panel` buttons, backed by these comman
 
 Hardware specs stay decoupled from workloads. When a profile in `profiles.json` sets `"deploy_script"` (and optional `"compatible_specs"`), `scripts/snipe.sh` arms `keepalive.sh` first and runs the hook with `<runtime_name> --account <id> --slot <slot> --spec-label <label> --local-port <port> --log-file <path>`.
 
-Once a slot is bound, you can switch models in place from the panel (`🔄 原机换模`), via `/switch`, or from the CLI without giving up the scarce GPU:
+Once an instance is running, you can switch models in place from the panel (`🔄 切换模型`), via `/switch`, or from the CLI without giving up the instance:
 
 ```bash
 ./.venv/bin/python scripts/hot_swap.py --slot pro-slot-01 --profile llama-direct-reasoning --notify-tg
 ```
 
-- **Three-stage swap with rollback & `/redeploy` recovery**: `scripts/hot_swap.py` runs `prepull` in a separate `swap-<slot>` MCP kernel session while the existing model keeps serving traffic, switches during `cutover`, verifies local `/health` HTTP `200`, and rolls back to the previous model on failure while keeping `bound/<slot>` intact. If a hook fails or a tunnel drops, the panel marks the slot `🟠` and offers one-tap `🩹 原机重部署` (`/redeploy`).
+- **Three-stage swap with rollback & `/redeploy` recovery**: `scripts/hot_swap.py` runs `prepull` in a separate `swap-<slot>` MCP kernel session while the existing model keeps serving traffic, switches during `cutover`, verifies local `/health` HTTP `200`, and rolls back to the previous model on failure while keeping `bound/<slot>` intact. If a hook fails or a tunnel drops, the panel marks the slot `🟠` and offers one-tap `🩹 重新部署服务` (`/redeploy`).
 - **Direct `llama-server` hook (default) & optional `llama-swap` router**: `examples/llama_server_hook.py` runs `llama-server` directly on `127.0.0.1:18080` inside the Colab container with zero intermediate proxy, verifies non-`tmpfs` disk mounts, resumes partial GGUF downloads via deterministic `.part` HTTP `Range` requests (`HF_TOKEN` supported) with `.sha256` cache stamps, and supervises an auto-reconnecting reverse SSH tunnel. When you prefer FIFO request queuing or multi-model routing (`expose_all_compatible_models: true`), `examples/llama_swap_hook.py` provides an optional `mostlygeek/llama-swap` wrapper with live `/running` panel sync.
 
 ## Repository Layout & Development
 
-- `keepalive.sh`: Unified multi-slot MCP heartbeat, tunnel watchdog, and low-balance shutdown daemon.
+- `keepalive.sh`: Unified multi-instance MCP heartbeat, tunnel watchdog, and low-balance shutdown daemon.
 - `scripts/snipe.sh`: Single-slot, multi-account race, and multi-card sniper engine.
-- `scripts/hot_swap.py`: In-place model hot-swap orchestrator with per-slot lock and automatic rollback.
+- `scripts/hot_swap.py`: In-place model hot-swap orchestrator with per-instance lock and automatic rollback.
 - `scripts/tg_bot.py`: Authorized Telegram console and late-allocation cleanup worker.
 - `bin/`: Streamable HTTP `colab_mcp.py`, lock-guarded `colab_token.py` (atomic `0600` token refresh under per-token file lock), per-account `colab_keyring.py`, `mcp_lib.sh`, `mcp_acct.sh`, `kestrel-login`, and `tg_notify.sh` (one-way alerts routed through `postbox` when available, with `curl` fallback).
 - `examples/`: Reference `llama_server_hook.py` (direct `llama-server`), `llama_swap_hook.py`, `image_server_hook.py` (Krea 2 Turbo FP8 image MCP serving with `prepull`/`cutover`/`rollback` phases), and `post_boot_hook.py` workload hooks over Colab MCP.

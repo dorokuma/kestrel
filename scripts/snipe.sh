@@ -535,12 +535,6 @@ except Exception:
 PY
 }
 
-format_deploy_port_suffix() {
-  if [ "${LOCAL_PORT:-0}" -gt 0 ] 2>/dev/null; then
-    printf ' · :%s' "$LOCAL_PORT"
-  fi
-}
-
 sanitize_one_line() {
   local max_chars="${2:-360}"
   "$VENV_PY" - "$1" "$max_chars" <<'PY' 2>/dev/null || true
@@ -1574,7 +1568,7 @@ PY
                 rm -f "$INFLIGHT_FILE"
                 update_task_json "$SLOT" "stopped" "" "low_cu_guard:${_bal}<${CU_MIN}"
                 log "LOW_CU_GUARD (${ACCT}/${TIER}): balance ${_bal} < ${CU_MIN} for spec=${SPEC_ID}; aborting snipe"
-                notify_tg "🛑 ${TIER} 账号余额不足（低于保护阈值 ${CU_MIN}），已暂停抢卡 ${SPEC_LABEL}；可点「硬件与日志」查看详情"
+                notify_tg "🛑 ${TIER} 账号余额不足（低于保护阈值 ${CU_MIN}），已停止启动 ${SPEC_LABEL} 实例；可点「硬件与日志」查看详情"
                 exit 75
               fi
             fi
@@ -1642,14 +1636,14 @@ except Exception:
         rm -f "$INFLIGHT_FILE"
         update_task_json "$SLOT" "quota_capped" "" "$ERR_LINE"
         log "QUOTA_CAPPED (${ACCT}/${TIER} ${SPEC_LABEL}): ${ERR_LINE}"
-        notify_tg "⚠️ 已达 Colab 并发上限，已暂停抢卡 ${SPEC_LABEL}（不影响其它在线实例）"
+        notify_tg "⚠️ 已达 Colab 并发上限，已停止启动 ${SPEC_LABEL} 实例（不影响其它在线实例）"
         exit 75
       elif printf "%s" "$CREATE_OUT" | grep -qiE "PERMISSION_DENIED|not eligible|ineligible"; then
         PENDING_REQ_ID=""
         rm -f "$INFLIGHT_FILE"
         update_task_json "$SLOT" "entitlement_error" "" "$ERR_LINE"
         log "ENTITLEMENT_ERROR (${ACCT}/${TIER} ${SPEC_LABEL}): ${ERR_LINE}"
-        notify_tg "⚠️ 当前账号无 ${SPEC_LABEL} 卡型权限，已停止抢卡"
+        notify_tg "⚠️ 当前账号无 ${SPEC_LABEL} 卡型权限，已停止启动实例"
         exit 75
       elif [ "$CREATE_RC" -eq 124 ] || printf "%s" "$CREATE_OUT" | grep -qE "DEADLINE_EXCEEDED|UNAVAILABLE"; then
         PENDING_REQ_ID="$REQ_ID"
@@ -1795,14 +1789,14 @@ if [ "$DEPLOY_MODE" = "keepalive_only" ] || [ "$SUPPORTS_DEPLOY" = "0" ]; then
   update_task_json "$SLOT" "online" "$RUNTIME_NAME"
   log "keepalive-only runtime ready (${SPEC_LABEL}); skipping model deploy"
   if [ "$REBOUND_SAME_RUNTIME" -eq 0 ]; then
-    notify_tg "✅ 已拿到 ${SPEC_LABEL} 显卡（${TIER}），当前为保活待机（未加载模型）"
+    notify_tg "✅ 已分配实例（${TIER} · ${SPEC_LABEL}），当前为仅保活（未加载模型）"
   fi
   exit 0
 fi
 
 update_task_json "$SLOT" "deploying" "$RUNTIME_NAME"
 if [ "$REBOUND_SAME_RUNTIME" -eq 0 ]; then
-  notify_tg "⏳ 已拿到 ${SPEC_LABEL} 显卡（${TIER}），正在启动 $(profile_short_name)，预计 2–3 分钟后可用…"
+  notify_tg "⏳ 已分配实例（${TIER} · ${SPEC_LABEL}），正在启动 $(profile_short_name)，预计 2–3 分钟后可用…"
 fi
 
 check_race_lost_or_stop
@@ -1923,7 +1917,7 @@ if [ "$DEPLOY_RC" -eq 0 ]; then
   exec 8>&-
   log "deployment completed and verified; sniper exiting cleanly (keepalive held by ${KEEPALIVE_UNIT})"
   if [ "$_DEPLOY_READY" -eq 1 ]; then
-    notify_tg "✅ $(profile_short_name) 已就绪，现在可以直接开始对话"
+    notify_tg "✅ $(profile_short_name) 服务已就绪，现在可以直接开始对话"
   fi
   exit 0
 else
@@ -1931,7 +1925,7 @@ else
     update_task_json "$SLOT" "deploy_failed" "$RUNTIME_NAME" "${DEPLOY_ERR_TAG:-rc=${DEPLOY_RC}}"
     exec 8>&-
     log "ERROR: deployment failed (${DEPLOY_ERR_TAG:-rc=${DEPLOY_RC}})"
-    notify_tg "🔴 $(profile_short_name) 部署失败，实例仍保留未退卡；可点「硬件与日志」查看详情"
+    notify_tg "🔴 $(profile_short_name) 部署失败，实例已保留；可点「硬件与日志」查看详情"
     _fail_cd="${KESTREL_DEPLOY_FAIL_COOLDOWN_SEC:-45}"
     if ! [[ "$_fail_cd" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
       log "WARN: invalid KESTREL_DEPLOY_FAIL_COOLDOWN_SEC '${_fail_cd}'; falling back to 45"

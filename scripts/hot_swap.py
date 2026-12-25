@@ -1298,7 +1298,7 @@ def _execute_rollback(plan: SwapPlan, started_at: float, target_port: int = 0) -
     if not committed:
         return EXIT_SLOT_ABORTED
     _append_slot_log(plan, "[deploy] rollback restored keepalive_only state (local_port=0, runtime preserved)")
-    _notify_telegram(plan, f"⚠️ 切换 {tgt_name} 失败，已回退为保活待机（未退卡）")
+    _notify_telegram(plan, f"⚠️ 切换 {tgt_name} 失败，已回退为仅保活（实例已保留）")
     return EXIT_CUTOVER_FAILED
 
 
