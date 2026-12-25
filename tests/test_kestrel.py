@@ -282,19 +282,19 @@ class TimelineAndNoiseTest(unittest.TestCase):
         finally:
             os.unlink(path)
 
-        self.assertIn("<code>21:08</code>  🔍 开始 15s 抢卡", text)
-        self.assertIn("<code>21:09–21:20</code>  ⏳ 抢卡尝试 3 次（暂缺卡）", text)
-        self.assertIn("<code>21:20</code>  ✅ 抢到显卡，接入保活", text)
+        self.assertIn("<code>21:08</code>  🔍 开始等待可用实例（每 15s 重试一次）", text)
+        self.assertIn("<code>21:09–21:20</code>  ⏳ 正在等待可用实例（已重试 3 次）", text)
+        self.assertIn("<code>21:20</code>  ✅ 已分配实例，接入保活", text)
         self.assertIn("<code>21:21</code>  📦 准备推理引擎", text)
         self.assertIn("<code>21:22</code>  ⬇️ 校验 / 下载模型权重", text)
         self.assertIn("<code>21:23</code>  ⚙️ 启动模型加载显存", text)
         self.assertIn("<code>21:24</code>  ❌ 部署异常（推理进程意外退出）", text)
-        self.assertIn("<code>21:25</code>  🚀 服务就绪（已通）", text)
-        self.assertIn("<code>21:26</code>  🛑 已手动关机释放", text)
-        self.assertIn("<code>21:27</code>  🚀 手动触发开机", text)
+        self.assertIn("<code>21:25</code>  🚀 服务已就绪", text)
+        self.assertIn("<code>21:26</code>  🛑 已手动停止全部实例", text)
+        self.assertIn("<code>21:27</code>  🚀 手动启动实例", text)
 
-        self.assertEqual(text.count("✅ 抢到显卡，接入保活"), 1)
-        self.assertEqual(text.count("🚀 服务就绪（已通）"), 1)
+        self.assertEqual(text.count("✅ 已分配实例，接入保活"), 1)
+        self.assertEqual(text.count("🚀 服务已就绪"), 1)
         self.assertEqual(text.count("❌ 部署异常"), 1)
         for line in text.splitlines():
             if "❌ 部署异常" in line:
@@ -340,8 +340,8 @@ class TimelineAndNoiseTest(unittest.TestCase):
                 tg_bot.execute_down(profile, "", "")
 
             timeline = tg_bot.build_timeline_text(profile)
-            self.assertIn("🚀 手动触发开机", timeline)
-            self.assertIn("🛑 已手动关机释放", timeline)
+            self.assertIn("🚀 手动启动实例", timeline)
+            self.assertIn("🛑 已手动停止全部实例", timeline)
 
     def test_hw_button_added_to_panel_row3(self) -> None:
         online_slot = {"slot": "pro-slot-01", "tier": "Pro", "spec_short": "L4", "local_port": 18090, "state": "online"}
@@ -405,7 +405,7 @@ class TimelineAndNoiseTest(unittest.TestCase):
     def test_build_hw_text_offline_fallback(self) -> None:
         profile = self._make_profile("")
         text = tg_bot.build_hw_text(profile, {"ok": False, "offline": True, "error": "no active instance"})
-        self.assertIn("⚪ 当前未开机，暂无硬件占用数据", text)
+        self.assertIn("⚪ 当前无运行中的实例，暂无硬件占用数据", text)
         self.assertNotIn("❌", text)
 
         err_text = tg_bot.build_hw_text(profile, {"ok": False, "error": "execute_code failed: boom"})
@@ -769,7 +769,7 @@ class MultiAccountAndTokenTest(unittest.TestCase):
                 self.assertTrue(tg_bot.check_account_busy(prof)["busy"])
                 ok, _, note, _ = tg_bot.execute_account_handover("secondary_ultra", auto_up=False)
                 self.assertFalse(ok)
-                self.assertIn("deactivating", note)
+                self.assertIn("实例启动服务仍在运行（停止中）", note)
                 self.assertEqual(tg_bot.get_active_account()[0], "primary_pro")
 
             inflight_p = pathlib.Path(tmpdir, "state", "pro-slot-01", "create-inflight")
@@ -841,7 +841,7 @@ class MultiAccountAndTokenTest(unittest.TestCase):
                 self.assertEqual(len(del_calls), 1)
                 self.assertIn("r-delayed", del_calls[0][-1])
                 self.assertFalse(inflight_p.exists())
-                self.assertIn("🧹 已自动回收晚到实例", tg_bot.build_timeline_text(prof))
+                self.assertIn("🧹 已自动清理冗余实例", tg_bot.build_timeline_text(prof))
 
             # Race guards: (1) superseded create-inflight (new REQ_ID) -> aborted_superseded without deleting new file or runtime;
             #              (2) active account switched back to primary_pro with sniper active -> aborted_active without deleting runtime.
@@ -960,20 +960,21 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
         ]
         max_slot = "s" * 29 + "-01"
         max_prof = "p" * 32
-        markups = [
-            tg_bot.build_panel_markup(prof),
-            tg_bot.build_launch_menu_markup(prof),
-            tg_bot.build_launch_race_menu_markup(list(cat.keys()), cat),
-            tg_bot.build_launch_acct_specs_markup("primary_pro", list(cat.keys()), cat),
-            tg_bot.build_launch_acct_specs_markup("secondary_ultra", list(cat.keys()), cat),
-            tg_bot.build_launch_deploy_choice_markup("primary_pro", "a100-hm"),
-            tg_bot.build_specs_markup(list(cat.keys()), cat, "l4"),
-            tg_bot.build_down_menu_markup(sample_slots),
-            tg_bot.build_slot_down_confirm_markup("ultra-slot-04"),
-            tg_bot.build_accounts_markup(accts, "primary_pro"),
-            tg_bot.build_swap_slots_markup([*sample_slots, {"slot": max_slot, "tier": "Pro", "spec_short": "L4", "local_port": 18090, "state": "online"}]),
-            tg_bot.build_swap_profiles_markup(max_slot, {max_prof: {"name": "Max-Len-Profile"}}, current_profile_id=max_prof, multi_slot=True),
-        ]
+        with mock.patch.object(tg_bot, "KA_DIR", _fx_tmp2.name):
+            markups = [
+                tg_bot.build_panel_markup(prof),
+                tg_bot.build_launch_menu_markup(prof),
+                tg_bot.build_launch_race_menu_markup(list(cat.keys()), cat),
+                tg_bot.build_launch_acct_specs_markup("primary_pro", list(cat.keys()), cat),
+                tg_bot.build_launch_acct_specs_markup("secondary_ultra", list(cat.keys()), cat),
+                tg_bot.build_launch_deploy_choice_markup("primary_pro", "a100-hm"),
+                tg_bot.build_specs_markup(list(cat.keys()), cat, "l4"),
+                tg_bot.build_down_menu_markup(sample_slots),
+                tg_bot.build_slot_down_confirm_markup("ultra-slot-04"),
+                tg_bot.build_accounts_markup(accts, "primary_pro"),
+                tg_bot.build_swap_slots_markup([*sample_slots, {"slot": max_slot, "tier": "Pro", "spec_short": "L4", "local_port": 18090, "state": "online"}]),
+                tg_bot.build_swap_profiles_markup(max_slot, {max_prof: {"name": "Max-Len-Profile"}}, current_profile_id=max_prof, multi_slot=True),
+            ]
         for mk in markups:
             for row in mk["inline_keyboard"]:
                 for btn in row:
@@ -1290,12 +1291,15 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
                 prof = tg_bot.get_active_profile()[1]
                 all_hw = tg_bot.fetch_all_hw_stats(prof)
                 hw_html = tg_bot.build_hw_text(prof, all_hw)
-                self.assertIn("多槽位硬件占用（在线 2 张）", hw_html)
-                self.assertIn("[pro-slot-01] Pro · L4 · :18090", hw_html)
+                self.assertIn("多实例硬件占用（在线 2 个）", hw_html)
+                self.assertIn("Pro · L4", hw_html)
                 self.assertIn("NVIDIA L4", hw_html)
-                self.assertIn("[ultra-slot-02] Ultra · TPU-v6e1 · 纯保活", hw_html)
+                self.assertIn("Ultra · TPU-v6e1", hw_html)
                 self.assertIn("TPU 运行时", hw_html)
                 self.assertIn("44 核 · 1m 负载 0.42", hw_html)
+                self.assertNotIn(":18090", hw_html)
+                self.assertNotIn("pro-slot-01", hw_html)
+                self.assertNotIn("ultra-slot-02", hw_html)
 
                 pathlib.Path(tmpdir, "logs", "sniper_pro-slot-01.log").write_text("\n".join([
                     "[2026-12-10 21:00:01 CST] [pro-slot-01] attempt=1 create_runtime L4 failed (rc=1): Precondition",
@@ -1307,10 +1311,12 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
                     "[2026-12-10 21:00:11 CST] [ultra-slot-02] keepalive-only runtime ready (TPU-v6e1); skipping model deploy",
                 ]) + "\n", encoding="utf-8")
                 tl_html = tg_bot.build_timeline_text(prof)
-                self.assertIn("[pro-slot-01] ⏳ 抢卡尝试 2 次（暂缺卡）", tl_html)
-                self.assertIn("[pro-slot-01] ✅ 抢到显卡，接入保活", tl_html)
-                self.assertIn("[ultra-slot-02] 🏆 竞速胜出（secondary_ultra/Ultra）", tl_html)
-                self.assertIn("[ultra-slot-02] 🟢 纯保活实例就绪（TPU-v6e1）", tl_html)
+                self.assertIn("[Pro · L4] ⏳ 正在等待可用实例（已重试 2 次）", tl_html)
+                self.assertIn("[Pro · L4] ✅ 已分配实例，接入保活", tl_html)
+                self.assertIn("[Ultra · TPU-v6e1] 🏆 并发启动胜出（secondary_ultra/Ultra）", tl_html)
+                self.assertIn("[Ultra · TPU-v6e1] 🟢 仅保活实例就绪（TPU-v6e1）", tl_html)
+                self.assertNotIn("pro-slot-01", tl_html.split("<b>调试详情</b>")[0])
+                self.assertNotIn("ultra-slot-02", tl_html.split("<b>调试详情</b>")[0])
 
 
     def test_same_account_single_slot_down_protects_siblings_vs_execute_all_down(self) -> None:
@@ -1534,7 +1540,7 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
         ]
         hw_12 = tg_bot.build_hw_text({"name": "Hooked-Workload"}, {"ok": True, "slots": many_slots, "sampled_at": "23:55:00"})
         self.assertLessEqual(len(hw_12), tg_bot.MAX_MSG_LEN)
-        self.assertIn("个在线槽位已折叠</i>", hw_12)
+        self.assertIn("个在线实例已折叠</i>", hw_12)
         for tag in ("b", "code", "i"):
             self.assertEqual(hw_12.count(f"<{tag}>"), hw_12.count(f"</{tag}>"), f"unbalanced <{tag}>")
 
@@ -1669,7 +1675,7 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
                 prof = tg_bot.load_profiles_config()[1]["hooked-l4"]
                 msg, _, warns = tg_bot.execute_slot_down("ultra-slot-02", profile=prof)
                 self.assertEqual(warns, [])
-                self.assertIn("已关停槽位", msg)
+                self.assertIn("已停止实例", msg)
                 self.assertEqual(del_calls_1a, [])
                 self.assertTrue(os.path.isfile(os.path.join(tmpdir, "state", "ultra-slot-02", "create-inflight")))
 
@@ -1935,7 +1941,7 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
                 _, prof_2p, _ = tg_bot.get_active_profile()
                 mk_2p = tg_bot.build_launch_menu_markup(prof_2p)["inline_keyboard"]
                 texts_2p = [b["text"] for r in mk_2p for b in r]
-                self.assertTrue(any("各抢 1 张 TPU-v6e1" in t for t in texts_2p))
+                self.assertTrue(any("各启动 1 个 TPU-v6e1" in t for t in texts_2p))
                 self.assertTrue(any("Pro (pro_a)" in t for t in texts_2p) and any("Pro (pro_b)" in t for t in texts_2p))
                 race_2p = tg_bot.start_race_task("l4", profile=prof_2p)
                 self.assertEqual((race_2p["status"], race_2p["slots"]), ("ok", ["pro-slot-01", "pro-slot-02"]))
@@ -2005,7 +2011,7 @@ class MultiSlotAndRaceEngineTest(unittest.TestCase):
                 p_empty_txt = tg_bot.build_panel_text(prof_empty)
                 self.assertIn("尚未在 <code>profiles.json</code> 配置 Colab 账号", p_empty_txt)
                 self.assertIn("尚未在 <code>profiles.json</code> 配置 Colab 账号", tg_bot.build_launch_menu_text(prof_empty))
-                self.assertIn("Colab 多槽位控制台", tg_bot.handle_help(prof_empty))
+                self.assertIn("Colab 多实例控制台", tg_bot.handle_help(prof_empty))
                 d_msg, d_rt, _ = tg_bot.execute_all_down(profile=prof_empty)
                 self.assertEqual(d_rt, "无活跃实例")
                 self.assertIn("尚未在 <code>profiles.json</code> 配置 Colab 账号", d_msg)
@@ -3535,7 +3541,7 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             ea_obj = json.loads(pathlib.Path(ea_path).read_text(encoding="utf-8"))
             self.assertEqual(ea_obj["fails"], 3)
             alerts_txt = pathlib.Path(notify_log).read_text(encoding="utf-8")
-            self.assertIn("⚠️ Colab 保活心跳连续失败 [s-20x-slot-02]（账户: 20x，连续 3 次）", alerts_txt)
+            self.assertIn("⚠️ 实例连接异常（账号 20x，已连续失败 3 次）", alerts_txt)
 
             # Panel MUST display degraded heartbeat warning instead of false-green "保活正常"!
             with (
@@ -3562,7 +3568,7 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
             ka_log_after = pathlib.Path(tmpdir, "logs", "keepalive.log").read_text(encoding="utf-8")
             self.assertIn("gone-check: probe ok (false-empty recovered)", ka_log_after)
             alerts_after = pathlib.Path(notify_log).read_text(encoding="utf-8")
-            self.assertIn("✅ Colab 保活心跳已恢复 [s-20x-slot-02]（账户: 20x）", alerts_after)
+            self.assertIn("✅ 实例连接已恢复（账号 20x）", alerts_after)
             with (
                 mock.patch.object(tg_bot, "KA_DIR", tmpdir),
                 mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
@@ -4121,7 +4127,7 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                 ):
                     _, prof, _ = tg_bot.get_active_profile()
                     panel_mid = tg_bot.build_panel_text(prof)
-                    self.assertIn("🔄 热切 → SlowLLM · 预拉取中", panel_mid)
+                    self.assertIn("🔄 在线切换 → SlowLLM · 预拉取中", panel_mid)
                     _, _, warns = tg_bot.execute_slot_down("pro-slot-01", profile=prof)
                     self.assertEqual(warns, [])
                 proc.wait(timeout=5)
@@ -4536,7 +4542,7 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                 pathlib.Path(tmpdir, "bound", "pro-slot-02").write_text("runtimes/rt-sw-2\n", encoding="utf-8")
                 tg_bot.handle_text_action("/switch p-reason", "tok", "1")
                 self.assertEqual(m_popen.call_count, 2)
-                self.assertIn("2</b> 个在线槽位", m_send.call_args.args[2])
+                self.assertIn("2</b> 个在线实例", m_send.call_args.args[2])
                 tg_bot.handle_text_action("/switch pro-slot-02 p-reason", "tok", "1")
                 self.assertEqual(m_popen.call_count, 3)
                 _ = m_ans
@@ -5037,10 +5043,10 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
                         self.assertIn("R1-Distill", panel_drifted)
                         sw_txt, sw_mk, _ = tg_bot._build_swap_entry_card(prof)
                         self.assertIn("📌 默认路由", sw_txt)
-                        self.assertIn("🟢 当前在跑", sw_txt)
+                        self.assertIn("🟢 当前运行", sw_txt)
                         btn_labels = [b["text"] for r in sw_mk["inline_keyboard"] for b in r]
                         self.assertTrue(any("📌 默认路由" in x for x in btn_labels))
-                        self.assertTrue(any("🟢 当前在跑" in x for x in btn_labels))
+                        self.assertTrue(any("🟢 当前运行" in x for x in btn_labels))
 
                         # 3) Switching back to p-coder WITHOUT --force detects /running drift and executes real cutover!
                         orig_inv = hot_swap._invoke_hook_phase
@@ -6847,7 +6853,7 @@ def _run_v025_tg_bot_and_download_security_suite(tc: unittest.TestCase) -> None:
             )
             tc.assertEqual(tg_bot.discover_slot_states(active_p)[0]["state"], "deploy_failed")
             txt_df, mk_df = tg_bot.build_panel_card(active_p)
-            tc.assertIn("部署失败（保卡中）", txt_df)
+            tc.assertIn("部署失败（实例已保留）", txt_df)
             tc.assertNotIn("🟢", txt_df)
             tc.assertIn("rd_slot:pro-slot-01", [b["callback_data"] for r in mk_df["inline_keyboard"] for b in r])
 
@@ -6856,7 +6862,7 @@ def _run_v025_tg_bot_and_download_security_suite(tc: unittest.TestCase) -> None:
                 encoding="utf-8",
             )
             txt_td, _ = tg_bot.build_panel_card(active_p)
-            tc.assertIn("隧道失联（实例在线）", txt_td)
+            tc.assertIn("连接断开（实例在线）", txt_td)
             tc.assertNotIn("🟢", txt_td)
             with mock.patch.object(tg_bot, "cleanup_relay_port") as m_clean_port:
                 tg_bot._clean_unused_slot_port("pro-slot-02", 18090, active_p, tg_bot._safe_load_accounts(active_p))
@@ -6874,7 +6880,7 @@ def _run_v025_tg_bot_and_download_security_suite(tc: unittest.TestCase) -> None:
                 m_popen.return_value = fake_p
                 tg_bot.handle_text_action("/redeploy", "tok", "123")
                 tc.assertIn("--force", m_popen.call_args[0][0])
-                tc.assertTrue(any("原机重部署" in m for m in sent_msgs))
+                tc.assertTrue(any("重新部署服务" in m for m in sent_msgs))
                 m_popen.reset_mock()
                 tg_bot.handle_callback_action({"id": "cb1", "data": "rd_slot:pro-slot-01", "message": {"message_id": 7}}, "tok", "123")
                 tc.assertIn("--force", m_popen.call_args[0][0])
@@ -8375,8 +8381,8 @@ class PanelUxRefactorTest(unittest.TestCase):
         profile = {"id": "qwen4-l4", "short_name": "Qwen4", "gpu": "L4", "tier": "Pro"}
         snap = self._snap([], accounts={"acct_demo": {"tier": "Pro"}}, health_ok=False)
         text = tg_bot.render_panel_text(profile, snap, now_str="09:00")
-        self.assertIn("⚪ <b>当前未开机（不扣费）</b>", text)
-        self.assertIn("默认开机：Qwen4 · L4 · Pro", text)
+        self.assertIn("⚪ <b>当前无运行中的实例（不扣费）</b>", text)
+        self.assertIn("默认启动：Qwen4 · L4 · Pro", text)
 
         idle_markup = tg_bot.build_panel_markup(profile, slot_states=[])
         self.assertEqual(
@@ -8390,7 +8396,7 @@ class PanelUxRefactorTest(unittest.TestCase):
         )
         launch_btns = [b for r in prefs_markup["inline_keyboard"] for b in r if b["callback_data"] == "launch_menu"]
         self.assertTrue(launch_btns)
-        self.assertIn("竞速", launch_btns[0]["text"])
+        self.assertIn("组合", launch_btns[0]["text"])
         hwlogs_markup = tg_bot.build_hwlogs_markup([])
         back_btns = [b for r in hwlogs_markup["inline_keyboard"] for b in r if b["callback_data"] == "refresh"]
         self.assertTrue(back_btns)
@@ -8422,7 +8428,7 @@ class PanelUxRefactorTest(unittest.TestCase):
         )
         self.assertIn("• 🟢 Qwen4（Pro · <b>L4</b>）", mixed)
         self.assertIn("• ⏳ 启动中 · Qwen4（Pro · <b>L4</b>）", mixed)
-        self.assertIn("• ⚠️ 异常 · Qwen4（Pro · <b>L4</b>） — 隧道失联（实例在线）", mixed)
+        self.assertIn("• ⚠️ 异常 · Qwen4（Pro · <b>L4</b>） — 连接断开（实例在线）", mixed)
 
     def test_readonly_callbacks_cover_hwlogs_and_prefs(self) -> None:
         # hwlogs / prefs 属只读查询，不得与写操作争抢全局 cmd_lock。
@@ -8433,14 +8439,14 @@ class PanelUxRefactorTest(unittest.TestCase):
         base = {"slot": "demo-slot-01", "tier": "Pro", "spec_short": "L4", "local_port": 18090, "state": "online", "exec_alert": None}
         swap_slot = dict(
             base, running_short="Qwen4",
-            switch_state={"to_profile": "qwen4-l4-m2", "to_name": "Qwen4-M2", "phase": "cutover", "phase_label": "切流中"},
+            switch_state={"to_profile": "qwen4-l4-m2", "to_name": "Qwen4-M2", "phase": "cutover", "phase_label": "切换服务中"},
         )
         text = tg_bot.render_panel_text(
             {"short_name": "Qwen4"},
             self._snap([swap_slot], accounts={"acct_demo": {"tier": "Pro"}}),
             now_str="13:00",
         )
-        self.assertIn("[🔄 热切 → Qwen4-M2 · 切流中]", text)
+        self.assertIn("[🔄 在线切换 → Qwen4-M2 · 切换服务中]", text)
 
         alert_slot = dict(base, running_short="Qwen4", exec_alert={"fails": 3, "last_error": "heartbeat failed"})
         text2 = tg_bot.render_panel_text(
@@ -8633,13 +8639,13 @@ class PanelUxRefactorTest(unittest.TestCase):
                 m_h.assert_not_called()
                 self.assertFalse(snap["health_ok"])
                 txt, mk = tg_bot.build_panel_card(prof)
-                self.assertIn("⚪ <b>当前未开机（不扣费）</b>", txt)
-                self.assertIn("默认开机：", txt)
+                self.assertIn("⚪ <b>当前无运行中的实例（不扣费）</b>", txt)
+                self.assertIn("默认启动：", txt)
                 self.assertIn("（空闲）", txt)
                 self.assertNotIn("2.15", txt)
                 self.assertNotIn("🟢 <b>运行中", txt)
                 self.assertEqual([b["callback_data"] for r in mk["inline_keyboard"] for b in r], ["up", "prefs", "refresh", "hwlogs"])
-                self.assertIn("⚪ <b>当前未开机（不扣费）</b>", tg_bot.render_panel_text(prof, self._snap([], health_ok=True), now_str="14:00"))
+                self.assertIn("⚪ <b>当前无运行中的实例（不扣费）</b>", tg_bot.render_panel_text(prof, self._snap([], health_ok=True), now_str="14:00"))
 
                 # Canonical runtime ID matching + sniping pending slot deduction
                 sn_pref = self._snap(
@@ -8665,7 +8671,7 @@ class PanelUxRefactorTest(unittest.TestCase):
                 }), encoding="utf-8")
                 _, corp_prof, _ = tg_bot.get_active_profile()
                 idle_corp_txt, _ = tg_bot.build_panel_card(corp_prof)
-                self.assertIn("默认开机：Qwen4 · L4 · 账号", idle_corp_txt)
+                self.assertIn("默认启动：Qwen4 · L4 · 账号", idle_corp_txt)
                 self.assertNotIn("acct_corp_secret", idle_corp_txt)
                 corp_online = tg_bot.render_panel_text(
                     corp_prof,
@@ -8679,7 +8685,7 @@ class PanelUxRefactorTest(unittest.TestCase):
                 m_rts.return_value = (True, [{"name": "runtimes/r-leak777", "accelerator": "L4"}], "")
                 tg_bot.invalidate_read_cache()
                 u_txt, u_mk = tg_bot.build_panel_card(corp_prof)
-                self.assertIn("🟠 <b>发现未纳管实例（1 台计费中）</b>", u_txt)
+                self.assertIn("🟠 <b>发现未纳管实例（1 个计费中）</b>", u_txt)
                 self.assertIn("未纳管实例（账号 · <b>L4</b>）", u_txt)
                 for secret_id in ("r-leak777", "acct_corp_secret"):
                     self.assertNotIn(secret_id, u_txt)
@@ -11677,14 +11683,14 @@ class KeepaliveOnlySlotProfileTest(unittest.TestCase):
         text = tg_bot.render_panel_text(
             profile, self._snap([ka_sniping], accounts={"acct_x": {"tier": "Pro"}}), now_str="12:00"
         )
-        self.assertIn("纯保活", text)
+        self.assertIn("仅保活", text)
         self.assertNotIn("ModelA", text)
 
         ka_online = dict(ka_sniping, state="online", runtime="runtimes/r-demo0001")
         text = tg_bot.render_panel_text(
             profile, self._snap([ka_online], accounts={"acct_x": {"tier": "Pro"}}), now_str="12:00"
         )
-        self.assertIn("纯保活", text)
+        self.assertIn("仅保活", text)
         self.assertNotIn("ModelA", text)
 
         deploy_online = {
@@ -11698,7 +11704,7 @@ class KeepaliveOnlySlotProfileTest(unittest.TestCase):
             self._snap([ka_online, deploy_online], accounts={"acct_x": {"tier": "Pro"}}),
             now_str="12:00",
         )
-        self.assertIn("• 🟢 纯保活（Pro · <b>L4</b>）", mixed)
+        self.assertIn("• 🟢 仅保活（Pro · <b>L4</b>）", mixed)
         self.assertIn("• 🟢 ModelA（Pro · <b>L4</b>）", mixed)
 
         redeploy = tg_bot.build_redeploy_slots_text([
@@ -11708,7 +11714,7 @@ class KeepaliveOnlySlotProfileTest(unittest.TestCase):
                 "display_badge": "ModelA", "profile_short": "ModelA",
             },
         ])
-        self.assertIn("纯保活", redeploy)
+        self.assertIn("仅保活", redeploy)
         self.assertNotIn("ModelA", redeploy)
 
     def test_swap_profile_status_header_keepalive_only_shows_pure_keepalive(self) -> None:
@@ -11717,11 +11723,11 @@ class KeepaliveOnlySlotProfileTest(unittest.TestCase):
             "profile_short": "", "running_profile_id": "", "running_short": "",
         }
         result = tg_bot._format_swap_profile_status_header(sinfo)
-        self.assertEqual(result, "当前负载：<b>纯保活</b>\n")
+        self.assertEqual(result, "当前负载：<b>仅保活</b>\n")
         self.assertNotIn("keepalive-only", result)
         swap_sinfo = dict(sinfo, is_llama_swap=True, running_profile_id="model-a", running_short="ModelA")
         result_swap = tg_bot._format_swap_profile_status_header(swap_sinfo)
-        self.assertEqual(result_swap, "当前负载：<b>纯保活</b>\n")
+        self.assertEqual(result_swap, "当前负载：<b>仅保活</b>\n")
         self.assertNotIn("keepalive-only", result_swap)
 
     def test_resolve_redeploy_profile_id_keepalive_only_returns_empty(self) -> None:
@@ -11816,7 +11822,7 @@ class ProfileSpecSyncTest(unittest.TestCase):
             self.assertEqual((prof["id"], prof["spec_id"], prof["supports_deploy"]), ("model-g4", "l4", False))
             with mock.patch.object(tg_bot, "launch_slot_task", side_effect=AssertionError("must not launch")):
                 msg, toast = tg_bot.start_sniper_for_profile(prof, "", "")
-            self.assertIn("已拦截开机", msg)
+            self.assertIn("已拦截启动", msg)
             self.assertIn("/spec g4", msg)
             self.assertIn("已拦截", toast)
             mm = tg_bot.check_profile_spec_mismatch(prof, "l4")
@@ -11867,7 +11873,7 @@ class PrepullFileAndSnipeSpillTest(unittest.TestCase):
 
 
 class DownConfirmDynamicSlotTest(unittest.TestCase):
-    """确认关机页按真实活跃槽位渲染；0 槽位走无开卡文案与全账号兜底清场按钮。"""
+    """确认停止页按真实活跃实例渲染；0 实例走无实例文案与清理全账号残留实例按钮。"""
 
     _DEFAULT_PROFILE = {
         "id": "glimmer15-g4-max", "short_name": "Glimmer15-G4-Max", "gpu": "G4",
@@ -11889,11 +11895,14 @@ class DownConfirmDynamicSlotTest(unittest.TestCase):
         ]
         text = tg_bot.build_down_confirm_text(self._DEFAULT_PROFILE, slots)
         for expected in (
-            "活跃 2 个槽位", "pro-slot-01", "Pro", "L4", "Qwen4", "端口 :18090", "online",
-            "ultra-slot-04", "Ultra", "A100-80G", "Qwen4 Abliterated", "纯保活", "sniping",
-            "立即停止扣费（CU）", "当前在线推理连接将断开",
+            "活跃 2 个实例", "Pro · L4", "模型 Qwen4", "运行中",
+            "Ultra · A100-80G", "模型 仅保活", "启动中",
+            "立即停止计费（CU）", "当前在线服务连接将断开",
         ):
             self.assertIn(expected, text)
+        # 方案 B：日常确认页不得泄露端口、内部 slot 代号与裸英文状态枚举
+        for banned in ("pro-slot-01", "ultra-slot-04", "18090", "online", "sniping"):
+            self.assertNotIn(banned, text)
         self.assertNotIn("Glimmer15", text)
         self.assertNotIn("G4", text)
         markup = tg_bot.build_down_confirm_markup(slots)
@@ -11901,19 +11910,210 @@ class DownConfirmDynamicSlotTest(unittest.TestCase):
             [b["callback_data"] for row in markup["inline_keyboard"] for b in row],
             ["down_confirm", "refresh"],
         )
-        self.assertIn("确认关机并释放显卡", markup["inline_keyboard"][0][0]["text"])
+        self.assertIn("确认停止全部实例", markup["inline_keyboard"][0][0]["text"])
 
     def test_zero_slot_confirm_text_has_no_model_and_fallback_markup(self) -> None:
         text = tg_bot.build_down_confirm_text(self._DEFAULT_PROFILE, [])
-        self.assertIn("当前无开卡/无活跃槽位", text)
-        self.assertIn("全账号兜底清场", text)
+        self.assertIn("当前无活跃实例", text)
+        self.assertIn("清理全账号残留实例", text)
         for banned in ("Glimmer15", "G4", "Ultra", "L4", "18090", "pro-slot-01"):
             self.assertNotIn(banned, text)
         markup = tg_bot.build_down_confirm_markup([])
         btn = markup["inline_keyboard"][0][0]
         self.assertEqual(btn["callback_data"], "down_confirm")
-        self.assertIn("兜底清场", btn["text"])
+        self.assertIn("清理全账号残留实例", btn["text"])
         self.assertEqual(markup["inline_keyboard"][0][1], {"text": "↩️ 取消", "callback_data": "refresh"})
+
+
+class ProductCopySlotDisplayTest(unittest.TestCase):
+    """方案 B 展示规范：隐藏端口与内部 slot 代号；同账号单实例无序号，多实例并发带 #1/#2。"""
+
+    @staticmethod
+    def _slot(slot: str, acct: str, tier: str, spec: str, **kw: object) -> dict:
+        base: dict = {
+            "slot": slot, "account": acct, "tier": tier, "spec_short": spec, "state": "online",
+            "local_port": 18090, "deploy_mode": "deploy",
+            "display_badge": "Qwen4", "profile_short": "Qwen4",
+        }
+        base.update(kw)
+        return base
+
+    def test_slot_display_map_and_user_surfaces_never_leak_ports_or_slot_codes(self) -> None:
+        single = [self._slot("pro-slot-01", "primary_pro", "Pro", "L4")]
+        multi = [
+            self._slot("ultra-slot-01", "secondary_ultra", "Ultra", "G4", display_badge="Glimmer15-G4-Max"),
+            self._slot(
+                "ultra-slot-02", "secondary_ultra", "Ultra", "L4", state="sniping", local_port=18091,
+                deploy_mode="keepalive_only", profile_id="keepalive-only", display_badge="", profile_short="",
+            ),
+        ]
+        hw_stats = {
+            "ok": True, "sampled_at": "12:00:00",
+            "slots": [dict(s, stats={"ok": True, "gpu": [], "mem": {}, "disk": {}, "cpu": {}}) for s in multi],
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _write_two_account_fixture(os.path.join(tmpdir, "profiles.json"))
+            for sub in ("want", "bound", "dead", "logs", "state/tasks"):
+                os.makedirs(os.path.join(tmpdir, sub), exist_ok=True)
+            with mock.patch.object(tg_bot, "KA_DIR", tmpdir):
+                self.assertEqual(tg_bot._build_slot_display_map(single), {"pro-slot-01": "Pro · L4"})
+                self.assertEqual(
+                    tg_bot._build_slot_display_map(multi),
+                    {"ultra-slot-01": "Ultra #1 · G4", "ultra-slot-02": "Ultra #2 · L4"},
+                )
+                slot_confirm_markup = tg_bot.build_slot_down_confirm_markup("ultra-slot-01", multi)
+                surfaces = {
+                    "hw": tg_bot.build_hw_text({"name": "Glimmer15-G4-Max"}, hw_stats),
+                    "down_menu": tg_bot.build_down_menu_text(multi),
+                    "down_confirm": tg_bot.build_down_confirm_text(
+                        {"id": "glimmer15-g4-max", "short_name": "Glimmer15-G4-Max", "gpu": "G4"}, multi
+                    ),
+                    "swap": tg_bot.build_swap_slots_text(multi),
+                    "redeploy": tg_bot.build_redeploy_slots_text(multi),
+                    "slot_down_confirm": tg_bot.build_slot_down_confirm_text("ultra-slot-01", multi[0], multi),
+                    "slot_down_confirm_markup": slot_confirm_markup["inline_keyboard"][0][0]["text"],
+                }
+                for name, txt in surfaces.items():
+                    for banned in (":18090", ":18091", "18090", "18091", "ultra-slot-01", "ultra-slot-02", "pro-slot-01"):
+                        self.assertNotIn(banned, txt, f"{name} leaked {banned}")
+                    # 菜单与单实例确认页共用同一套 slot_states 口径，编号必须一致
+                    self.assertIn("Ultra #1 · G4", txt, name)
+                self.assertIn("Ultra #2 · L4", surfaces["down_menu"])
+                self.assertIn("Ultra #2 · L4", surfaces["down_confirm"])
+                self.assertIn("仅保活", surfaces["down_confirm"])
+                self.assertIn("仅保活", surfaces["hw"])
+                # 已移除账号的历史 slot 不得被错归到当前默认账号 tier
+                gone = [self._slot("gone-slot-01", "removed_acct", "Pro", "L4")]
+                self.assertEqual(tg_bot._build_slot_display_map(gone), {"gone-slot-01": "未识别实例 · L4"})
+
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "_get_listening_ports", return_value=set()),
+                mock.patch.object(tg_bot, "run_cmd", return_value=(0, "")),
+            ):
+                prof = tg_bot.get_active_profile()[1]
+                r1 = tg_bot.launch_slot_task("primary_pro", "g4", "deploy", profile=prof)
+                self.assertTrue(r1["ok"], r1)
+                self.assertIn("正在启动实例", r1["msg"])
+                self.assertIn("Pro · G4", r1["msg"])
+                self.assertIn("正在启动 G4", r1["toast"])
+                r2 = tg_bot.launch_slot_task("primary_pro", "l4", "keepalive_only", profile=prof)
+                self.assertTrue(r2["ok"], r2)
+                self.assertIn("Pro #2 · L4", r2["msg"])
+                self.assertIn("仅保活", r2["msg"])
+                self.assertIn("仅保活", r2["toast"])
+                for res in (r1, r2):
+                    for banned in (":18090", ":18091", "pro-slot-01", "pro-slot-02"):
+                        self.assertNotIn(banned, res["msg"])
+                        self.assertNotIn(banned, res["toast"])
+
+    def test_redeploy_matches_healthy_slot_and_keeps_degraded_numbering(self) -> None:
+        healthy = self._slot(
+            "pro-slot-01", "primary_pro", "Pro", "L4", state="online",
+            runtime="runtimes/rt-ok-1", profile_id="hooked-l4",
+        )
+        degraded = self._slot(
+            "pro-slot-02", "primary_pro", "Pro", "L4", state="deploy_failed", local_port=18091,
+            runtime="runtimes/rt-deg-2", profile_id="hooked-l4",
+        )
+        bound = [healthy, degraded]
+        with tempfile.TemporaryDirectory() as tmpdir:
+            _write_two_account_fixture(os.path.join(tmpdir, "profiles.json"))
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "get_swappable_bound_slots", return_value=bound),
+                mock.patch.object(
+                    tg_bot, "dispatch_slot_hot_swap", return_value={"ok": True, "msg": "", "toast": ""}
+                ) as m_swap,
+                mock.patch.object(tg_bot, "send_message") as m_send,
+            ):
+                prof = tg_bot.get_active_profile()[1]
+                tg_bot._handle_redeploy_command("pro-slot-01", prof, "tok", "123")
+                m_swap.assert_called_once_with(
+                    "pro-slot-01", "hooked-l4", profile=prof, token="tok", chat_id="123", force=True
+                )
+                msg = str(m_send.call_args[0][2])
+                self.assertIn("Pro #1 · L4", msg)
+                self.assertNotIn("当前不在线或未绑定实例", msg)
+
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmpdir),
+                mock.patch.object(tg_bot, "get_swappable_bound_slots", return_value=bound),
+                mock.patch.object(tg_bot, "answer_callback_query"),
+                mock.patch.object(tg_bot, "_edit_or_send") as m_edit,
+            ):
+                tg_bot._handle_redeploy_callback("rd_menu", 11, "cb1", "tok", "123")
+                menu_txt = str(m_edit.call_args[0][3])
+                menu_mk = m_edit.call_args[0][4]
+                self.assertIn("Pro #2 · L4", menu_txt)
+                self.assertNotIn("Pro · L4", menu_txt)
+                self.assertEqual(
+                    [b["callback_data"] for r in menu_mk["inline_keyboard"] for b in r],
+                    ["rd_slot:pro-slot-02", "refresh"],
+                )
+                self.assertIn("Pro #2 · L4", menu_mk["inline_keyboard"][0][0]["text"])
+
+    def test_service_state_labels_cover_unknown_and_masked(self) -> None:
+        self.assertEqual(tg_bot._service_state_label_zh("unknown"), "状态未知")
+        self.assertEqual(tg_bot._service_state_label_zh("masked"), "已禁用")
+        self.assertEqual(tg_bot._service_state_label_zh(""), "状态未知")
+        # 未知注入字符仍原样返回，由调用方做 HTML 转义
+        self.assertEqual(tg_bot._service_state_label_zh("<b>x</b>"), "<b>x</b>")
+
+    def test_bottom_keyboard_labels_match_handler_and_poller(self) -> None:
+        labels = [btn["text"] for row in tg_bot.BOTTOM_KEYBOARD["keyboard"] for btn in row]
+        self.assertEqual(labels, ["🎛️ 控制台", "🔄 查状态", "🚀 启动实例", "🛑 停止实例"])
+
+        sent: list[str] = []
+        with (
+            mock.patch.object(tg_bot, "send_panel_card", side_effect=lambda *a, **k: sent.append("panel")),
+            mock.patch.object(tg_bot, "send_message", side_effect=lambda *a, **k: sent.append(str(a[2]))),
+            mock.patch.object(tg_bot, "_send_up_result", side_effect=lambda *a, **k: sent.append("up")),
+            mock.patch.object(tg_bot, "discover_slot_states", return_value=[]),
+        ):
+            for lbl in labels:
+                self.assertTrue(tg_bot._handle_bottom_keyboard_button(lbl, {"id": "p"}, "tok", "1"), lbl)
+        self.assertEqual(sent[0], "panel")
+        self.assertIn("up", sent)
+        self.assertIn("停止实例管理", sent[-1])
+        self.assertFalse(tg_bot._handle_bottom_keyboard_button("🚀 一键开机", {"id": "p"}, "tok", "1"))
+        self.assertFalse(tg_bot._handle_bottom_keyboard_button("🛑 一键关机", {"id": "p"}, "tok", "1"))
+
+        started: list[tuple[object, tuple]] = []
+
+        class _FakeThread:
+            def __init__(self, target=None, args=(), **_kw):
+                started.append((target, tuple(args)))
+
+            def start(self) -> None:
+                return None
+
+        class _FakeLock:
+            def acquire(self, blocking: bool = False) -> bool:
+                return True
+
+            def release(self) -> None:
+                return None
+
+        def _dispatch(text: str) -> list[tuple[object, tuple]]:
+            started.clear()
+            tg_bot._dispatch_polled_update(
+                {"message": {"chat": {"id": "1"}, "from": {"id": "1"}, "text": text}},
+                _FakeLock(), "cb_worker", "text_worker", "tok", "1",
+            )
+            return list(started)
+
+        with (
+            mock.patch.object(tg_bot.threading, "Thread", _FakeThread),
+            mock.patch.object(tg_bot, "_READONLY_WORKER_SEM", _FakeLock()),
+        ):
+            for lbl in labels:
+                self.assertTrue(_dispatch(lbl), f"poller dropped bottom keyboard label {lbl}")
+            self.assertIn(("text_worker", ("🛑 停止实例", True)), _dispatch("🛑 停止实例"))
+            self.assertEqual(_dispatch("🚀 一键开机"), [])
+            self.assertEqual(_dispatch("🛑 一键关机"), [])
 
 
 class IdleRuntimeGuardTest(unittest.TestCase):

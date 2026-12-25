@@ -291,8 +291,8 @@ STAGE_LABELS = {
     "starting": "正在初始化部署环境",
     "prepull": "正在后台预拉取新模型",
     "prepull_ok": "模型预拉取完成",
-    "cutover": "正在原机无缝切流",
-    "rollback": "切流异常，正在自动回滚",
+    "cutover": "正在在线切换模型服务",
+    "rollback": "切换服务异常，正在自动回滚",
     "download_llama": "正在准备推理引擎",
     "download_model": "正在下载模型",
     "start_llama_server": "正在启动推理服务",
@@ -302,17 +302,17 @@ STAGE_LABELS = {
 }
 TIMELINE_STAGE_MAP = {
     "prepull": "⬇️ 后台预拉取模型权重",
-    "cutover": "🔄 原机无缝切流换模",
+    "cutover": "🔄 在线切换模型",
     "rollback": "↩️ 自动回滚恢复原模型",
     "download_llama": "📦 准备推理引擎",
     "download_model": "⬇️ 校验 / 下载模型权重",
     "start_llama_server": "⚙️ 启动模型加载显存",
     "wait_health": "⚙️ 启动模型加载显存",
-    "ready": "🚀 服务就绪（已通）",
+    "ready": "🚀 服务已就绪",
 }
 SWAP_PHASE_LABELS = {
     "prepull": "预拉取中",
-    "cutover": "切流中",
+    "cutover": "切换服务中",
     "rollback": "回滚中",
 }
 ERROR_SUMMARY_RULES = (
@@ -328,17 +328,19 @@ ERROR_SUMMARY_RULES = (
     ("deployment script failed", "部署脚本执行失败"),
 )
 
+SLOT_ID_HINT = "实例标识可在「📊 硬件与日志 → 技术详情」查看"
+
 BOT_COMMANDS = [
-    {"command": "panel", "description": "发送多槽位 Inline 控制面板卡片"},
-    {"command": "up", "description": "使用默认账号与默认卡型新增开抢 1 张卡"},
-    {"command": "race", "description": "多号竞速同抢 1 张交集卡（谁先抢到用谁）"},
-    {"command": "down", "description": "关机停费（/down 全停 或 /down <slot> 单槽关停）"},
-    {"command": "status", "description": "查看全部槽位运行状态与 CU 余额"},
-    {"command": "hw", "description": "并发查看全部在线槽位硬件占用"},
-    {"command": "logs", "description": "查看多槽位归并运行记录与时间线"},
-    {"command": "spec", "description": "查看或切换默认目标硬件卡型"},
-    {"command": "switch", "description": "不退卡原机热切在线槽位模型"},
-    {"command": "redeploy", "description": "不退卡原机重部署或自愈隧道"},
+    {"command": "panel", "description": "发送多实例控制面板卡片"},
+    {"command": "up", "description": "使用默认账号与默认卡型启动 1 个实例"},
+    {"command": "race", "description": "多账号并发启动同一规格实例（首个成功者保留）"},
+    {"command": "down", "description": "停止实例（/down 停止全部，或 /down <实例标识> 停止单个）"},
+    {"command": "status", "description": "查看全部实例运行状态与 CU 余额"},
+    {"command": "hw", "description": "并发查看全部在线实例硬件占用"},
+    {"command": "logs", "description": "查看多实例归并运行记录与时间线"},
+    {"command": "spec", "description": "查看或切换默认目标硬件规格"},
+    {"command": "switch", "description": "在线切换模型（保留实例）"},
+    {"command": "redeploy", "description": "重新部署服务或恢复连接"},
     {"command": "account", "description": "查看或切换默认 Colab 账号"},
     {"command": "help", "description": "查看指令说明"},
 ]
@@ -346,7 +348,7 @@ BOT_COMMANDS = [
 BOTTOM_KEYBOARD = {
     "keyboard": [
         [{"text": "🎛️ 控制台"}, {"text": "🔄 查状态"}],
-        [{"text": "🚀 一键开机"}, {"text": "🛑 一键关机"}],
+        [{"text": "🚀 启动实例"}, {"text": "🛑 停止实例"}],
     ],
     "resize_keyboard": True,
     "is_persistent": True,
@@ -1114,7 +1116,7 @@ def _sync_spec_for_profile(
     cands = profile_spec_candidates(raw_profile, acct, acct_cfg, catalog)
     comp_lbl = "/".join(_spec_short(catalog, sid) for sid in comp)
     if not cands:
-        return f"⚠️ 当前账号无权使用该模型支持的卡型（{comp_lbl}），一键开机将被拦截，请先切换账号"
+        return f"⚠️ 当前账号无权使用该模型支持的卡型（{comp_lbl}），启动实例将被拦截，请先切换账号"
     try:
         set_active_spec(cands[0], profiles_path=profiles_path)
     except KeyError:
@@ -1139,16 +1141,16 @@ def check_profile_spec_mismatch(profile: dict | None, spec_id: str) -> dict[str,
     cur = _spec_short(catalog, sid)
     comp_lbl = "/".join(_spec_short(catalog, s) for s in comp)
     msg = (
-        f"⛔ 已拦截开机：模型 <b>{esc(name)}</b> 仅支持 <b>{esc(comp_lbl)}</b>，"
-        f"当前默认卡型为 <b>{esc(cur)}</b>，继续开机只会纯保活、不会部署模型。"
+        f"⛔ 已拦截启动：模型 <b>{esc(name)}</b> 仅支持 <b>{esc(comp_lbl)}</b>，"
+        f"当前默认卡型为 <b>{esc(cur)}</b>，继续启动只会仅保活、不会部署模型。"
     )
     markup = None
     if cands:
-        msg += "\n请先切换默认卡型后再点一键开机（或发送 " + " / ".join(f"<code>/spec {esc(s)}</code>" for s in cands) + "）。"
+        msg += "\n请先切换默认卡型后再启动实例（或发送 " + " / ".join(f"<code>/spec {esc(s)}</code>" for s in cands) + "）。"
         markup = {"inline_keyboard": [[{"text": f"🎛 切换默认卡型为 {_spec_short(catalog, s)}", "callback_data": f"spec:{s}"}] for s in cands]}
     else:
         msg += "\n当前账号无权使用这些卡型，请先切换到有权限的账号。"
-    return {"ok": False, "msg": msg, "toast": f"⛔ {name} 不支持 {cur}，已拦截开机", "markup": markup}
+    return {"ok": False, "msg": msg, "toast": f"⛔ {name} 不支持 {cur}，已拦截启动", "markup": markup}
 
 
 def _profile_launch_spec(profile: dict) -> str:
@@ -2048,6 +2050,226 @@ def _account_display_label(aid: str, all_accts: dict[str, dict]) -> str:
     return f"{tier} ({aid})" if (same_cnt > 1 and tier != aid) else tier
 
 
+SLOT_STATE_LABELS_ZH = {
+    "online": "运行中",
+    "sniping": "启动中",
+    "deploying": "部署中",
+    "deploy_failed": "部署失败",
+    "tunnel_down": "连接断开",
+    "dead": "已失效",
+    "stopped": "已停止",
+    "quota_capped": "并发已达上限",
+    "entitlement_error": "无该规格权限",
+}
+
+
+def _slot_state_label_zh(state: object) -> str:
+    """把内部状态枚举映射为面向用户的规范中文状态，避免日常文案吐出英文枚举。"""
+    raw = str(state or "").strip()
+    if not raw:
+        return "状态未知"
+    return SLOT_STATE_LABELS_ZH.get(raw, raw)
+
+
+SERVICE_STATE_LABELS_ZH = {
+    "active": "运行中",
+    "activating": "启动中",
+    "reloading": "重新加载中",
+    "deactivating": "停止中",
+    "inactive": "已停止",
+    "failed": "异常",
+    "not-found": "未安装",
+    "none": "未安装",
+    "unknown": "状态未知",
+    "masked": "已禁用",
+    "masked-runtime": "已禁用",
+    "maintenance": "维护中",
+    "refreshing": "重载中",
+    "bad": "配置异常",
+}
+
+
+def _service_state_label_zh(state: object) -> str:
+    """后台服务状态的中文展示（未知取值原样返回，由调用方做 HTML 转义）。"""
+    raw = str(state or "").strip()
+    if not raw:
+        return "状态未知"
+    return SERVICE_STATE_LABELS_ZH.get(raw, raw)
+
+
+UNKNOWN_SLOT_LABEL = "未识别实例"
+
+
+def _slot_account_for_display(slot: str, all_accts: dict[str, dict] | None = None) -> str:
+    """展示层账号归属：仅当当前账号配置确实拥有该 slot 时返回账号 ID，否则返回空串。
+
+    与 account_of_slot 的差别是绝不回落到「当前默认账号」，避免已移除账号的历史 slot
+    被错归到默认账号 tier。
+    """
+    s = str(slot or "").strip()
+    if not s:
+        return ""
+    accts = all_accts if all_accts is not None else _safe_load_accounts()
+    td = read_slot_task(s)
+    ta = str(td.get("account") or "").strip()
+    sa = ""
+    ap = f"{KA_DIR}/state/{s}/account"
+    if os.path.isfile(ap):
+        try:
+            sa = _read_text_file(ap).strip()
+        except OSError:
+            sa = ""
+    if accts:
+        if ta and ta in accts:
+            return ta
+        if sa and sa in accts:
+            return sa
+    else:
+        for cand in (ta, sa):
+            if cand and SAFE_ID_RE.match(cand):
+                return cand
+    ns = normalize_slot_id(s)
+    for aid, cfg in accts.items():
+        c_slot = str(cfg.get("slot") or "").strip()
+        r_slot = str(cfg.get("raw_slot") or "").strip()
+        if s == c_slot or (r_slot and s == r_slot) or (ns and ns == c_slot):
+            return aid
+    pref_pairs: list[tuple[str, str]] = []
+    for aid, cfg in accts.items():
+        c_pref = str(cfg.get("slot_prefix") or "").strip()
+        r_pref = str(cfg.get("raw_slot_prefix") or "").strip()
+        if c_pref:
+            pref_pairs.append((c_pref, aid))
+        if r_pref and r_pref != c_pref:
+            pref_pairs.append((r_pref, aid))
+    for pref, aid in sorted(pref_pairs, key=lambda x: len(x[0]), reverse=True):
+        if s.startswith(pref + "-") or (ns and ns.startswith(pref + "-")):
+            return aid
+    return ""
+
+
+def _slot_display_base(acct: str, accts: dict[str, dict], fallback_tier: str = "") -> str:
+    """展示名基座：已知账号用账号展示名；无账号配置时退回记录 tier；匹配不到用中性标签。"""
+    if acct and acct in accts:
+        return _account_display_label(acct, accts)
+    if not accts:
+        return str(fallback_tier or "").strip() or acct or UNKNOWN_SLOT_LABEL
+    return UNKNOWN_SLOT_LABEL
+
+
+def _slot_display_group_key(s: dict, all_accts: dict[str, dict] | None) -> str:
+    accts = all_accts if all_accts is not None else _safe_load_accounts()
+    acct = str(s.get("account") or "").strip()
+    if acct and (not accts or acct in accts):
+        return acct
+    resolved = _slot_account_for_display(str(s.get("slot") or ""), accts)
+    if resolved:
+        return resolved
+    return acct
+
+
+def _build_slot_display_map(
+    slots: list[dict], all_accts: dict[str, dict] | None = None, profile: dict | None = None
+) -> dict[str, str]:
+    """按账号分组生成用户侧实例展示名，隐藏内部 slot 代号与端口。
+
+    单账号仅有 1 个活跃实例时不带序号（Ultra · G4）；
+    同账号有 2 个及以上活跃实例时按顺序附加 #1、#2（Ultra #1 · G4）。
+    """
+    accts = all_accts if all_accts is not None else _safe_load_accounts(profile)
+    grouped: dict[str, list[dict]] = {}
+    for s in slots or []:
+        if not isinstance(s, dict):
+            continue
+        grouped.setdefault(_slot_display_group_key(s, accts), []).append(s)
+    out: dict[str, str] = {}
+    for acct, items in grouped.items():
+        base = _slot_display_base(acct, accts, str(items[0].get("tier") or ""))
+        multi = len(items) > 1
+        for idx, s in enumerate(items, start=1):
+            slot = str(s.get("slot") or "").strip()
+            if not slot:
+                continue
+            spec = str(s.get("spec_short") or s.get("spec_label") or "").strip() or "实例"
+            out[slot] = f"{base} #{idx} · {spec}" if multi else f"{base} · {spec}"
+    return out
+
+
+def _slot_has_local_activity(slot: str) -> bool:
+    """仅看本地状态文件判定实例是否处于活跃（不调用 systemctl，供展示层使用）。"""
+    s = str(slot or "").strip()
+    if not s or not SAFE_ID_RE.match(s):
+        return False
+    if os.path.isfile(f"{KA_DIR}/want/{s}") or os.path.isfile(f"{KA_DIR}/state/{s}/stop-pending"):
+        return True
+    if _has_fresh_create_inflight(s):
+        return True
+    return _has_fresh_pending_task(s)
+
+
+def _account_active_slot_names(acct: str, all_accts: dict[str, dict] | None = None) -> list[str]:
+    accts = all_accts if all_accts is not None else _safe_load_accounts()
+    if not acct:
+        return []
+    cfg = accts.get(acct) or {}
+    out: list[str] = []
+    for cand in account_slot_candidates(acct, cfg):
+        if _slot_has_local_activity(cand):
+            out.append(cand)
+    for name in sorted(_iter_disk_slot_names()):
+        if name in out:
+            continue
+        if _slot_has_local_activity(name) and _slot_account_for_display(name, accts) == acct:
+            out.append(name)
+    return out
+
+
+def _format_slot_user_label(
+    slot: str,
+    tier: str = "",
+    spec_short: str = "",
+    slots: list[dict] | None = None,
+    all_accts: dict[str, dict] | None = None,
+    profile: dict | None = None,
+) -> str:
+    """单个实例的用户侧展示名（不含端口与内部 slot 代号）。
+
+    slots 传入时与 _build_slot_display_map 完全同一口径；未传入时按同账号活跃展示槽位
+    计数对齐同一判定，账号无法匹配时使用中性标签而非默认账号 tier。
+    """
+    s = str(slot or "").strip()
+    accts = all_accts if all_accts is not None else _safe_load_accounts(profile)
+    if isinstance(slots, list) and slots:
+        mapped = _build_slot_display_map(slots, accts, profile).get(s)
+        if mapped:
+            return mapped
+    acct = _slot_account_for_display(s, accts) if s else ""
+    base = _slot_display_base(acct, accts, tier)
+    actives = _account_active_slot_names(acct, accts) if (acct and acct in accts) else []
+    if s and s not in actives:
+        actives = actives + [s]
+    idx_part = f" #{actives.index(s) + 1}" if (len(actives) > 1 and s in actives) else ""
+    spec = str(spec_short or "").strip()
+    if not spec and s:
+        td = read_slot_task(s)
+        spec = str(td.get("spec_label") or td.get("spec_id") or "").strip()
+    return f"{base}{idx_part} · {spec}" if spec else f"{base}{idx_part}"
+
+
+def _slot_model_label(slot: str, profile: dict | None = None) -> str:
+    """实例当前承载的模型短名，仅保活实例统一显示「仅保活」。"""
+    td = read_slot_task(slot)
+    if str(td.get("deploy_mode") or "") == "keepalive_only" or str(td.get("profile_id") or "") == "keepalive-only":
+        return "仅保活"
+    profiles_map = _safe_load_raw_profiles_map()
+    entry = profiles_map.get(str(td.get("profile_id") or "").strip())
+    if isinstance(entry, dict):
+        return get_model_short_name(entry)
+    if isinstance(profile, dict) and profile:
+        return get_model_short_name(profile)
+    return "默认模型"
+
+
 def _safe_load_accounts(profile: dict | None = None) -> dict[str, dict]:
     try:
         return load_accounts_config()[1]
@@ -2384,15 +2606,15 @@ def _classify_log_event(body: str, token: str = "", chat_id: str = "") -> tuple[
     if act_m:
         act = act_m.group(1).lower()
         if act == "down":
-            return "event", "🛑 已手动关机释放"
+            return "event", "🛑 已手动停止全部实例"
         if act == "down_slot":
-            return "event", "⏹ 已关停指定槽位"
+            return "event", "⏹ 已停止指定实例"
         if act == "up":
-            return "event", "🚀 手动触发开机"
+            return "event", "🚀 手动启动实例"
         if act == "up_race":
-            return "event", "🏁 启动双号竞速抢卡"
+            return "event", "🏁 启动多账号并发启动"
         if act == "up_combo":
-            return "event", "🔥 启动多卡组合并发开抢"
+            return "event", "🔥 启动多实例并发启动"
         if act == "switch_spec":
             sp_m = re.search(r"\bto=([^\s]+)", body)
             return "event", (f"🎛 已切换默认卡型（{sp_m.group(1)}）" if sp_m else "🎛 已切换默认卡型")
@@ -2403,24 +2625,24 @@ def _classify_log_event(body: str, token: str = "", chat_id: str = "") -> tuple[
                 return "event", f"👤 已切换账号（{(_safe_load_accounts().get(to_acct) or {}).get('tier') or ACCOUNT_TIER_MAP.get(to_acct, to_acct)}）"
             return "event", "👤 已切换账号"
         if act == "reap_inflight":
-            return "event", "🧹 已自动回收晚到实例"
+            return "event", "🧹 已自动清理冗余实例"
     if QUOTA_CAPPED_RE.search(body):
-        return "event", "⚠️ 触及并发上限自动停抢"
+        return "event", "⚠️ 触及并发上限，已自动停止启动"
     if ENTITLEMENT_ERR_RE.search(body):
-        return "event", "🚫 无卡型权限自动熔断"
+        return "event", "🚫 无该规格权限，已自动停止启动"
     rw_m = RACE_WINNER_RE.search(body)
     if rw_m:
-        return "event", f"🏆 竞速胜出（{rw_m.group(1)}）"
+        return "event", f"🏆 并发启动胜出（{rw_m.group(1)}）"
     ka_m = KEEPALIVE_READY_RE.search(body)
     if ka_m:
-        return "event", f"🟢 纯保活实例就绪（{ka_m.group(1)}）"
+        return "event", f"🟢 仅保活实例就绪（{ka_m.group(1)}）"
     if ATTEMPT_RE.search(body) and "create_runtime" in body and ("failed" in body or "pending/transient" in body):
         return "snipe_attempt", ""
     if ACQUIRED_RE.search(body):
-        return "event", "✅ 抢到显卡，接入保活"
+        return "event", "✅ 已分配实例，接入保活"
     snipe_m = SNIPE_STARTED_RE.search(body)
     if snipe_m:
-        return "event", f"🔍 开始 {snipe_m.group(1) or '15s'} 抢卡"
+        return "event", f"🔍 开始等待可用实例（每 {snipe_m.group(1) or '15s'} 重试一次）"
     stage_m = STAGE_RE.search(body)
     if stage_m:
         stage = stage_m.group(1)
@@ -2429,7 +2651,7 @@ def _classify_log_event(body: str, token: str = "", chat_id: str = "") -> tuple[
         if stage.startswith("error"):
             return "error", _format_error_event(body, token, chat_id)
     if PROBE_OK_RE.search(body):
-        return "event", "🚀 服务就绪（已通）"
+        return "event", "🚀 服务已就绪"
     if ERROR_LINE_RE.search(body):
         return "error", _format_error_event(body, token, chat_id)
     return None
@@ -2466,7 +2688,7 @@ def extract_timeline_events(
         if streak_count <= 0:
             return
         ts_label = f"{streak_start}–{streak_end}" if streak_start != streak_end else streak_start
-        _push_timeline_event(events, "snipe_attempt", ts_label, f"⏳ 抢卡尝试 {streak_count} 次（暂缺卡）")
+        _push_timeline_event(events, "snipe_attempt", ts_label, f"⏳ 正在等待可用实例（已重试 {streak_count} 次）")
         streak_start = ""
         streak_end = ""
         streak_count = 0
@@ -2535,14 +2757,22 @@ def _extract_slot_sortable_events(
     events: list[tuple[str, str, str, str]] = []
     clean_rows: list[tuple[str, int, str]] = []
     s_start, s_end, s_sort, s_slot, s_cnt = "", "", "", default_slot, 0
+    label_cache: dict[str, str] = {}
+
+    def _user_tag(raw_slot: str) -> str:
+        if not (use_slot_tag and raw_slot):
+            return ""
+        if raw_slot not in label_cache:
+            label_cache[raw_slot] = _format_slot_user_label(raw_slot)
+        return f"[{label_cache[raw_slot]}] "
 
     def _flush() -> None:
         nonlocal s_start, s_end, s_sort, s_cnt
         if s_cnt <= 0:
             return
         ts_lbl = f"{s_start}–{s_end}" if s_start != s_end else s_start
-        tag = f"[{s_slot}] " if (use_slot_tag and s_slot) else ""
-        events.append((s_sort, "snipe_attempt", ts_lbl, f"{tag}⏳ 抢卡尝试 {s_cnt} 次（暂缺卡）"))
+        tag = _user_tag(s_slot)
+        events.append((s_sort, "snipe_attempt", ts_lbl, f"{tag}⏳ 正在等待可用实例（已重试 {s_cnt} 次）"))
         s_start = s_end = s_sort = ""
         s_cnt = 0
 
@@ -2577,7 +2807,7 @@ def _extract_slot_sortable_events(
             s_cnt += 1
             continue
         _flush()
-        tag = f"[{line_slot}] " if (use_slot_tag and line_slot) else ""
+        tag = _user_tag(line_slot)
         full_desc = f"{tag}{desc}"
         if events and events[-1][3] == full_desc:
             continue
@@ -2920,11 +3150,11 @@ def parse_sniper_progress(lines: list[str]) -> str:
         if "[deploy]" in line:
             return "正在部署推理环境"
         if "ACQUIRED" in line or "found existing" in line:
-            return "已抢到显卡，准备部署"
+            return "已分配实例，准备部署"
         att_m = ATTEMPT_RE.search(line)
         if att_m:
-            return f"正在抢卡（第 {att_m.group(1)} 次）"
-    return "正在抢卡 / 部署中"
+            return f"正在等待可用实例（第 {att_m.group(1)} 次重试）"
+    return "正在启动 / 部署中"
 
 
 def _has_fresh_create_inflight(slot: str, max_age_sec: int = 210) -> bool:
@@ -3229,20 +3459,22 @@ def build_hw_text(profile: dict, stats: dict, token: str = "", chat_id: str = ""
     if "slots" in stats and isinstance(stats["slots"], list):
         items = stats["slots"]
         if not items:
-            return "⚪ 当前未开机，暂无硬件占用数据"
+            return "⚪ 当前无运行中的实例，暂无硬件占用数据"
         ts_clean = _esc_clean(stats.get("sampled_at", time.strftime("%H:%M:%S")), token, chat_id, 32)
-        header = f"📊 <b>{short_name} · 多槽位硬件占用（在线 {len(items)} 张）</b>"
+        header = f"📊 <b>{short_name} · 多实例硬件占用（在线 {len(items)} 个）</b>"
         footer = f"\n\n🕒 采样于 {ts_clean}"
         acc_text = header
         shown = 0
+        disp_map = _build_slot_display_map(items)
         for item in items:
-            s_id = _esc_clean(item.get("slot") or "", token, chat_id, 40)
-            tier = _esc_clean(item.get("tier") or "", token, chat_id, 24)
+            raw_slot = str(item.get("slot") or "")
+            tier = str(item.get("tier") or "")
             sp = str(item.get("spec_short") or "GPU")
-            sp_esc = _esc_clean(sp, token, chat_id, 32)
-            port = int(item.get("local_port") or 0)
-            p_tag = f":{port}" if port > 0 else "纯保活"
-            card_lines = [f"🔹 <b>[{s_id}] {tier} · {sp_esc} · {esc(p_tag)}</b>"]
+            label = disp_map.get(raw_slot) or f"{tier} · {sp}".strip(" ·")
+            model_lbl = str(item.get("display_badge") or item.get("profile_short") or "").strip()
+            if not model_lbl:
+                model_lbl = "仅保活" if str(item.get("deploy_mode") or "") == "keepalive_only" else "默认模型"
+            card_lines = [f"🔹 <b>{esc(label)}</b> · {esc(model_lbl)}"]
             card_lines.extend(_render_single_hw_body(item.get("stats") or {}, spec_hint=sp, token=token, chat_id=chat_id))
             card_block = "\n\n" + "\n".join(card_lines)
             if shown > 0 and (len(acc_text) + len(card_block) + len(footer) + 48 > HW_MULTI_SLOT_BUDGET):
@@ -3251,12 +3483,12 @@ def build_hw_text(profile: dict, stats: dict, token: str = "", chat_id: str = ""
             shown += 1
         omitted = len(items) - shown
         if omitted > 0:
-            acc_text += f"\n\n<i>…其余 {omitted} 个在线槽位已折叠</i>"
+            acc_text += f"\n\n<i>…其余 {omitted} 个在线实例已折叠</i>"
         return acc_text + footer
 
     if not stats.get("ok"):
         if stats.get("offline"):
-            return "⚪ 当前未开机，暂无硬件占用数据"
+            return "⚪ 当前无运行中的实例，暂无硬件占用数据"
         err = _esc_clean(stats.get("error", "unknown"), token, chat_id, 140)
         return f"❌ 硬件占用查询失败：<code>{err}</code>"
     lines = [f"📊 <b>{short_name} · 硬件占用</b>", ""]
@@ -3505,7 +3737,7 @@ def _resolve_slot_live_model_meta(
         return {"is_llama_swap": True, "running_models": running, "running_profile_id": prof_id, "running_short": prof_short, "display_badge": prof_short}
     live_mid = running[0]
     run_pid, run_short = _match_running_model_to_profile(live_mid, profiles_map)
-    badge = f"默认:{prof_short} · 在跑:{run_short}" if prof_short else f"在跑:{run_short}"
+    badge = f"默认:{prof_short} · 当前运行:{run_short}" if prof_short else f"当前运行:{run_short}"
     return {"is_llama_swap": True, "running_models": running, "running_profile_id": run_pid, "running_short": run_short, "display_badge": badge}
 
 
@@ -3709,6 +3941,14 @@ def discover_slot_states(
     return results
 
 
+def _active_display_slot_states(profile: dict | None = None) -> list[dict]:
+    """当前活跃实例的展示快照，与停止 / 换模 / 重新部署菜单同一口径。"""
+    try:
+        return [s for s in discover_slot_states(profile) if isinstance(s, dict)]
+    except Exception:
+        return []
+
+
 def fetch_all_hw_stats(profile: dict, token: str = "", chat_id: str = "") -> dict:
     cache_key = (
         "hw",
@@ -3748,8 +3988,12 @@ def _fetch_all_hw_stats_uncached(profile: dict, token: str = "", chat_id: str = 
         }
         st = fetch_hw_stats(p_stub, token=token, chat_id=chat_id)
         return {
-            "slot": sinfo["slot"], "tier": sinfo["tier"], "spec_short": sinfo["spec_short"],
-            "local_port": sinfo["local_port"], "stats": st,
+            "slot": sinfo["slot"], "account": sinfo["account"], "tier": sinfo["tier"],
+            "spec_short": sinfo["spec_short"], "local_port": sinfo["local_port"],
+            "display_badge": sinfo.get("display_badge", ""),
+            "profile_short": sinfo.get("profile_short", ""),
+            "deploy_mode": sinfo.get("deploy_mode", ""),
+            "stats": st,
         }
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
@@ -3892,7 +4136,7 @@ def _is_keepalive_only_slot(s: dict) -> bool:
 
 def _slot_model_name(s: dict, fallback: str) -> str:
     if _is_keepalive_only_slot(s):
-        return "纯保活"
+        return "仅保活"
     for key in ("running_short", "profile_short"):
         v = str(s.get(key) or "").strip()
         if v:
@@ -3901,16 +4145,16 @@ def _slot_model_name(s: dict, fallback: str) -> str:
 
 
 _ALERT_SLOT_REASONS = {
-    "quota_capped": "并发上限停抢",
-    "entitlement_error": "无卡型权限停抢",
-    "deploy_failed": "部署失败（保卡中）",
-    "tunnel_down": "隧道失联（实例在线）",
-    "dead": "实例失联",
+    "quota_capped": "并发已达上限，已自动停止启动",
+    "entitlement_error": "无该规格权限，已自动停止启动",
+    "deploy_failed": "部署失败（实例已保留）",
+    "tunnel_down": "连接断开（实例在线）",
+    "dead": "实例已失效",
 }
 
 
 def _slot_needs_detail_line(s: dict) -> bool:
-    """单槽位面板在存在热切进度、闲置预警或心跳异常时退回详情行展示。"""
+    """单槽位面板在存在在线切换进度、闲置预警或心跳异常时退回详情行展示。"""
     ea = s.get("exec_alert")
     sw = s.get("switch_state")
     iw = s.get("idle_warn")
@@ -3926,8 +4170,8 @@ def _format_slot_swap_badge(sw: object) -> str:
         return ""
     to_lbl = str(sw.get("to_name") if sw.get("to_name") else sw["to_profile"])
     ph_raw = sw.get("phase_label") if sw.get("phase_label") else sw.get("phase")
-    ph_lbl = str(ph_raw) if ph_raw else "换模中"
-    return f" [🔄 热切 → {esc(to_lbl)} · {esc(ph_lbl)}]"
+    ph_lbl = str(ph_raw) if ph_raw else "切换中"
+    return f" [🔄 在线切换 → {esc(to_lbl)} · {esc(ph_lbl)}]"
 
 
 def _format_slot_status_line(s: dict, name: str, cfg: str) -> str:
@@ -3941,7 +4185,7 @@ def _format_slot_status_line(s: dict, name: str, cfg: str) -> str:
         return f"• 🟢 {name}{cfg}{sw_badge}"
     iw = s.get("idle_warn")
     if isinstance(iw, dict) and iw:
-        return f"• ⏰ 闲置预警 · {name}{cfg} · 无新调用即将自动关机"
+        return f"• ⏰ 闲置预警 · {name}{cfg} · 无新调用即将自动停止"
     st = str(s.get("state") or "")
     if st in ("sniping", "deploying"):
         return f"• ⏳ 启动中 · {name}{cfg}"
@@ -4131,14 +4375,14 @@ def _select_panel_title(
     if degraded_bound_cnt > 0:
         return f"🟠 <b>{esc(template_name)} · 启动异常（{degraded_bound_cnt} 台待处理）</b>"
     if sniper_active and busy_slots and all(_is_keepalive_only_slot(s) for s in busy_slots):
-        return "🟡 <b>抢卡 / 部署中 · 纯保活</b>"
+        return "🟡 <b>启动 / 部署中 · 仅保活</b>"
     if sniper_active:
-        return f"🟡 <b>抢卡 / 部署中 · {esc(template_name)}</b>"
+        return f"🟡 <b>启动 / 部署中 · {esc(template_name)}</b>"
     if unbound_rts:
-        return f"🟠 <b>发现未纳管实例（{len(unbound_rts)} 台计费中）</b>"
+        return f"🟠 <b>发现未纳管实例（{len(unbound_rts)} 个计费中）</b>"
     if alert_slots:
-        return "🟠 <b>当前未开机 · 上次任务异常</b>"
-    return "⚪ <b>当前未开机（不扣费）</b>"
+        return "🟠 <b>当前无运行中的实例 · 上次任务异常</b>"
+    return "⚪ <b>当前无运行中的实例（不扣费）</b>"
 
 
 def _format_single_online_compact_line(
@@ -4166,9 +4410,9 @@ def _render_detailed_panel_body(
     out = [_format_panel_slot_line(s, template_name, accts_map) for s in all_slots]
     for tier_lbl, accel in unbound_rts:
         lbl = accel if accel else "Colab"
-        out.append(f"• ⚠️ 未纳管实例（{esc(tier_lbl)} · <b>{esc(lbl)}</b>） — 仍在后台计费，请点「关机停费」清理")
+        out.append(f"• ⚠️ 未纳管实例（{esc(tier_lbl)} · <b>{esc(lbl)}</b>） — 仍在后台计费，请点「停止实例」清理")
     if sniper_active and not all_slots:
-        prog = progress_text if progress_text else "正在抢卡 / 部署中"
+        prog = progress_text if progress_text else "正在启动 / 部署中"
         out.append(f"• ⏳ {esc(sanitize(prog, token, chat_id, 60, plain_text=True))}")
     return out
 
@@ -4192,7 +4436,7 @@ def _render_panel_body_lines(
         gpu = str(profile.get("spec_short") or profile.get("gpu") or "L4").strip()
         p_acct = profile.get("account") or next(iter(accts_map), "")
         tier = _sanitize_panel_tier(get_account_tier(profile), p_acct, accts_map) or "账号"
-        return [f"默认开机：{esc(template_name)} · {esc(gpu)} · {esc(tier)}"]
+        return [f"默认启动：{esc(template_name)} · {esc(gpu)} · {esc(tier)}"]
     if len(all_slots) == 1 and len(online_slots) == 1 and not unbound_rts and not _slot_needs_detail_line(online_slots[0]):
         return [_format_single_online_compact_line(online_slots[0], snap, accts_map)]
     return _render_detailed_panel_body(
@@ -4301,8 +4545,8 @@ def build_panel_markup(
         return {
             "inline_keyboard": [
                 [
-                    {"text": "🚀 一键开机", "callback_data": "up"},
-                    {"text": "⚙️ 开机配置", "callback_data": "prefs"},
+                    {"text": "🚀 启动实例", "callback_data": "up"},
+                    {"text": "⚙️ 启动配置", "callback_data": "prefs"},
                 ],
                 [
                     {"text": "🔁 刷新余额", "callback_data": "refresh"},
@@ -4313,11 +4557,11 @@ def build_panel_markup(
     rows: list[list[dict[str, str]]] = [
         [
             {"text": "🔄 切换模型", "callback_data": "sw_menu"},
-            {"text": "🛑 关机停费", "callback_data": "down_menu"},
+            {"text": "🛑 停止实例", "callback_data": "down_menu"},
         ],
         [
             {"text": "🔁 刷新状态", "callback_data": "refresh"},
-            {"text": "➕ 再开一台", "callback_data": "launch_menu"},
+            {"text": "➕ 新增实例", "callback_data": "launch_menu"},
         ],
         [
             {"text": "📊 硬件与日志", "callback_data": "hwlogs"},
@@ -4325,18 +4569,21 @@ def build_panel_markup(
         ],
     ]
     deg_slots = _degraded_bound_slots(states)
+    disp_map = _build_slot_display_map([s for s in (states or []) if isinstance(s, dict)])
     if len(deg_slots) == 1:
         sl = str(deg_slots[0]["slot"])
-        rows.append([{"text": f"🩹 原机重部署 [{sl}] 服务异常"[:60], "callback_data": f"rd_slot:{sl}"}])
+        lbl = disp_map.get(sl) or "当前实例"
+        rows.append([{"text": f"🩹 重新部署服务 [{lbl}] 服务异常"[:60], "callback_data": f"rd_slot:{sl}"}])
     elif len(deg_slots) > 1:
-        rows.append([{"text": f"🩹 原机重部署 ({len(deg_slots)}) 服务异常", "callback_data": "rd_menu"}])
+        rows.append([{"text": f"🩹 重新部署服务 ({len(deg_slots)}) 服务异常", "callback_data": "rd_menu"}])
     for ws in (states or []):
         if isinstance(ws, dict) and ws.get("state") == "online" and isinstance(ws.get("idle_warn"), dict) and ws.get("idle_warn"):
             wsl = str(ws.get("slot") or "").strip()
             if wsl and SAFE_ID_RE.match(wsl):
+                wlbl = disp_map.get(wsl) or "当前实例"
                 rows.append([
-                    {"text": f"⏳ 续期 1 小时 [{wsl}]"[:60], "callback_data": _idle_callback_data("ext", wsl)},
-                    {"text": f"🛑 立即关机 [{wsl}]"[:60], "callback_data": _idle_callback_data("off", wsl)},
+                    {"text": f"⏳ 续期 1 小时 [{wlbl}]"[:60], "callback_data": _idle_callback_data("ext", wsl)},
+                    {"text": f"🛑 立即停止 [{wlbl}]"[:60], "callback_data": _idle_callback_data("off", wsl)},
                 ])
     return {"inline_keyboard": rows}
 
@@ -4346,7 +4593,7 @@ def build_prefs_text(profile: dict) -> str:
     gpu = str(profile.get("spec_short") or profile.get("gpu") or "L4").strip()
     tier = get_account_tier(profile)
     return (
-        "⚙️ <b>偏好 / 开机配置</b>\n\n"
+        "⚙️ <b>偏好 / 启动配置</b>\n\n"
         f"当前默认：{esc(short_name)} · {esc(tier)} · {esc(gpu)}\n\n"
         "点击下方按钮进入对应配置页。"
     )
@@ -4360,7 +4607,7 @@ def build_prefs_markup(profile: dict) -> dict:
             [{"text": f"🎛 默认卡型：{spec_short}", "callback_data": "specs"}],
             [{"text": f"👤 默认账号：{tier}", "callback_data": "accounts"}],
             [{"text": "🧩 模型配置", "callback_data": "profiles"}],
-            [{"text": "🚀 组合 / 竞速抢卡", "callback_data": "launch_menu"}],
+            [{"text": "🚀 组合 / 并发启动", "callback_data": "launch_menu"}],
             [{"text": "⬅️ 返回主面板", "callback_data": "refresh"}],
         ]
     }
@@ -4409,11 +4656,13 @@ def build_hwlogs_markup(slot_states: list[dict] | None = None) -> dict:
         ]
     ]
     deg_slots = _degraded_bound_slots(slot_states or [])
+    disp_map = _build_slot_display_map([s for s in (slot_states or []) if isinstance(s, dict)])
     if len(deg_slots) == 1:
         sl = str(deg_slots[0]["slot"])
-        rows.append([{"text": f"🩹 原机重部署 [{sl}]", "callback_data": f"rd_slot:{sl}"}])
+        lbl = disp_map.get(sl) or "当前实例"
+        rows.append([{"text": f"🩹 重新部署服务 [{lbl}]"[:60], "callback_data": f"rd_slot:{sl}"}])
     elif len(deg_slots) > 1:
-        rows.append([{"text": f"🩹 原机重部署 ({len(deg_slots)})", "callback_data": "rd_menu"}])
+        rows.append([{"text": f"🩹 重新部署服务 ({len(deg_slots)}) 服务异常", "callback_data": "rd_menu"}])
     return {"inline_keyboard": rows}
 
 
@@ -4421,31 +4670,33 @@ def build_down_confirm_text(profile: dict, slot_states: list[dict] | None = None
     states = discover_slot_states(profile) if slot_states is None else slot_states
     if not states:
         return (
-            "⚠️ <b>确认关机释放</b>\n\n"
-            "当前无开卡/无活跃槽位（所有账号空闲），无需释放显卡。\n"
-            "仍可点击下方按钮执行全账号兜底清场（清理残留实例与隧道，停止任何残余扣费）。"
+            "⚠️ <b>确认停止实例</b>\n\n"
+            "当前无活跃实例（所有账号空闲），无需释放算力。\n"
+            "仍可点击下方按钮清理全账号残留实例（停止计费）。"
         )
-    lines = ["⚠️ <b>确认关机释放</b>", f"活跃 {len(states)} 个槽位", ""]
+    lines = ["⚠️ <b>确认停止实例</b>", f"活跃 {len(states)} 个实例", ""]
+    disp_map = _build_slot_display_map(states)
     for s in states:
-        badge = str(s.get("display_badge") or s.get("profile_short") or "—")
-        port = int(s.get("local_port") or 0)
-        p_lbl = f"端口 :{port}" if port > 0 else "纯保活"
+        if _is_keepalive_only_slot(s):
+            badge = "仅保活"
+        else:
+            badge = str(s.get("display_badge") or s.get("profile_short") or "—")
+        label = disp_map.get(str(s.get("slot") or "")) or "实例"
         lines.append(
-            f"• <code>{esc(s.get('slot', ''))}</code> · {esc(s.get('tier', ''))} · "
-            f"<b>{esc(s.get('spec_short', ''))}</b> · 模型 {esc(badge)} · {esc(p_lbl)} · {esc(s.get('state', ''))}"
+            f"• <b>{esc(label)}</b> · 模型 {esc(badge)} · {esc(_slot_state_label_zh(s.get('state')))}"
         )
     lines.extend([
         "",
-        "确认要停止抢卡/推理并释放当前显卡吗？",
+        "确认要停止实例并释放当前算力吗？",
         "",
-        "• 立即停止扣费（CU）",
-        "• 当前在线推理连接将断开",
+        "• 立即停止计费（CU）",
+        "• 当前在线服务连接将断开",
     ])
     return "\n".join(lines)
 
 
 def build_down_confirm_markup(slot_states: list[dict] | None = None) -> dict:
-    ok_lbl = "⚠️ 确认关机并释放显卡" if (slot_states is None or slot_states) else "🧹 全账号兜底清场（无活跃槽位）"
+    ok_lbl = "⚠️ 确认停止全部实例" if (slot_states is None or slot_states) else "🧹 清理全账号残留实例（无活跃实例）"
     return {
         "inline_keyboard": [
             [
@@ -4490,30 +4741,30 @@ def build_launch_menu_text(profile: dict, slot_states: list[dict] | None = None)
     active = slot_states if slot_states is not None else discover_slot_states(profile)
     if not all_accts:
         return "\n".join([
-            "🚀 <b>新增 / 选卡抢卡菜单</b>",
-            "⚠️ 尚未在 <code>profiles.json</code> 配置 Colab 账号，请先在 <code>accounts</code> 中添加账号后再启动抢卡。",
+            "🚀 <b>新增实例菜单</b>",
+            "⚠️ 尚未在 <code>profiles.json</code> 配置 Colab 账号，请先在 <code>accounts</code> 中添加账号后再启动实例。",
         ])
     if len(all_accts) < 2:
         lines = [
-            "🚀 <b>新增 / 选卡抢卡菜单</b>",
-            f"默认单开配置：<b>{esc(tier_lbl)} · {esc(sp)}</b>（当前活跃 {len(active)} 个槽位）",
+            "🚀 <b>新增实例菜单</b>",
+            f"默认配置：<b>{esc(tier_lbl)} · {esc(sp)}</b>（当前活跃 {len(active)} 个实例）",
             "",
-            "当前已配置 1 个订阅账号，支持一键开抢与同账号多槽位并发多卡：",
-            f"• <b>一键开抢默认卡</b>：按默认卡型（{esc(sp)}）立即拉起 1 个空闲槽位",
-            f"• <b>选卡加抢（同号多卡）</b>：给 <b>{esc(tier_lbl)}</b> 任选可见卡型再开新槽位（自动分配空闲槽位）",
+            "当前已配置 1 个订阅账号，支持直接启动实例与同账号多实例并发：",
+            f"• <b>启动默认实例</b>：按默认卡型（{esc(sp)}）立即启动 1 个实例",
+            f"• <b>新增实例（同账号多实例）</b>：给 <b>{esc(tier_lbl)}</b> 任选可见卡型再启动 1 个实例（自动分配空闲资源）",
         ]
         return "\n".join(lines)
     n_word = "双号" if len(all_accts) == 2 else f"{len(all_accts)} 号"
     or_lbl = " / ".join(_account_display_label(a, all_accts) for a in all_accts)
     join_lbl = " + ".join(_account_display_label(a, all_accts) for a in all_accts)
     lines = [
-        "🚀 <b>新增 / 组合抢卡菜单</b>",
-        f"默认单开配置：<b>{esc(tier_lbl)} · {esc(sp)}</b>（当前活跃 {len(active)} 个槽位）",
+        "🚀 <b>新增实例 / 组合菜单</b>",
+        f"默认配置：<b>{esc(tier_lbl)} · {esc(sp)}</b>（当前活跃 {len(active)} 个实例）",
         "",
-        "支持 3 种抢卡模式，随时可在已有卡基础上叠加新卡：",
-        f"• <b>模式 A（单号加抢）</b>：给 {esc(or_lbl)} 选任意可见卡再开 1 张（自动分配空闲槽位）",
-        f"• <b>模式 B（{n_word}竞速）</b>：{esc(join_lbl)} 同抢 1 张交集卡，先抢中者用，其余槽位秒停防双扣",
-        f"• <b>模式 C（多卡同开）</b>：{n_word}各抢 1 张 {esc(sp)}，或同账号连续加抢多张不同/相同卡",
+        "支持 3 种启动方式，随时可在已有实例上叠加新实例：",
+        f"• <b>模式 A（单账号新增）</b>：给 {esc(or_lbl)} 选任意可见卡型再启动 1 个实例（自动分配空闲资源）",
+        f"• <b>模式 B（{n_word}并发启动）</b>：{esc(join_lbl)} 同时启动同一规格实例，首个成功者保留，其余并发启动任务自动取消，避免重复计费",
+        f"• <b>模式 C（多实例并发）</b>：{n_word}各启动 1 个 {esc(sp)}，或同账号连续启动多个不同或相同规格的实例",
     ]
     return "\n".join(lines)
 
@@ -4527,7 +4778,7 @@ def build_launch_menu_markup(profile: dict) -> dict:
     sp = str(profile.get("spec_short") or profile.get("gpu") or "L4")
     _, cat = load_hardware_catalog()
     rows: list[list[dict[str, str]]] = [
-        [{"text": f"🚀 按默认单开 1 张（{tier_lbl} · {sp}）", "callback_data": "up"}],
+        [{"text": f"🚀 按默认配置启动 1 个实例（{tier_lbl} · {sp}）", "callback_data": "up"}],
     ]
     if len(all_accts) >= 2:
         n_word = "双号" if len(all_accts) == 2 else f"{len(all_accts)} 号"
@@ -4537,8 +4788,8 @@ def build_launch_menu_markup(profile: dict) -> dict:
             race_sid = cur_sid if cur_sid in common else (DEFAULT_SPEC_ID if DEFAULT_SPEC_ID in common else common[0])
             race_short = str((cat.get(race_sid) or {}).get("short_label") or race_sid.upper())
             race_m = "d" if profile_supports_spec_deploy(profile, race_sid) else "k"
-            rows.append([{"text": f"⚡ {n_word}竞速抢 1 张 {race_short}（谁先抢到用谁）", "callback_data": f"ln_race:{race_sid}:{race_m}"}])
-            rows.append([{"text": f"⚡ {n_word}竞速：自选其他交集卡型", "callback_data": "ln_race_menu"}])
+            rows.append([{"text": f"⚡ {n_word}并发启动 {race_short}（首个成功者保留）", "callback_data": f"ln_race:{race_sid}:{race_m}"}])
+            rows.append([{"text": f"⚡ {n_word}并发启动：自选其他交集卡型", "callback_data": "ln_race_menu"}])
         each_accts = [a for a, c in all_accts.items() if cur_sid in get_account_eligible_specs(a, c, cat)]
         each_sid = cur_sid
         if len(each_accts) < 2 and common:
@@ -4547,11 +4798,11 @@ def build_launch_menu_markup(profile: dict) -> dict:
         if len(each_accts) >= 2:
             each_short = str((cat.get(each_sid) or {}).get("short_label") or each_sid.upper())
             lw = "双号" if len(each_accts) == 2 else f"{len(each_accts)} 号"
-            rows.append([{"text": f"🔥 {lw}各抢 1 张 {each_short}（共开 {len(each_accts)} 张）", "callback_data": "ln_dual_l4"}])
+            rows.append([{"text": f"🔥 {lw}各启动 1 个 {each_short}（共 {len(each_accts)} 个实例）", "callback_data": "ln_dual_l4"}])
     for aid, acfg in all_accts.items():
         albl = _account_display_label(aid, all_accts)
         ecnt = len(get_account_eligible_specs(aid, acfg, cat))
-        rows.append([{"text": f"➕ 给 {albl} 选卡加抢 1 张（可见 {ecnt} 款）", "callback_data": f"ln_acct:{aid}"}])
+        rows.append([{"text": f"➕ 给 {albl} 新增 1 个实例（可见 {ecnt} 款）", "callback_data": f"ln_acct:{aid}"}])
     rows.append([{"text": "↩️ 返回控制台", "callback_data": "refresh"}])
     return {"inline_keyboard": rows}
 
@@ -4593,27 +4844,27 @@ def build_launch_acct_specs_markup(acct: str, visible_ids: list[str], catalog: d
         sup = profile_supports_spec_deploy(profile, sid)
         cb = make_launch_spec_callback(acct, sid) if sup else make_launch_go_callback(acct, sid, "k")
         rows.append([{"text": f"➕ {scfg.get('label', sid)}", "callback_data": cb}])
-    rows.append([{"text": "⬅️ 返回抢卡菜单", "callback_data": "launch_menu"}, {"text": "↩️ 控制台", "callback_data": "refresh"}])
+    rows.append([{"text": "⬅️ 返回新增实例菜单", "callback_data": "launch_menu"}, {"text": "↩️ 控制台", "callback_data": "refresh"}])
     return {"inline_keyboard": rows}
 
 
 def build_launch_deploy_choice_text(acct: str, tier: str, spec_cfg: dict, profile: dict | None = None) -> str:
     lbl = str(spec_cfg.get("label") or spec_cfg.get("short_label") or "GPU")
     p_name = get_model_short_name(profile) if isinstance(profile, dict) and profile else ""
-    hook_desc = f"运行关联启动脚本（{esc(p_name)}）并分配空闲隧道端口" if p_name else "抢到后自动运行当前配置关联的启动脚本"
+    hook_desc = f"运行关联启动脚本（{esc(p_name)}）并分配空闲服务端口" if p_name else "启动成功后自动运行当前配置关联的启动脚本"
     return (
-        f"🚀 <b>给 {esc(tier)} (<code>{esc(acct)}</code>) 加抢 {esc(lbl)}</b>\n\n"
-        "请选择该槽位抢到实例后的工作方式：\n"
-        f"• <b>抢卡并运行启动脚本</b>：{hook_desc}\n"
-        "• <b>仅抢卡保活</b>：不运行启动脚本、不占本地端口，仅挂入心跳保活"
+        f"🚀 <b>给 {esc(tier)} (<code>{esc(acct)}</code>) 新增 {esc(lbl)} 实例</b>\n\n"
+        "请选择该实例的工作方式：\n"
+        f"• <b>启动实例并部署服务</b>：{hook_desc}\n"
+        "• <b>仅保活</b>：不运行启动脚本、不占本地端口，仅挂入心跳保活"
     )
 
 
 def build_launch_deploy_choice_markup(acct: str, spec_id: str) -> dict:
     return {
         "inline_keyboard": [
-            [{"text": "🚀 抢卡并运行启动脚本", "callback_data": make_launch_go_callback(acct, spec_id, "d")}],
-            [{"text": "🛡 仅抢卡保活（0 端口占用）", "callback_data": make_launch_go_callback(acct, spec_id, "k")}],
+            [{"text": "🚀 启动实例并部署服务", "callback_data": make_launch_go_callback(acct, spec_id, "d")}],
+            [{"text": "🛡 仅保活（不占用本地端口）", "callback_data": make_launch_go_callback(acct, spec_id, "k")}],
             [{"text": "⬅️ 重选卡型", "callback_data": f"ln_acct:{acct}"}, {"text": "↩️ 控制台", "callback_data": "refresh"}],
         ]
     }
@@ -4622,8 +4873,8 @@ def build_launch_deploy_choice_markup(acct: str, spec_id: str) -> dict:
 def build_launch_race_menu_text(visible_ids: list[str], catalog: dict[str, dict], tier_desc: str, acct_count: int = 2) -> str:
     n_word = "双号" if acct_count == 2 else f"{acct_count} 号"
     lines = [
-        f"⚡ <b>{n_word}竞速抢 1 张（{esc(tier_desc)} 交集卡池 · 共 {len(visible_ids)} 款）</b>",
-        "自动取参战账号可见卡型交集；任一账号先抢到即保留，其余槽位秒停防双开：",
+        f"⚡ <b>{n_word}并发启动（{esc(tier_desc)} 共有规格 · 共 {len(visible_ids)} 款）</b>",
+        "自动取各并发账号可见卡型的交集；任一账号先启动成功即保留，其余并发启动任务自动取消，避免重复计费：",
         "",
     ]
     for sid in visible_ids:
@@ -4640,12 +4891,12 @@ def build_launch_race_menu_markup(visible_ids: list[str], catalog: dict[str, dic
         short = str(scfg.get("short_label") or sid.upper())
         if sup:
             rows.append([
-                {"text": f"⚡ 竞速 {short} (运行脚本)", "callback_data": f"ln_race:{sid}:d"},
-                {"text": f"🛡 竞速 {short} (仅保活)", "callback_data": f"ln_race:{sid}:k"},
+                {"text": f"⚡ 并发启动 {short}（部署服务）", "callback_data": f"ln_race:{sid}:d"},
+                {"text": f"🛡 并发启动 {short}（仅保活）", "callback_data": f"ln_race:{sid}:k"},
             ])
         else:
-            rows.append([{"text": f"⚡ 竞速 {scfg.get('label', sid)}", "callback_data": f"ln_race:{sid}:k"}])
-    rows.append([{"text": "⬅️ 返回抢卡菜单", "callback_data": "launch_menu"}, {"text": "↩️ 控制台", "callback_data": "refresh"}])
+            rows.append([{"text": f"⚡ 并发启动 {scfg.get('label', sid)}", "callback_data": f"ln_race:{sid}:k"}])
+    rows.append([{"text": "⬅️ 返回新增实例菜单", "callback_data": "launch_menu"}, {"text": "↩️ 控制台", "callback_data": "refresh"}])
     return {"inline_keyboard": rows}
 
 
@@ -4653,7 +4904,7 @@ def build_race_spec_conflict_card(
     spec_cfg: dict,
     ultra_acct: str = "",
     ultra_tier: str = "Ultra",
-    missing_desc: str = "其他参战账号",
+    missing_desc: str = "其他并发账号",
     fb_sid: str = "",
     fb_short: str = "L4",
     fb_mode: str = "k",
@@ -4667,71 +4918,84 @@ def build_race_spec_conflict_card(
     rows: list[list[dict[str, str]]] = []
     if not has_common or not fb_sid:
         txt = (
-            f"⚠️ <b>当前各账号可用卡型无交集，无法发起{n_word}竞速</b>\n"
-            "各已配置账号的可见硬件池不存在共同卡型，请改为选择单个账号独立开抢："
+            f"⚠️ <b>当前各账号可用卡型无交集，无法发起{n_word}并发启动</b>\n"
+            "各已配置账号的可见硬件池不存在共同卡型，请改为选择单个账号独立启动："
         )
         if ultra_acct:
-            rows.append([{"text": f"🚀 仅用 {ultra_tier} 单号抢 {sp_short}", "callback_data": make_launch_go_callback(ultra_acct, str(spec_cfg.get("id", "l4")), own_mode)}])
+            rows.append([{"text": f"🚀 仅用 {ultra_tier} 单账号启动 {sp_short}", "callback_data": make_launch_go_callback(ultra_acct, str(spec_cfg.get("id", "l4")), own_mode)}])
         for aid in accts_d:
-            rows.append([{"text": f"➕ 给 {_account_display_label(aid, accts_d)} 单独选卡开抢", "callback_data": f"ln_acct:{aid}"}])
+            rows.append([{"text": f"➕ 给 {_account_display_label(aid, accts_d)} 单独启动实例", "callback_data": f"ln_acct:{aid}"}])
         rows.append([{"text": "↩️ 返回控制台", "callback_data": "refresh"}])
         return txt, {"inline_keyboard": rows}
     txt = (
-        f"⚠️ <b>当前卡型不在{n_word}交集卡池内</b>\n"
-        f"<b>{esc(spec_cfg.get('label', sp_short))}</b> 仅对 <b>{esc(ultra_tier)}</b> 可见，{esc(missing_desc)} 无权参战。\n\n"
+        f"⚠️ <b>当前卡型不在{n_word}共有规格内</b>\n"
+        f"<b>{esc(spec_cfg.get('label', sp_short))}</b> 仅对 <b>{esc(ultra_tier)}</b> 可见，{esc(missing_desc)} 无权使用该卡型。\n\n"
         "请选择处理方式："
     )
-    rows.append([{"text": f"⚡ 改抢共有的 {fb_short} 并立即启动{n_word}竞速", "callback_data": f"ln_race:{fb_sid}:{fb_mode}"}])
-    rows.append([{"text": "🎛 自选其他共有卡型竞速", "callback_data": "ln_race_menu"}])
+    rows.append([{"text": f"⚡ 改用共有卡型 {fb_short} 立即启动{n_word}并发启动", "callback_data": f"ln_race:{fb_sid}:{fb_mode}"}])
+    rows.append([{"text": "🎛 自选其他共有卡型并发启动", "callback_data": "ln_race_menu"}])
     if ultra_acct:
-        rows.append([{"text": f"🚀 仅用 {ultra_tier} 单号抢 {sp_short}", "callback_data": make_launch_go_callback(ultra_acct, str(spec_cfg.get("id", "l4")), own_mode)}])
+        rows.append([{"text": f"🚀 仅用 {ultra_tier} 单账号启动 {sp_short}", "callback_data": make_launch_go_callback(ultra_acct, str(spec_cfg.get("id", "l4")), own_mode)}])
     rows.append([{"text": "↩️ 返回控制台", "callback_data": "refresh"}])
     return txt, {"inline_keyboard": rows}
 
 
 def build_down_menu_text(slot_states: list[dict]) -> str:
     if not slot_states:
-        return "🛑 <b>停卡 / 关机管理</b>\n\n当前无活跃槽位或抢卡任务；如需兜底清场可点击下方一键全部关机。"
-    lines = [f"🛑 <b>停卡 / 关机管理（活跃 {len(slot_states)} 个槽位）</b>", "", "可单独关停/撤单任意单个槽位（不影响同账号其他在线卡），或一键全部关机："]
+        return "🛑 <b>停止实例管理</b>\n\n当前无活跃实例；如需清理残留实例，可点击下方「清理全账号残留实例」。"
+    lines = [
+        f"🛑 <b>停止实例管理（活跃 {len(slot_states)} 个实例）</b>",
+        "",
+        "可单独停止任意一个实例（不影响同账号其他实例），或一次性停止全部：",
+    ]
+    disp_map = _build_slot_display_map(slot_states)
     for s in slot_states:
-        p_lbl = f":{s['local_port']}" if s.get("local_port", 0) > 0 else "纯保活"
-        st_lbl = "online · ⚠️心跳异常" if (s["state"] == "online" and s.get("exec_alert")) else s["state"]
-        lines.append(f"• <code>{esc(s['slot'])}</code> · {esc(s['tier'])} · <b>{esc(s['spec_short'])}</b> ({esc(p_lbl)} · {esc(st_lbl)})")
+        label = disp_map.get(str(s.get("slot") or "")) or "实例"
+        st_lbl = _slot_state_label_zh(s.get("state"))
+        if s.get("state") == "online" and s.get("exec_alert"):
+            st_lbl += " · ⚠️ 心跳异常"
+        lines.append(f"• <b>{esc(label)}</b>（{esc(st_lbl)}）")
     return "\n".join(lines)
 
 
 def build_down_menu_markup(slot_states: list[dict]) -> dict:
     rows: list[list[dict[str, str]]] = []
+    disp_map = _build_slot_display_map(slot_states)
     for s in slot_states:
         slot = s["slot"]
-        verb = "停止" if s["state"] in ("online", "deploying", "deploy_failed", "tunnel_down", "dead") else "撤单"
-        p_lbl = f" (:{s['local_port']})" if s.get("local_port", 0) > 0 else ""
-        rows.append([{"text": f"⏹ {verb} [{slot}] {s['tier']}·{s['spec_short']}{p_lbl}", "callback_data": f"down_slot_ask:{slot}"}])
+        verb = "停止" if s["state"] in ("online", "deploying", "deploy_failed", "tunnel_down", "dead") else "取消启动"
+        label = disp_map.get(slot) or "实例"
+        rows.append([{"text": f"⏹ {verb} {label}"[:60], "callback_data": f"down_slot_ask:{slot}"}])
     cnt = len(slot_states)
-    all_lbl = f"🛑 一键全部关机停费（释放全部 {cnt} 个槽位）" if cnt > 0 else "🛑 一键全部关机停费（全账号兜底清场）"
+    all_lbl = f"🛑 停止全部实例（释放全部 {cnt} 个实例）" if cnt > 0 else "🛑 停止全部实例（清理全账号残留实例）"
     rows.append([{"text": all_lbl, "callback_data": "down_all_ask"}])
     rows.append([{"text": "↩️ 返回控制台", "callback_data": "refresh"}])
     return {"inline_keyboard": rows}
 
 
-def build_slot_down_confirm_text(slot: str, sinfo: dict | None = None) -> str:
+def build_slot_down_confirm_text(
+    slot: str, sinfo: dict | None = None, slot_states: list[dict] | None = None
+) -> str:
+    states = [s for s in (slot_states or []) if isinstance(s, dict)]
     tier = str((sinfo or {}).get("tier") or ACCOUNT_TIER_MAP.get(account_of_slot(slot), ""))
     sp = str((sinfo or {}).get("spec_short") or "实例")
-    port = int((sinfo or {}).get("local_port") or 0)
-    p_part = f" · 端口 :{port}" if port > 0 else " · 纯保活"
+    label = _format_slot_user_label(slot, tier=tier, spec_short=sp, slots=states or None)
+    model_lbl = _slot_model_label(slot)
     return (
-        f"⚠️ <b>确认单槽位关停</b>\n"
-        f"目标槽位：<code>{esc(slot)}</code>（{esc(tier)} · <b>{esc(sp)}</b>{esc(p_part)}）\n\n"
-        "• 仅停止该槽位抢卡/实例与对应隧道端口\n"
-        "• <b>同账号或其他账号的其余在线槽位 100% 保持运行不受影响</b>"
+        f"⚠️ <b>确认停止单个实例</b>\n"
+        f"目标实例：<b>{esc(label)}</b>（{esc(model_lbl)}）\n\n"
+        "• 仅停止该实例与对应服务连接\n"
+        "• <b>同账号或其他账号的其余在线实例 100% 保持运行不受影响</b>"
     )
 
 
-def build_slot_down_confirm_markup(slot: str) -> dict:
+def build_slot_down_confirm_markup(slot: str, slot_states: list[dict] | None = None) -> dict:
+    states = [s for s in (slot_states or []) if isinstance(s, dict)]
+    label = _format_slot_user_label(slot, slots=states or None)
     return {
         "inline_keyboard": [
             [
-                {"text": f"⚠️ 确认关停 {slot}", "callback_data": f"down_slot_ok:{slot}"},
+                {"text": f"⚠️ 确认停止 {label}"[:60], "callback_data": f"down_slot_ok:{slot}"},
                 {"text": "⬅️ 返回列表", "callback_data": "down_menu"},
             ]
         ]
@@ -4817,20 +5081,23 @@ def get_swappable_bound_slots(profile: dict | None = None) -> list[dict]:
 
 def build_swap_slots_text(bound_slots: list[dict]) -> str:
     if not bound_slots:
-        return "🔄 <b>原机换模（不退卡）</b>\n\n⚪ 当前无已绑卡在线槽位，请先通过 /up 或「新增抢卡」分配显卡。"
-    lines = ["🔄 <b>原机换模 · 选择目标槽位</b>", "", "点击要原机切换模型的在线槽位（全程保留已抢显卡与保活心跳）："]
+        return "🔄 <b>在线切换模型（保留实例）</b>\n\n⚪ 当前无已绑定实例，请先通过 /up 或「新增实例」启动实例。"
+    lines = ["🔄 <b>在线切换模型 · 选择目标实例</b>", "", "点击要在线切换模型的实例（全程保留实例与保活心跳）："]
+    disp_map = _build_slot_display_map(bound_slots)
     for s in bound_slots:
-        cur = s.get("display_badge") or s.get("profile_short") or ("纯保活" if s.get("deploy_mode") == "keepalive_only" else "默认")
-        p_lbl = f":{s['local_port']}" if s.get("local_port", 0) > 0 else "纯保活"
-        lines.append(f"• <code>{esc(s['slot'])}</code> · {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> ({esc(p_lbl)}) [{esc(str(cur))}]")
+        cur = s.get("display_badge") or s.get("profile_short") or ("仅保活" if s.get("deploy_mode") == "keepalive_only" else "默认")
+        label = disp_map.get(str(s.get("slot") or "")) or "实例"
+        lines.append(f"• <b>{esc(label)}</b>（{esc(str(cur))}）")
     return "\n".join(lines)
 
 
 def build_swap_slots_markup(bound_slots: list[dict]) -> dict:
     rows: list[list[dict]] = []
+    disp_map = _build_slot_display_map(bound_slots)
     for s in bound_slots:
-        cur = s.get("display_badge") or s.get("profile_short") or ("纯保活" if s.get("deploy_mode") == "keepalive_only" else "在线")
-        lbl = f"🔄 {s['slot']} ({s['tier']}·{s['spec_short']} · {cur})"
+        cur = s.get("display_badge") or s.get("profile_short") or ("仅保活" if s.get("deploy_mode") == "keepalive_only" else "在线")
+        label = disp_map.get(str(s.get("slot") or "")) or "实例"
+        lbl = f"🔄 {label}（{cur}）"
         rows.append([{"text": lbl[:60], "callback_data": f"sw_slot:{s['slot']}"}])
     rows.append([{"text": "↩️ 返回控制台", "callback_data": "refresh"}])
     return {"inline_keyboard": rows}
@@ -4838,9 +5105,9 @@ def build_swap_slots_markup(bound_slots: list[dict]) -> dict:
 
 def _format_swap_profile_status_header(sinfo: dict) -> str:
     if _is_keepalive_only_slot(sinfo):
-        return "当前负载：<b>纯保活</b>\n"
+        return "当前负载：<b>仅保活</b>\n"
     cur_pid = str(sinfo.get("profile_id") or "")
-    cur_lbl = str(sinfo.get("profile_short") or cur_pid or "纯保活")
+    cur_lbl = str(sinfo.get("profile_short") or cur_pid or "仅保活")
     if not sinfo.get("is_llama_swap"):
         return f"当前负载：<b>{esc(cur_lbl)}</b>\n"
     run_pid = str(sinfo.get("running_profile_id") or "")
@@ -4848,7 +5115,7 @@ def _format_swap_profile_status_header(sinfo: dict) -> str:
     if run_pid == cur_pid and run_lbl:
         return f"当前负载：<b>{esc(cur_lbl)}</b>（默认路由与显存一致）\n"
     live_txt = esc(run_lbl) if run_lbl else "待命（未加载）"
-    return f"📌 默认路由：<b>{esc(cur_lbl)}</b> ｜ 🟢 当前在跑：<b>{live_txt}</b>\n"
+    return f"📌 默认路由：<b>{esc(cur_lbl)}</b> ｜ 🟢 当前运行：<b>{live_txt}</b>\n"
 
 
 def _swap_profile_row_mark(pid: str, cur_pid: str, run_pid: str, dep_mode: str, is_swap: bool) -> str:
@@ -4861,11 +5128,13 @@ def _swap_profile_row_mark(pid: str, cur_pid: str, run_pid: str, dep_mode: str, 
     if is_def:
         return "📌 默认路由"
     if is_run:
-        return "🟢 当前在跑"
+        return "🟢 当前运行"
     return "▫️ 可选"
 
 
-def build_swap_profiles_text(sinfo: dict, compat_profiles: dict[str, dict]) -> str:
+def build_swap_profiles_text(
+    sinfo: dict, compat_profiles: dict[str, dict], slots: list[dict] | None = None
+) -> str:
     slot = str(sinfo.get("slot") or "")
     spec_short = str(sinfo.get("spec_short") or "L4")
     cur_pid = str(sinfo.get("profile_id") or "")
@@ -4873,12 +5142,12 @@ def build_swap_profiles_text(sinfo: dict, compat_profiles: dict[str, dict]) -> s
     dep_mode = str(sinfo.get("deploy_mode") or "deploy")
     is_swap = bool(sinfo.get("is_llama_swap"))
     header = (
-        f"🔄 <b>原机换模 · <code>{esc(slot)}</code></b>（{esc(str(sinfo.get('tier') or ''))}·<b>{esc(spec_short)}</b>）\n"
+        f"🔄 <b>在线切换模型 · {esc(_format_slot_user_label(slot, tier=str(sinfo.get('tier') or ''), spec_short=spec_short, slots=slots))}</b>\n"
         + _format_swap_profile_status_header(sinfo)
     )
     if not compat_profiles:
         return header + "\n⚠️ <code>profiles.json</code> 中暂无兼容该卡型且配置了 <code>deploy_script</code> 的模型配置。"
-    lines = [header, "先后台预拉取新模型权重（旧模型不断流），就绪后原机切流并探活，失败自动回滚保卡："]
+    lines = [header, "先后台预拉取新模型权重（当前服务不中断），就绪后原机切换服务并探活，失败自动回滚并保留实例："]
     for pid, prof in compat_profiles.items():
         mark = _swap_profile_row_mark(pid, cur_pid, run_pid, dep_mode, is_swap)
         rec = get_short_recipe(prof)
@@ -4899,7 +5168,7 @@ def _swap_profile_button_prefix(
     if is_def:
         return "📌 默认路由 · "
     if is_run:
-        return "🟢 当前在跑 · "
+        return "🟢 当前运行 · "
     return "🔄 "
 
 
@@ -4919,7 +5188,7 @@ def build_swap_profiles_markup(
         )
         btn_txt = f"{prefix}{prof.get('name', pid)}"
         rows.append([{"text": btn_txt[:60], "callback_data": make_swap_callback_token(slot, pid)}])
-    nav = [{"text": "↩️ 返回槽位列表", "callback_data": "sw_slots"}] if multi_slot else []
+    nav = [{"text": "↩️ 返回实例列表", "callback_data": "sw_slots"}] if multi_slot else []
     nav.append({"text": "↩️ 返回控制台", "callback_data": "refresh"})
     rows.append(nav)
     return {"inline_keyboard": rows}
@@ -4937,16 +5206,16 @@ def build_accounts_text(
     for aid, cfg in all_accounts.items():
         mark = "✅" if aid == current_acct else "▫️"
         tier = str(cfg.get("tier") or ACCOUNT_TIER_MAP.get(aid, aid)).strip()
-        slot = str(cfg.get("slot") or "").strip()
-        slot_part = f" · 槽位 <code>{esc(slot)}</code>" if slot else ""
+        active_n = len(_account_active_slot_names(aid, all_accounts))
+        active_part = f" · 活跃 {active_n} 个实例" if active_n > 0 else " · 当前无活跃实例"
         cur_tag = "（当前使用）" if aid == current_acct else ""
-        lines.append(f"{mark} <b>{esc(tier)}</b> · <code>{esc(aid)}</code>{slot_part}{cur_tag}")
+        lines.append(f"{mark} <b>{esc(tier)}</b> · <code>{esc(aid)}</code>{active_part}{cur_tag}")
     if not all_accounts:
         lines.append("⚠️ 尚未在 <code>profiles.json</code> 配置 Colab 账号。")
     elif len(all_accounts) < 2:
         lines.extend(["", "当前仅配置 1 个订阅账号（无需切换）。"])
     else:
-        lines.extend(["", "点击下方按钮切换账号（运行中将弹出防漏费交接确认）。"])
+        lines.extend(["", "点击下方按钮切换账号（运行中将弹出账号切换确认）。"])
     return "\n".join(lines)
 
 
@@ -5104,11 +5373,11 @@ def _describe_busy_reasons(busy_info: dict) -> list[str]:
     if busy_info.get("health_ok"):
         reasons.append("本地推理隧道端口在线")
     if busy_info.get("sniper_active"):
-        reasons.append(f"抢卡部署服务运行中 ({esc(busy_info.get('sniper_state'))})")
+        reasons.append(f"实例启动服务仍在运行（{esc(_service_state_label_zh(busy_info.get('sniper_state')))}）")
     if busy_info.get("inflight"):
-        reasons.append("后台建机请求在途")
+        reasons.append("后台实例创建请求仍在处理中")
     if not busy_info.get("rt_ok"):
-        reasons.append(f"实例状态查询失败（需先确认停机以防盲切漏费）")
+        reasons.append("实例状态查询失败（需先确认已停止，避免误切导致持续计费）")
     elif busy_info.get("runtimes"):
         rt_ids = format_runtime_ids(busy_info["runtimes"])
         reasons.append(f"持有活跃实例：{rt_ids}" if rt_ids else "持有活跃实例")
@@ -5137,7 +5406,7 @@ def build_account_handover_text(
     ]
     for r in reasons:
         lines.append(f"• {r}")
-    lines.extend(["", "请选择安全交接方式（将先彻底停抢并释放旧号显卡）："])
+    lines.extend(["", "请选择安全交接方式（将先彻底停止实例并释放旧账号算力）："])
     return "\n".join(lines)
 
 
@@ -5145,8 +5414,8 @@ def build_account_handover_markup(target_acct: str, target_tier: str = "") -> di
     tier = str(target_tier or ACCOUNT_TIER_MAP.get(target_acct, target_acct)).strip()
     return {
         "inline_keyboard": [
-            [{"text": f"🔄 停旧号并切至 {tier} 立即开机", "callback_data": f"acct_up:{target_acct}"}],
-            [{"text": f"🛑 仅停旧号并切至 {tier}", "callback_data": f"acct_down:{target_acct}"}],
+            [{"text": f"🔄 停旧账号并切至 {tier} 立即启动实例", "callback_data": f"acct_up:{target_acct}"}],
+            [{"text": f"🛑 仅停旧账号并切至 {tier}", "callback_data": f"acct_down:{target_acct}"}],
             [{"text": "↩️ 取消", "callback_data": "refresh"}],
         ]
     }
@@ -5200,8 +5469,19 @@ def _stop_systemd_unit(unit: str, token: str = "", chat_id: str = "") -> str:
     if st not in SNIPER_STOPPED_STATES:
         if (stopped_local or _is_systemd_unavailable_error(rc, out)) and st == "unknown":
             return ""
-        detail = sanitize(out, token, chat_id, 180, plain_text=True) or f"state={st}"
-        return f"停止服务 {unit} 未停稳 (rc={rc}): {detail}"
+        detail = sanitize(out, token, chat_id, 180, plain_text=True)
+        log(
+            f"stop unit failed unit={unit} slot={sl} rc={rc} state={st} local_fallback={stopped_local} detail={detail}",
+            token, chat_id,
+        )
+        slot_lbl = _format_slot_user_label(sl) if sl else ""
+        if not slot_lbl or slot_lbl.startswith(UNKNOWN_SLOT_LABEL):
+            slot_lbl = sl or unit
+        state_lbl = _service_state_label_zh(st)
+        return (
+            f"实例 {slot_lbl} 启动服务停止超时（服务状态：{state_lbl}），请稍后重试"
+            + (f"：{detail}" if detail else "")
+        )
     return ""
 
 
@@ -5310,15 +5590,15 @@ def _allocate_slot_and_port_for_launch(
         if not slot:
             return "", 0, {
                 "ok": False,
-                "msg": f"⚠️ <b>{esc(t_disp)}</b> {acct_ms} 个槽位均在运行/抢卡中，请先关停空闲槽位。",
-                "toast": f"⚠️ {t_disp} 槽位已满 ({acct_ms}/{acct_ms})",
+                "msg": f"⚠️ <b>{esc(t_disp)}</b> 已有 {acct_ms} 个实例在运行，请先停止不用的实例后再新增。",
+                "toast": f"⚠️ {t_disp} 实例数已达上限",
             }
         port = _resolve_launch_port_locked(slot, dmode, prof, forced_port, race_id, race_peers)
         if port is None:
             return "", 0, {
                 "ok": False,
-                "msg": "⚠️ 本地隧道端口池 (18090..18099) 已满，请改选「仅抢卡保活」或先释放旧槽位。",
-                "toast": "⚠️ 隧道端口池已满",
+                "msg": "⚠️ 当前可用服务通道已达上限，请改选「仅保活」或先停止不用的实例。",
+                "toast": "⚠️ 服务通道已达上限",
             }
         t_payload = _build_sniping_task_payload(
             slot, prof, res_acct, tier, sid, scfg, sup_dep, dmode, port, d_script, race_id=race_id, race_peers=race_peers
@@ -5342,7 +5622,7 @@ def _validate_launch_account_and_spec(
     acct: str, spec_id: str, all_accts: dict[str, dict]
 ) -> tuple[str, dict, str, str, dict, dict[str, object] | None]:
     if not all_accts:
-        return "", {}, "", "", {}, {"ok": False, "msg": "⚠️ 尚未在 <code>profiles.json</code> 配置 Colab 账号，请先配置后再启动抢卡。", "toast": "⚠️ 尚未配置 Colab 账号"}
+        return "", {}, "", "", {}, {"ok": False, "msg": "⚠️ 尚未在 <code>profiles.json</code> 配置 Colab 账号，请先配置后再启动实例。", "toast": "⚠️ 尚未配置 Colab 账号"}
     res_acct = resolve_account_alias(acct, all_accts) or acct
     if res_acct not in all_accts:
         return "", {}, "", "", {}, {"ok": False, "msg": f"❌ 未知账号：<code>{esc(acct)}</code>", "toast": "❌ 未知账号"}
@@ -5391,10 +5671,18 @@ def launch_slot_task(
         mark_slot_task_stopped(slot)
         invalidate_read_cache()
         err = sanitize(out, token, chat_id, 220, plain_text=True)
-        return {"ok": False, "msg": f"❌ 启动 <code>{esc(unit)}</code> 失败 (rc={rc})：<code>{esc(err)}</code>", "toast": f"❌ 启动失败 (rc={rc})"}
+        log(f"start unit failed unit={unit} slot={slot} rc={rc} err={err}", token, chat_id)
+        brief = sanitize(out, token, chat_id, 60, plain_text=True)
+        return {
+            "ok": False,
+            "msg": (
+                f"❌ 实例启动服务异常（退出码 {rc}）：<code>{esc(brief)}</code>\n"
+                "详细原因可在「📊 硬件与日志 → 技术详情」查看。"
+            ),
+            "toast": "❌ 实例启动服务异常",
+        }
 
     sp_short = str(scfg.get("short_label") or sid.upper())
-    p_tag = f":{port}" if (dmode == "deploy" and port > 0) else "纯保活"
     if not race_id:
         append_profile_log(
             prof,
@@ -5402,8 +5690,13 @@ def launch_slot_task(
             token=token, chat_id=chat_id, slot=slot,
         )
     invalidate_read_cache()
-    msg = f"🚀 已启动 <code>{esc(slot)}</code>（<b>{esc(tier)} · {esc(sp_short)} · {esc(p_tag)}</b>）抢卡任务！"
-    return {"ok": True, "slot": slot, "port": port, "tier": tier, "spec_short": sp_short, "deploy_mode": dmode, "msg": msg, "toast": f"🚀 [{slot}] 开抢 {sp_short} ({p_tag})"}
+    model_lbl = "仅保活" if dmode == "keepalive_only" else get_model_short_name(prof)
+    slot_lbl = _format_slot_user_label(slot, tier=tier, spec_short=sp_short, all_accts=all_accts)
+    msg = f"🚀 正在启动实例：<b>{esc(slot_lbl)}</b>（{esc(model_lbl)}）"
+    return {
+        "ok": True, "slot": slot, "port": port, "tier": tier, "spec_short": sp_short,
+        "deploy_mode": dmode, "msg": msg, "toast": f"🚀 正在启动 {sp_short} · {model_lbl}",
+    }
 
 
 def _start_legacy_profile_sniper(profile: dict, token: str, chat_id: str) -> tuple[str, str]:
@@ -5412,18 +5705,18 @@ def _start_legacy_profile_sniper(profile: dict, token: str, chat_id: str) -> tup
     sniper = str(profile.get("sniper_service") or "").strip()
     gpu = str(profile.get("gpu") or "L4")
     if port > 0 and check_health(port, path=_resolve_profile_health_path(profile))[0]:
-        return f"✅ <b>{esc(short_name)}</b> 已在线运行，无需重复开机", f"✅ {short_name} 已在线"
+        return f"✅ <b>{esc(short_name)}</b> 已在线运行，无需重复启动", f"✅ {short_name} 已在线"
     if systemctl_is_active(sniper) in SNIPER_BUSY_STATES:
-        return f"⏳ <b>{esc(short_name)}</b> 正在启动中", "⏳ 抢卡部署运行中"
+        return f"⏳ <b>{esc(short_name)}</b> 正在启动中", "⏳ 实例启动中"
     if not sniper:
         return "❌ 当前配置未设置启动服务", "❌ 未配置启动服务"
     rc, out = _run_systemctl("start", sniper, timeout=20)
     if rc != 0:
         err = sanitize(out, token, chat_id, 240, plain_text=True)
-        return f"❌ 启动失败 (rc={rc})：<code>{esc(err)}</code>", f"❌ 启动失败 (rc={rc})"
+        return f"❌ 实例启动服务异常：<code>{esc(err)}</code>", "❌ 实例启动服务异常"
     append_profile_log(profile, f"ACTION=up profile={profile.get('id', '')} gpu={gpu}", token=token, chat_id=chat_id)
     invalidate_read_cache()
-    return f"🚀 已开始抢 <b>{esc(gpu)}</b> 并自动部署 <b>{esc(short_name)}</b>", f"🚀 已启动抢 {gpu}"
+    return f"🚀 正在启动 <b>{esc(gpu)}</b> 实例并自动部署 <b>{esc(short_name)}</b>", f"🚀 正在启动 {gpu} 实例"
 
 
 def start_sniper_for_profile(profile: dict, token: str, chat_id: str) -> tuple[str, str]:
@@ -5507,7 +5800,7 @@ def _build_race_conflict_result(
         fb_sid=fb_sid, fb_short=str(fb_cfg.get("short_label") or fb_sid.upper()),
         fb_mode=fb_m, own_mode=own_m, all_accts=all_accts, has_common=True,
     )
-    return {"status": "conflict_spec", "text": txt, "markup": mk, "toast": f"⚠️ {scfg.get('short_label', sid)} 不在{n_word}交集卡池内"}
+    return {"status": "conflict_spec", "text": txt, "markup": mk, "toast": f"⚠️ {scfg.get('short_label', sid)} 不在{n_word}共有规格内"}
 
 
 def _handle_single_account_race(
@@ -5529,8 +5822,8 @@ def _handle_single_account_race(
         return {"status": "ok" if res_s.get("ok") else "err", "msg": str(res_s["msg"]), "toast": str(res_s["toast"])}
     return {
         "status": "single_account",
-        "msg": f"ℹ️ 当前仅配置了 1 个账号（<b>{esc(only_lbl)}</b>），无需多号竞速，可直接点选卡开抢或同号多开。",
-        "toast": "ℹ️ 当前仅配置 1 个账号，无需多号竞速",
+        "msg": f"ℹ️ 当前仅配置了 1 个账号（<b>{esc(only_lbl)}</b>），无需多账号并发，可直接选择规格启动实例或同账号多实例。",
+        "toast": "ℹ️ 当前仅配置 1 个账号，无需并发启动",
     }
 
 
@@ -5556,12 +5849,12 @@ def _reserve_race_slots_and_port(
             if not sl:
                 t_lbl = _account_display_label(aid, all_accts)
                 ms_r = int(acfg_r.get("max_slots") or load_pool_settings()[0])
-                return {}, 0, {"status": "err", "msg": f"⚠️ <b>{esc(t_lbl)}</b> 当前无空闲槽位（{ms_r}/{ms_r} 已满），无法发起{n_word}竞速。", "toast": f"⚠️ {t_lbl} 槽位已满"}
+                return {}, 0, {"status": "err", "msg": f"⚠️ <b>{esc(t_lbl)}</b> 的实例数已达上限（{ms_r} 个），无法发起{n_word}并发启动。", "toast": f"⚠️ {t_lbl} 实例数已达上限"}
             reserved_slots.add(sl)
             picked_slots[aid] = sl
         shared_port = allocate_local_port(dmode, profile=prof)
         if shared_port is None:
-            return {}, 0, {"status": "err", "msg": "⚠️ 本地隧道端口池 (18090..18099) 已满，无法分配竞速部署端口。", "toast": "⚠️ 端口池已满"}
+            return {}, 0, {"status": "err", "msg": "⚠️ 当前可用服务通道已达上限，无法为并发启动分配服务通道。", "toast": "⚠️ 服务通道已达上限"}
         race_plan = [(aid, sl, shared_port) for aid, sl in picked_slots.items()]
         _prewrite_planned_tasks_locked(race_plan, all_accts, prof, sid, scfg, sup_dep, dmode, race_id=race_id)
     return picked_slots, shared_port, None
@@ -5614,13 +5907,17 @@ def _finalize_started_race(
 ) -> dict[str, object]:
     raw_lbl = scfg.get("short_label")
     sp_short = str(raw_lbl) if raw_lbl else sid.upper()
-    p_lbl = f":{shared_port}" if (dmode == "deploy" and shared_port > 0) else "纯保活"
-    slots_disp = " vs ".join(f"<code>{esc(s)}</code>" for s in started)
+    slots_disp = " / ".join(
+        esc(_format_slot_user_label(s, spec_short=sp_short)) for s in started
+    )
     for sl in started:
         append_profile_log(prof, f"ACTION=up_race race={race_id} slot={sl} spec={sp_short} port={shared_port}", token=token, chat_id=chat_id, slot=sl)
     invalidate_read_cache()
-    msg = f"⚡ 已启动{n_word}竞速抢 <b>{esc(sp_short)}</b>（{esc(p_lbl)}）：{slots_disp}，先抢到者保留，其余槽位立即停抢防双扣！"
-    return {"status": "ok", "race_id": race_id, "slots": started, "port": shared_port, "msg": msg, "toast": f"⚡ {n_word}竞速抢 {sp_short} 已启动"}
+    msg = (
+        f"⚡ 已启动{n_word}并发启动任务：<b>{esc(sp_short)}</b>（{slots_disp}）。"
+        "首个成功实例将保留，其余并发启动任务自动取消，避免重复计费。"
+    )
+    return {"status": "ok", "race_id": race_id, "slots": started, "port": shared_port, "msg": msg, "toast": f"⚡ {n_word}并发启动 {sp_short} 已启动"}
 
 
 def start_race_task(
@@ -5636,7 +5933,7 @@ def start_race_task(
     race_accts = list(all_accts.keys())
     sid, scfg, catalog = _resolve_race_target_spec(spec_id)
     if not race_accts:
-        return {"status": "no_account", "msg": "⚠️ 尚未在 <code>profiles.json</code> 配置 Colab 账号，请先配置后再启动抢卡。", "toast": "⚠️ 尚未配置 Colab 账号"}
+        return {"status": "no_account", "msg": "⚠️ 尚未在 <code>profiles.json</code> 配置 Colab 账号，请先配置后再启动实例。", "toast": "⚠️ 尚未配置 Colab 账号"}
     if len(race_accts) < 2:
         return _handle_single_account_race(race_accts[0], all_accts, prof, sid, deploy_mode, fallback_single, token, chat_id)
 
@@ -5677,7 +5974,7 @@ def start_dual_l4_combo(profile: dict | None = None, token: str = "", chat_id: s
             sp_short = str(scfg.get("short_label") or sid.upper())
             accts_list = [a for a, c in all_accts.items() if sid in get_account_eligible_specs(a, c, cat)]
     if not all_accts:
-        return {"ok": False, "msg": "⚠️ 尚未在 <code>profiles.json</code> 配置 Colab 账号，请先配置后再启动抢卡。", "toast": "⚠️ 尚未配置 Colab 账号"}
+        return {"ok": False, "msg": "⚠️ 尚未在 <code>profiles.json</code> 配置 Colab 账号，请先配置后再启动实例。", "toast": "⚠️ 尚未配置 Colab 账号"}
     if not accts_list:
         return {"ok": False, "msg": f"⚠️ 当前已配置账号均无 <b>{esc(sp_short)}</b> 卡型权限。", "toast": f"⚠️ 无 {sp_short} 权限账号"}
     sup_c = profile_supports_spec_deploy(prof, sid)
@@ -5700,11 +5997,11 @@ def start_dual_l4_combo(profile: dict | None = None, token: str = "", chat_id: s
             if not sl:
                 t_lbl = _account_display_label(aid, all_accts)
                 ms_c = int(acfg_c.get("max_slots") or load_pool_settings()[0])
-                return {"ok": False, "msg": f"⚠️ <b>{esc(t_lbl)}</b> 无空闲槽位（{ms_c}/{ms_c} 已满），无法{n_word}同开。", "toast": f"⚠️ {t_lbl} 槽位已满"}
+                return {"ok": False, "msg": f"⚠️ <b>{esc(t_lbl)}</b> 的实例数已达上限（{ms_c} 个），无法{n_word}同时启动。", "toast": f"⚠️ {t_lbl} 实例数已达上限"}
             reserved_slots.add(sl)
             pt = allocate_local_port(dmode, reserved_ports=reserved_p, profile=prof)
             if pt is None:
-                return {"ok": False, "msg": f"⚠️ 端口池不足以同时分配 {n_cnt} 个独立隧道端口。", "toast": "⚠️ 端口池不足"}
+                return {"ok": False, "msg": f"⚠️ 当前可用服务通道不足以同时分配 {n_cnt} 个，请减少并发数后重试。", "toast": "⚠️ 服务通道不足"}
             if pt > 0:
                 reserved_p.add(pt)
             plan.append((aid, sl, pt))
@@ -5719,12 +6016,13 @@ def start_dual_l4_combo(profile: dict | None = None, token: str = "", chat_id: s
             _rollback_failed_multi_launch(all_combo_slots, started_sl, token, chat_id)
             return {"ok": False, "msg": str(res["msg"]), "toast": str(res["toast"])}
         started_sl.append(sl)
-        p_tag = f":{pt}" if pt > 0 else "纯保活"
-        launched.append(f"<code>{esc(sl)}</code> ({esc(_account_display_label(aid, all_accts))}·{esc(sp_short)}·{esc(p_tag)})")
+        launched.append(
+            f"<b>{esc(_format_slot_user_label(sl, tier=_account_display_label(aid, all_accts), spec_short=sp_short, all_accts=all_accts))}</b>"
+        )
         append_profile_log(prof, f"ACTION=up_combo slot={sl} spec={sp_short} port={pt}", token=token, chat_id=chat_id, slot=sl)
 
-    msg = f"🔥 已启动{n_word}并发各抢 1 张 <b>{esc(sp_short)}</b>（共 {len(launched)} 张独立卡）：\n• " + "\n• ".join(launched)
-    return {"ok": True, "plan": plan, "msg": msg, "toast": f"🔥 已并发开抢 {len(launched)} 张 {sp_short}"}
+    msg = f"🔥 已启动{n_word}并发启动任务 <b>{esc(sp_short)}</b>（共 {len(launched)} 个实例）：\n• " + "\n• ".join(launched)
+    return {"ok": True, "plan": plan, "msg": msg, "toast": f"🔥 已并发启动 {len(launched)} 个 {sp_short} 实例"}
 
 
 def _read_create_inflight_raw(slot: str) -> str:
@@ -6032,7 +6330,7 @@ def _release_bound_slot_runtime(
     with _BoundClaimLock():
         ok_now, fresh_prot = collect_protected_runtimes(exclude_slot=slot)
     if not ok_prot or not ok_now:
-        return [], [f"{shorten_runtime_id(bound_rt)} (兄弟槽位状态读取异常，拒绝盲删)"]
+        return [], [f"{shorten_runtime_id(bound_rt)}（其他实例状态读取异常，已拒绝直接删除）"]
     if bound_rt in (protected | fresh_prot):
         return [], []
     d_rc, d_out = run_cmd([mcp_bin, acct, "delete_runtime", json.dumps({"name": bound_rt})], timeout=60)
@@ -6226,7 +6524,8 @@ def _finalize_unbound_slot_down(
 
 
 def _format_slot_down_reply(
-    s: str, tier: str, spec_short: str, rt_ok: bool, deleted: list[str], failed: list[str], warnings: list[str]
+    s: str, tier: str, spec_short: str, rt_ok: bool, deleted: list[str], failed: list[str], warnings: list[str],
+    slot_states: list[dict] | None = None,
 ) -> tuple[str, str]:
     if failed:
         warnings.append("以下实例释放失败：" + "; ".join(failed))
@@ -6235,8 +6534,9 @@ def _format_slot_down_reply(
     elif failed:
         rt_desc = "部分释放失败"
     else:
-        rt_desc = ", ".join(deleted) if deleted else "已撤单/无独占实例"
-    msg = f"⏹ <b>已关停槽位</b> <code>{esc(s)}</code>（{esc(tier)} · {esc(spec_short)} → {esc(rt_desc)}），其他槽位不受影响。"
+        rt_desc = ", ".join(deleted) if deleted else "已取消启动或无独占实例"
+    label = _format_slot_user_label(s, tier=tier, spec_short=spec_short, slots=slot_states or None)
+    msg = f"⏹ <b>已停止实例</b> <b>{esc(label)}</b>（{esc(rt_desc)}），其他实例不受影响。"
     if warnings:
         msg += "\n⚠️ 注意：\n" + "\n".join(f"• {esc(w)}" for w in warnings)
     return msg, rt_desc
@@ -6279,12 +6579,16 @@ def execute_slot_down(
     token: str = "",
     chat_id: str = "",
     profile: dict | None = None,
+    slot_states: list[dict] | None = None,
 ) -> tuple[str, str, list[str]]:
     s = str(slot or "").strip()
     prof = profile if profile is not None else get_active_profile()[1]
     if not SAFE_ID_RE.match(s):
-        return "❌ 非法槽位名称", "非法槽位", ["invalid slot"]
+        return f"❌ 实例标识无效：{SLOT_ID_HINT}。", "实例标识无效", ["invalid slot"]
     all_accts = _safe_load_accounts(prof)
+    disp_states = (
+        [x for x in slot_states if isinstance(x, dict)] if slot_states is not None else _active_display_slot_states(prof)
+    )
     remove_file_if_exists(f"{KA_DIR}/want/{s}")
     _stop_active_slot_swap(s)
     pre_inf, pre_raw = _snapshot_slot_inflight(s)
@@ -6304,7 +6608,7 @@ def execute_slot_down(
         )
         warnings.extend(extra_w)
 
-    msg, rt_desc = _format_slot_down_reply(s, tier, spec_short, rt_ok, deleted, failed, warnings)
+    msg, rt_desc = _format_slot_down_reply(s, tier, spec_short, rt_ok, deleted, failed, warnings, disp_states)
     append_profile_log(prof, f"ACTION=down_slot slot={s} gpu={spec_short} released={rt_desc}", token=token, chat_id=chat_id, slot=s)
     invalidate_read_cache()
     return msg, rt_desc, warnings
@@ -6430,7 +6734,7 @@ def _execute_unconfigured_local_all_down(prof: dict, token: str, chat_id: str) -
     for pt in load_pool_settings()[1]:
         cleanup_relay_port(pt)
     invalidate_read_cache()
-    msg = "🛑 <b>已一键关机</b>：已清理本地抢卡任务与隧道端口（尚未在 <code>profiles.json</code> 配置 Colab 账号）。"
+    msg = "🛑 <b>已停止全部实例</b>：已清理本地启动任务与服务通道（尚未在 <code>profiles.json</code> 配置 Colab 账号）。"
     if warnings:
         msg += "\n⚠️ 注意：\n" + "\n".join(f"• {esc(w)}" for w in warnings)
     return msg, "无活跃实例", warnings
@@ -6463,7 +6767,7 @@ def _format_all_down_reply(
     bal_str = f"{acct_usage['balance']} CU" if acct_usage.get("ok") else f"查询失败 ({acct_usage.get('error', '')})"
     gpu = str(prof.get("spec_short") or prof.get("gpu") or "L4")
     append_profile_log(prof, f"ACTION=down profile={prof.get('id', '')} gpu={gpu} released={rt_desc}", token=token, chat_id=chat_id)
-    msg = f"🛑 <b>已一键关机</b>：已停抢并释放全部目标实例（{esc(rt_desc)}），当前余额：<b>{esc(bal_str)}</b>"
+    msg = f"🛑 <b>已停止全部实例</b>：已释放全部目标实例（{esc(rt_desc)}），当前余额：<b>{esc(bal_str)}</b>"
     if warnings:
         msg += "\n⚠️ 注意：\n" + "\n".join(f"• {esc(w)}" for w in warnings)
     return msg, rt_desc, warnings
@@ -6594,12 +6898,12 @@ def execute_account_handover(
         if release_failed:
             reason = rt_desc
         elif sniper_unstopped:
-            reason = f"抢卡服务未停稳 ({sniper_state})"
+            reason = f"实例启动服务仍在运行（{_service_state_label_zh(sniper_state)}）"
         else:
-            reason = f"关机告警 ({warnings[0]})"
-        warn_tail = f"（{warnings[0]}）" if (warnings and not reason.startswith("关机告警")) else ""
-        note = f"切号已阻断：旧号 {cur_tier} ({cur_acct}) 未确认释放 [{reason}]{warn_tail}，保留当前账号防漏费"
-        toast = f"❌ 旧号释放失败 ({reason})，已阻断切号"
+            reason = f"停止实例告警（{warnings[0]}）"
+        warn_tail = f"（{warnings[0]}）" if (warnings and not reason.startswith("停止实例告警")) else ""
+        note = f"账号切换已阻断：旧账号 {cur_tier} ({cur_acct}) 未确认释放 [{reason}]{warn_tail}，已保留当前账号避免重复计费"
+        toast = f"❌ 旧账号释放失败（{reason}），已阻断账号切换"
         return False, cur_profile, note, toast
 
     set_active_account(resolved)
@@ -6613,11 +6917,11 @@ def execute_account_handover(
     _, new_profile, _ = get_active_profile()
     if auto_up:
         _, up_toast = start_sniper_for_profile(new_profile, token, chat_id)
-        note = f"已停旧号 {cur_tier} ({rt_desc}) → 切至 {target_tier} ({resolved})；{up_toast}"
-        toast = f"🔄 已切至 {target_tier} 并启动抢卡"
+        note = f"已停止旧账号 {cur_tier} ({rt_desc}) → 切至 {target_tier} ({resolved})；{up_toast}"
+        toast = f"🔄 已切至 {target_tier} 并启动实例"
         return True, new_profile, note, toast
-    note = f"已停旧号 {cur_tier} ({rt_desc}) → 切至 {target_tier} ({resolved})" + (f"（{fb_note}）" if fb_note else "")
-    toast = f"✅ 已停旧号并切至 {target_tier}"
+    note = f"已停止旧账号 {cur_tier} ({rt_desc}) → 切至 {target_tier} ({resolved})" + (f"（{fb_note}）" if fb_note else "")
+    toast = f"✅ 已停止旧账号并切至 {target_tier}"
     return True, new_profile, note, toast
 
 
@@ -6635,19 +6939,20 @@ def handle_help(profile: dict) -> str:
     tier = get_account_tier(profile)
     recipe = get_short_recipe(profile)
     return (
-        "🤖 <b>Kestrel · Colab 多槽位控制台指令说明</b>\n\n"
+        "🤖 <b>Kestrel · Colab 多实例控制台指令说明</b>\n\n"
         "<code>/panel</code> — 发送控制面板卡片（零命令按钮操作）\n"
-        "<code>/up</code> — 用默认账号+默认卡型新增开抢 1 张卡\n"
-        "<code>/race [卡型]</code> — 多号竞速抢 1 张交集卡（先抢到者保留）\n"
-        "<code>/down [all|槽位]</code> — 关机停费（默认全停，或单独停指定槽位）\n"
-        "<code>/status</code> — 查看全部槽位状态与 CU 余额\n"
-        "<code>/hw</code> — 并发查看全部在线槽位硬件占用\n"
-        "<code>/logs</code> — 查看多槽位归并运行记录与时间线\n"
-        "<code>/spec [卡型]</code> — 查看或切换默认硬件卡型（兼容 <code>/specs</code>）\n"
-        "<code>/switch [槽位] [模型]</code> — 不退卡原机热切在线槽位模型\n"
-        "<code>/redeploy [槽位]</code> — 不退卡原机强制重部署或自愈隧道\n"
+        "<code>/up</code> — 用默认账号与默认卡型启动 1 个实例\n"
+        "<code>/race [卡型]</code> — 多账号并发启动同一规格实例（首个成功者保留）\n"
+        "<code>/down [all|实例标识]</code> — 停止实例（默认全部停止，或单独停止指定实例）\n"
+        "<code>/status</code> — 查看全部实例状态与 CU 余额\n"
+        "<code>/hw</code> — 并发查看全部在线实例硬件占用\n"
+        "<code>/logs</code> — 查看多实例归并运行记录与时间线\n"
+        "<code>/spec [卡型]</code> — 查看或切换默认硬件规格（兼容 <code>/specs</code>）\n"
+        "<code>/switch [实例标识] [模型]</code> — 在线切换模型（保留实例）\n"
+        "<code>/redeploy [实例标识]</code> — 重新部署服务或恢复连接\n"
         "<code>/account [账号]</code> — 切换默认 Colab 账号\n"
         "<code>/help</code> — 查看指令说明\n\n"
+        f"📌 <b>实例标识</b>：{esc(SLOT_ID_HINT)}（<code>/down</code>、<code>/switch</code>、<code>/redeploy</code> 均使用同一标识）\n\n"
         f"📌 <b>当前默认</b>：{esc(short_name)}（{esc(tier)} · {esc(gpu)}"
         + (f" · {esc(recipe)}" if recipe else "")
         + "）"
@@ -6796,7 +7101,7 @@ def _handle_spec_command(arg: str, profile: dict, token: str, chat_id: str) -> N
         scfg = catalog[sid]
         send_message(
             token, chat_id,
-            f"❌ 当前默认账号 <b>{esc(tier)}</b> 无权选择 <b>{esc(scfg.get('label', sid))}</b>（可在组合抢卡菜单中直接给 Ultra 加抢该卡）。",
+            f"❌ 当前默认账号 <b>{esc(tier)}</b> 无权选择 <b>{esc(scfg.get('label', sid))}</b>（可在组合菜单中直接为其他账号新增该规格实例）。",
             with_keyboard=True,
         )
         return
@@ -6879,7 +7184,7 @@ def _register_and_reap_swap_proc(
                     send_message(
                         token,
                         chat_id,
-                        f"⚠️ 槽位 <code>{esc(slot)}</code> 原机换模未启动：槽位锁忙（EXIT_LOCK_BUSY={EXIT_LOCK_BUSY}），请等待在途任务完成后再重试。",
+                        f"⚠️ 实例 <b>{esc(_format_slot_user_label(slot, slots=_active_display_slot_states() or None))}</b> 在线切换模型未启动：当前实例正忙，请稍后重试。",
                     )
 
     threading.Thread(target=_reap, name=f"reap-swap-{proc.pid}", daemon=True).start()
@@ -6908,23 +7213,24 @@ def dispatch_slot_hot_swap(
     if t_pid not in all_profiles:
         return {"ok": False, "msg": f"❌ 未找到模型配置：<code>{esc(t_pid)}</code>", "toast": "❌ 未找到目标模型"}
 
-    sinfo = _resolve_bound_slot_for_swap(slot, get_swappable_bound_slots(prof))
+    bound_slots = get_swappable_bound_slots(prof)
+    sinfo = _resolve_bound_slot_for_swap(slot, bound_slots)
     if sinfo is None:
-        return {"ok": False, "msg": f"⚠️ 槽位 <code>{esc(slot)}</code> 当前未绑卡在线，无法原机换模。", "toast": "⚠️ 槽位未绑卡在线"}
+        return {"ok": False, "msg": f"⚠️ 实例 <b>{esc(_format_slot_user_label(slot, slots=bound_slots))}</b> 当前不在线或未绑定实例，无法在线切换模型。\nℹ️ {esc(SLOT_ID_HINT)}。", "toast": "⚠️ 实例不在线"}
 
     eff_slot = str(sinfo["slot"])
     target_prof = all_profiles[t_pid]
     if not profile_supports_spec_deploy(target_prof, str(sinfo["spec_id"])):
         return {
             "ok": False,
-            "msg": f"❌ 模型 <b>{esc(get_model_short_name(target_prof))}</b> 未配置启动脚本或不兼容当前槽位卡型 <b>{esc(sinfo['spec_short'])}</b>。",
+            "msg": f"❌ 模型 <b>{esc(get_model_short_name(target_prof))}</b> 未配置启动脚本或不兼容当前实例卡型 <b>{esc(sinfo['spec_short'])}</b>。",
             "toast": "❌ 模型与当前卡型不兼容",
         }
     if _is_slot_switch_lock_busy(eff_slot):
         return {
             "ok": False,
-            "msg": f"⏳ 槽位 <code>{esc(eff_slot)}</code> 已有在途原机换模任务，请等待其完成。",
-            "toast": f"⏳ [{eff_slot}] 正在换模中",
+            "msg": "⏳ 该实例已有在线的模型切换任务，请稍后重试。",
+            "toast": "⏳ 正在切换模型",
         }
 
     hot_swap_py = _resolve_repo_tool(HOT_SWAP_SCRIPT, "scripts/hot_swap.py")
@@ -6958,23 +7264,23 @@ def dispatch_slot_hot_swap(
         "profile_id": t_pid,
         "pid": proc.pid,
         "msg": (
-            f"🔄 已在后台启动 <code>{esc(eff_slot)}</code> 原机换模 → <b>{esc(tgt_name)}</b>\n"
-            "• 阶段 1：后台预拉取新模型（当前服务不断流）\n"
-            "• 阶段 2：原机切流并探活（失败自动回滚，绝不退卡）"
+            f"🔄 已在后台为 <b>{esc(_format_slot_user_label(eff_slot, tier=str(sinfo.get('tier') or ''), spec_short=str(sinfo.get('spec_short') or ''), slots=bound_slots))}</b> 在线切换模型 → <b>{esc(tgt_name)}</b>\n"
+            "• 阶段 1：后台预拉取新模型（当前服务不中断）\n"
+            "• 阶段 2：原机切换服务并探活（失败自动回滚，实例始终保留）"
         ),
-        "toast": f"🔄 [{eff_slot}] 热切 → {tgt_name}",
+        "toast": f"🔄 在线切换模型 → {tgt_name}",
     }
 
 
 def _build_swap_entry_card(profile: dict) -> tuple[str, dict, str]:
     bound_slots = get_swappable_bound_slots(profile)
     if len(bound_slots) != 1:
-        toast = "🔄 请选择要换模的在线槽位" if bound_slots else "⚪ 当前无已绑卡在线槽位"
+        toast = "🔄 请选择要切换模型的在线实例" if bound_slots else "⚪ 当前无在线的已绑定实例"
         return build_swap_slots_text(bound_slots), build_swap_slots_markup(bound_slots), toast
     sinfo = bound_slots[0]
     _, all_p = load_profiles_config()
     compat = get_compatible_deploy_profiles(str(sinfo["spec_id"]), all_p)
-    txt = build_swap_profiles_text(sinfo, compat)
+    txt = build_swap_profiles_text(sinfo, compat, bound_slots)
     mk = build_swap_profiles_markup(
         str(sinfo["slot"]),
         compat,
@@ -6984,7 +7290,7 @@ def _build_swap_entry_card(profile: dict) -> tuple[str, dict, str]:
         running_profile_id=str(sinfo.get("running_profile_id") or ""),
         is_llama_swap=bool(sinfo.get("is_llama_swap")),
     )
-    return txt, mk, f"🔄 请为 {sinfo['slot']} 选择目标模型"
+    return txt, mk, f"🔄 请为 {_format_slot_user_label(str(sinfo['slot']), tier=str(sinfo.get('tier') or ''), spec_short=str(sinfo.get('spec_short') or ''), slots=bound_slots)} 选择目标模型"
 
 
 def _handle_switch_command(arg: str, profile: dict, token: str, chat_id: str) -> None:
@@ -6998,12 +7304,12 @@ def _handle_switch_command(arg: str, profile: dict, token: str, chat_id: str) ->
     if len(tokens) == 1:
         bound_slots = get_swappable_bound_slots(profile)
         if not bound_slots:
-            send_message(token, chat_id, "⚪ 当前无已绑卡在线槽位，请先通过 /up 抢到卡后再执行 /switch。", with_keyboard=True)
+            send_message(token, chat_id, "⚪ 当前无在线的已绑定实例，请先通过 /up 启动实例后再执行 /switch。", with_keyboard=True)
             return
         if len(bound_slots) > 1:
             txt = (
-                f"ℹ️ 当前有 <b>{len(bound_slots)}</b> 个在线槽位，请指定槽位："
-                f"<code>/switch &lt;slot&gt; {esc(tokens[0])}</code>，或点击下方菜单选择："
+                f"ℹ️ 当前有 <b>{len(bound_slots)}</b> 个在线实例，请指定目标实例："
+                f"<code>/switch &lt;实例标识&gt; {esc(tokens[0])}</code>，或点击下方菜单选择：\n{esc(SLOT_ID_HINT)}。"
             )
             send_message(token, chat_id, txt, reply_markup=build_swap_slots_markup(bound_slots))
             return
@@ -7017,16 +7323,17 @@ def _handle_switch_command(arg: str, profile: dict, token: str, chat_id: str) ->
 
 
 def _render_slot_swap_profile_picker(
-    sinfo: dict, multi_slot: bool, msg_id: object, cb_id: str, token: str, chat_id: str
+    sinfo: dict, multi_slot: bool, msg_id: object, cb_id: str, token: str, chat_id: str,
+    slots: list[dict] | None = None,
 ) -> None:
     _, all_p = load_profiles_config()
     compat = get_compatible_deploy_profiles(str(sinfo["spec_id"]), all_p)
-    answer_callback_query(None, token, chat_id, cb_id, text=f"🔄 请为 {sinfo['slot']} 选择目标模型")
+    answer_callback_query(None, token, chat_id, cb_id, text=f"🔄 请为 {_format_slot_user_label(str(sinfo['slot']), tier=str(sinfo.get('tier') or ''), spec_short=str(sinfo.get('spec_short') or ''), slots=slots)} 选择目标模型")
     _edit_or_send(
         msg_id,
         token,
         chat_id,
-        build_swap_profiles_text(sinfo, compat),
+        build_swap_profiles_text(sinfo, compat, slots),
         build_swap_profiles_markup(
             str(sinfo["slot"]),
             compat,
@@ -7057,21 +7364,21 @@ def _handle_swap_callback(action: str, msg_id: object, cb_id: str, token: str, c
         return
     bound_slots = get_swappable_bound_slots(profile)
     if action == "sw_slots":
-        answer_callback_query(None, token, chat_id, cb_id, text="🔄 请选择目标在线槽位")
+        answer_callback_query(None, token, chat_id, cb_id, text="🔄 请选择目标在线实例")
         _edit_or_send(msg_id, token, chat_id, build_swap_slots_text(bound_slots), build_swap_slots_markup(bound_slots))
         return
     if action.startswith("sw_slot:"):
         sinfo = _resolve_bound_slot_for_swap(action.split(":", 1)[1].strip(), bound_slots)
         if sinfo is None:
-            answer_callback_query(None, token, chat_id, cb_id, text="⚠️ 该槽位已离线或释放", show_alert=True)
+            answer_callback_query(None, token, chat_id, cb_id, text="⚠️ 该实例已离线或已释放", show_alert=True)
             _refresh_panel_msg(msg_id, token, chat_id, profile)
             return
-        _render_slot_swap_profile_picker(sinfo, len(bound_slots) > 1, msg_id, cb_id, token, chat_id)
+        _render_slot_swap_profile_picker(sinfo, len(bound_slots) > 1, msg_id, cb_id, token, chat_id, bound_slots)
         return
     _, all_p = load_profiles_config()
     sinfo, t_pid = resolve_swap_callback_token(action.split(":", 1)[1].strip(), bound_slots, all_p)
     if sinfo is None or not t_pid:
-        answer_callback_query(None, token, chat_id, cb_id, text="⚠️ 槽位或模型状态已变更，请重新选择", show_alert=True)
+        answer_callback_query(None, token, chat_id, cb_id, text="⚠️ 实例或模型状态已变更，请重新选择", show_alert=True)
         _refresh_panel_msg(msg_id, token, chat_id, profile)
         return
     res = dispatch_slot_hot_swap(
@@ -7101,6 +7408,16 @@ def _resolve_redeploy_profile_id(
     return str(sinfo.get("profile_id") or "").strip()
 
 
+def _redeploy_menu_slots(slots: list[dict]) -> list[dict]:
+    """重新部署菜单渲染条目：有降级实例时只列降级实例，无降级时渲染全量。"""
+    return _degraded_bound_slots(slots) or slots
+
+
+def _redeploy_display_slots(slots: list[dict], all_slots: list[dict] | None) -> list[dict]:
+    """展示编号口径：优先用全量已绑定实例，保证与主面板/停止/换模菜单编号一致。"""
+    return all_slots if isinstance(all_slots, list) and all_slots else slots
+
+
 def dispatch_slot_redeploy(
     slot: str,
     profile: dict | None = None,
@@ -7109,17 +7426,18 @@ def dispatch_slot_redeploy(
 ) -> dict[str, object]:
     prof = profile if profile is not None else get_active_profile()[1]
     _, all_profiles = load_profiles_config()
-    sinfo = _resolve_bound_slot_for_swap(slot, get_swappable_bound_slots(prof))
+    bound_slots = get_swappable_bound_slots(prof)
+    sinfo = _resolve_bound_slot_for_swap(slot, bound_slots)
     if sinfo is None:
-        return {"ok": False, "msg": f"⚠️ 槽位 <code>{esc(slot)}</code> 当前未绑卡在线，无法原机重部署。", "toast": "⚠️ 槽位未绑卡在线"}
+        return {"ok": False, "msg": f"⚠️ 实例 <b>{esc(_format_slot_user_label(slot, slots=bound_slots))}</b> 当前不在线或未绑定实例，无法重新部署服务。\nℹ️ {esc(SLOT_ID_HINT)}。", "toast": "⚠️ 实例不在线"}
     eff_slot = str(sinfo["slot"])
     t_pid = _resolve_redeploy_profile_id(sinfo, prof, all_profiles)
     if not t_pid:
         return {
             "ok": False,
             "msg": (
-                f"❌ 槽位 <code>{esc(eff_slot)}</code> 尚未关联可部署模型，请发送 "
-                f"<code>/switch {esc(eff_slot)} &lt;profile&gt;</code> 选择目标配置。"
+                f"❌ 实例 <b>{esc(_format_slot_user_label(eff_slot, tier=str(sinfo.get('tier') or ''), spec_short=str(sinfo.get('spec_short') or ''), slots=bound_slots))}</b> 尚未关联可部署模型，请发送 "
+                f"<code>/switch &lt;实例标识&gt; &lt;profile&gt;</code> 选择目标模型配置。\nℹ️ {esc(SLOT_ID_HINT)}。"
             ),
             "toast": "❌ 未关联可部署模型",
         }
@@ -7128,29 +7446,35 @@ def dispatch_slot_redeploy(
         return res
     tgt_name = get_model_short_name(all_profiles[t_pid])
     res["msg"] = (
-        f"🩹 已在后台启动 <code>{esc(eff_slot)}</code> 原机重部署 → <b>{esc(tgt_name)}</b>\n"
-        "• 强制重拉远端服务与本地反向隧道（全程保留已绑显卡，绝不退卡）"
+        f"🩹 已在后台为 <b>{esc(_format_slot_user_label(eff_slot, tier=str(sinfo.get('tier') or ''), spec_short=str(sinfo.get('spec_short') or ''), slots=bound_slots))}</b> 重新部署服务 → <b>{esc(tgt_name)}</b>\n"
+        "• 重新部署远端服务与本地反向隧道（实例始终保留）"
     )
-    res["toast"] = f"🩹 [{eff_slot}] 原机重部署 → {tgt_name}"
+    res["toast"] = f"🩹 重新部署服务 → {tgt_name}"
     return res
 
 
-def build_redeploy_slots_text(slots: list[dict]) -> str:
-    if not slots:
-        return "🩹 <b>原机重部署（不退卡）</b>\n\n⚪ 当前无已绑卡槽位可重部署。"
-    lines = ["🩹 <b>原机重部署 · 选择目标槽位</b>", "", "点击要强制重拉远端服务与反向隧道的槽位（保留已绑显卡与保活心跳）："]
-    for s in slots:
-        st = "部署失败" if s.get("state") == "deploy_failed" else ("隧道失联" if s.get("state") == "tunnel_down" else "在线")
-        cur = "纯保活" if _is_keepalive_only_slot(s) else (s.get("display_badge") or s.get("profile_short") or "默认")
-        lines.append(f"• <code>{esc(s['slot'])}</code> · {esc(s['tier'])}·<b>{esc(s['spec_short'])}</b> ({st} · {esc(str(cur))})")
+def build_redeploy_slots_text(slots: list[dict], all_slots: list[dict] | None = None) -> str:
+    entries = _redeploy_menu_slots(slots)
+    if not entries:
+        return "🩹 <b>重新部署服务（保留实例）</b>\n\n⚪ 当前无可重新部署的已绑定实例。"
+    lines = ["🩹 <b>重新部署服务 · 选择目标实例</b>", "", "点击要重新部署远端服务与反向隧道的实例（保留实例与保活心跳）："]
+    disp_map = _build_slot_display_map(_redeploy_display_slots(slots, all_slots))
+    for s in entries:
+        st = _slot_state_label_zh(s.get("state")) or "运行中"
+        cur = "仅保活" if _is_keepalive_only_slot(s) else (s.get("display_badge") or s.get("profile_short") or "默认")
+        label = disp_map.get(str(s.get("slot") or "")) or "实例"
+        lines.append(f"• <b>{esc(label)}</b>（{esc(st)} · {esc(str(cur))}）")
     return "\n".join(lines)
 
 
-def build_redeploy_slots_markup(slots: list[dict]) -> dict:
+def build_redeploy_slots_markup(slots: list[dict], all_slots: list[dict] | None = None) -> dict:
+    entries = _redeploy_menu_slots(slots)
     rows: list[list[dict[str, str]]] = []
-    for s in slots:
-        st = "部署失败" if s.get("state") == "deploy_failed" else ("隧道失联" if s.get("state") == "tunnel_down" else "重拉")
-        lbl = f"🩹 {s['slot']} ({s['tier']}·{s['spec_short']} · {st})"
+    disp_map = _build_slot_display_map(_redeploy_display_slots(slots, all_slots))
+    for s in entries:
+        st = _slot_state_label_zh(s.get("state")) or "重新部署"
+        label = disp_map.get(str(s.get("slot") or "")) or "实例"
+        lbl = f"🩹 {label}（{st}）"
         rows.append([{"text": lbl[:60], "callback_data": f"rd_slot:{s['slot']}"}])
     rows.append([{"text": "↩️ 返回控制台", "callback_data": "refresh"}])
     return {"inline_keyboard": rows}
@@ -7162,25 +7486,34 @@ def _handle_redeploy_command(arg: str, profile: dict, token: str, chat_id: str) 
         res = dispatch_slot_redeploy(tokens[0], profile=profile, token=token, chat_id=chat_id)
         send_message(token, chat_id, str(res["msg"]), with_keyboard=True)
         return
-    bound_slots = get_swappable_bound_slots(profile)
-    cands = _degraded_bound_slots(bound_slots) or bound_slots
+    bound = get_swappable_bound_slots(profile)
+    cands = _redeploy_menu_slots(bound)
     if not cands:
-        send_message(token, chat_id, "⚪ 当前无已绑卡在线槽位，请先通过 /up 抢到卡后再执行 /redeploy。", with_keyboard=True)
+        send_message(token, chat_id, "⚪ 当前无在线的已绑定实例，请先通过 /up 启动实例后再执行 /redeploy。", with_keyboard=True)
         return
     if len(cands) == 1:
         res = dispatch_slot_redeploy(str(cands[0]["slot"]), profile=profile, token=token, chat_id=chat_id)
         send_message(token, chat_id, str(res["msg"]), with_keyboard=True)
         return
-    send_message(token, chat_id, build_redeploy_slots_text(cands), reply_markup=build_redeploy_slots_markup(cands))
+    send_message(
+        token,
+        chat_id,
+        build_redeploy_slots_text(cands, all_slots=bound),
+        reply_markup=build_redeploy_slots_markup(cands, all_slots=bound),
+    )
 
 
 def _handle_redeploy_callback(action: str, msg_id: object, cb_id: str, token: str, chat_id: str) -> None:
     _, profile, _ = get_active_profile()
     if action == "rd_menu":
-        bound_slots = get_swappable_bound_slots(profile)
-        cands = _degraded_bound_slots(bound_slots) or bound_slots
-        answer_callback_query(None, token, chat_id, cb_id, text="🩹 请选择要原机重部署的槽位")
-        _edit_or_send(msg_id, token, chat_id, build_redeploy_slots_text(cands), build_redeploy_slots_markup(cands))
+        bound = get_swappable_bound_slots(profile)
+        cands = _redeploy_menu_slots(bound)
+        answer_callback_query(None, token, chat_id, cb_id, text="🩹 请选择要重新部署服务的实例")
+        _edit_or_send(
+            msg_id, token, chat_id,
+            build_redeploy_slots_text(cands, all_slots=bound),
+            build_redeploy_slots_markup(cands, all_slots=bound),
+        )
         return
     slot = action.split(":", 1)[1].strip()
     res = dispatch_slot_redeploy(slot, profile=profile, token=token, chat_id=chat_id)
@@ -7210,10 +7543,10 @@ def _handle_bottom_keyboard_button(stripped: str, profile: dict, token: str, cha
     if stripped == "🔄 查状态":
         send_message(token, chat_id, handle_status(profile, token, chat_id), with_keyboard=True)
         return True
-    if stripped == "🚀 一键开机":
+    if stripped == "🚀 启动实例":
         _send_up_result(profile, token, chat_id)
         return True
-    if stripped == "🛑 一键关机":
+    if stripped == "🛑 停止实例":
         slots = discover_slot_states(profile)
         send_message(token, chat_id, build_down_menu_text(slots), reply_markup=build_down_menu_markup(slots))
         return True
@@ -7373,13 +7706,13 @@ def _handle_launch_callback(action: str, msg_id: object, cb_id: str, token: str,
     _, catalog = load_hardware_catalog()
 
     if action == "launch_menu":
-        answer_callback_query(None, token, chat_id, cb_id, text="🚀 请选择抢卡模式或加抢卡型")
+        answer_callback_query(None, token, chat_id, cb_id, text="🚀 请选择启动方式或新增实例规格")
         _edit_or_send(msg_id, token, chat_id, build_launch_menu_text(profile), build_launch_menu_markup(profile))
         return
 
     if action == "ln_race_menu":
         if len(all_accts) < 2:
-            answer_callback_query(None, token, chat_id, cb_id, text="ℹ️ 当前仅配置 1 个账号，已切换至单号抢卡菜单")
+            answer_callback_query(None, token, chat_id, cb_id, text="ℹ️ 当前仅配置 1 个账号，已切换至单账号启动菜单")
             _edit_or_send(msg_id, token, chat_id, build_launch_menu_text(profile), build_launch_menu_markup(profile))
             return
         common = compute_visible_specs(list(all_accts.keys()), all_accts, catalog)
@@ -7389,7 +7722,7 @@ def _handle_launch_callback(action: str, msg_id: object, cb_id: str, token: str,
             _edit_or_send(msg_id, token, chat_id, txt_c, mk_c)
             return
         tdesc = " + ".join(_account_display_label(k, all_accts) for k in all_accts)
-        answer_callback_query(None, token, chat_id, cb_id, text="⚡ 请选择多号交集竞速卡型")
+        answer_callback_query(None, token, chat_id, cb_id, text="⚡ 请选择多账号交集规格")
         _edit_or_send(msg_id, token, chat_id, build_launch_race_menu_text(common, catalog, tdesc, len(all_accts)), build_launch_race_menu_markup(common, catalog, profile))
         return
 
@@ -7420,8 +7753,8 @@ def _handle_launch_callback(action: str, msg_id: object, cb_id: str, token: str,
         albl = _account_display_label(aid, all_accts)
         scope_lbl = albl if f"({aid})" in albl else f"{albl} ({aid})"
         vis = get_account_eligible_specs(aid, acfg, catalog)
-        answer_callback_query(None, token, chat_id, cb_id, text=f"➕ 请为 {albl} 选择要加抢的卡型")
-        txt = build_specs_text(vis, catalog, str(profile.get("spec_id") or "l4"), scope_lbl, title_prefix=f"➕ <b>给 {esc(albl)} 选卡加抢 1 张</b>")
+        answer_callback_query(None, token, chat_id, cb_id, text=f"➕ 请为 {albl} 选择要新增的卡型")
+        txt = build_specs_text(vis, catalog, str(profile.get("spec_id") or "l4"), scope_lbl, title_prefix=f"➕ <b>给 {esc(albl)} 新增 1 个实例</b>")
         _edit_or_send(msg_id, token, chat_id, txt, build_launch_acct_specs_markup(aid, vis, catalog, profile))
         return
 
@@ -7433,37 +7766,47 @@ def _handle_down_callback(action: str, msg_id: object, cb_id: str, token: str, c
     _, profile, _ = get_active_profile()
     if action == "down_menu":
         slots = discover_slot_states(profile)
-        answer_callback_query(None, token, chat_id, cb_id, text="🛑 请选择单槽位关停或一键全停")
+        answer_callback_query(None, token, chat_id, cb_id, text="🛑 请选择要停止的实例或停止全部")
         _edit_or_send(msg_id, token, chat_id, build_down_menu_text(slots), build_down_menu_markup(slots))
         return
 
     if action.startswith("down_slot_ask:"):
         slot = action.split(":", 1)[1].strip()
-        sinfo = next((x for x in discover_slot_states(profile) if x["slot"] == slot), None)
-        answer_callback_query(None, token, chat_id, cb_id, text=f"⚠️ 请确认是否关停 {slot}")
-        _edit_or_send(msg_id, token, chat_id, build_slot_down_confirm_text(slot, sinfo), build_slot_down_confirm_markup(slot))
+        slots = discover_slot_states(profile)
+        sinfo = next((x for x in slots if x["slot"] == slot), None)
+        label = _format_slot_user_label(
+            slot, tier=str((sinfo or {}).get("tier") or ""), spec_short=str((sinfo or {}).get("spec_short") or ""),
+            slots=slots,
+        )
+        answer_callback_query(None, token, chat_id, cb_id, text=f"⚠️ 请确认是否停止 {label}")
+        _edit_or_send(
+            msg_id, token, chat_id,
+            build_slot_down_confirm_text(slot, sinfo, slots),
+            build_slot_down_confirm_markup(slot, slots),
+        )
         return
 
     if action.startswith("down_slot_ok:"):
         slot = action.split(":", 1)[1].strip()
-        answer_callback_query(None, token, chat_id, cb_id, text=f"⏹ 正在关停 {slot}...")
-        _, rt_desc, warns = execute_slot_down(slot, token=token, chat_id=chat_id, profile=profile)
-        note = f"已关停 {slot} ({rt_desc})" + (f"；告警: {warns[0]}" if warns else "")
+        slots = discover_slot_states(profile)
+        answer_callback_query(None, token, chat_id, cb_id, text="⏹ 正在停止实例...")
+        _, rt_desc, warns = execute_slot_down(slot, token=token, chat_id=chat_id, profile=profile, slot_states=slots)
+        note = f"已停止 {_format_slot_user_label(slot, slots=slots)}（{rt_desc}）" + (f"；告警: {warns[0]}" if warns else "")
         _refresh_panel_msg(msg_id, token, chat_id, profile, note=note)
         return
 
     if action in ("down_ask", "down_all_ask"):
         slots = discover_slot_states(profile)
-        answer_callback_query(None, token, chat_id, cb_id, text="⚠️ 请确认是否全部关机停费")
+        answer_callback_query(None, token, chat_id, cb_id, text="⚠️ 请确认是否停止全部实例")
         _edit_or_send(msg_id, token, chat_id, build_down_confirm_text(profile, slots), build_down_confirm_markup(slots))
         return
 
     if action in ("down_confirm", "down_all_ok"):
         slots = discover_slot_states(profile)
-        toast = "🛑 正在停抢并释放全部显卡..." if slots else "🧹 当前无活跃槽位，已执行兜底清场"
+        toast = "🛑 正在停止全部实例并释放算力..." if slots else "🧹 当前无活跃实例，已清理全账号残留实例"
         answer_callback_query(None, token, chat_id, cb_id, text=toast)
         _, rt_desc, warnings = execute_all_down(profile=profile, token=token, chat_id=chat_id)
-        note = f"已全部关机释放 ({rt_desc})" + (f"；告警: {warnings[0]}" if warnings else "")
+        note = f"已停止全部实例（{rt_desc}）" + (f"；告警: {warnings[0]}" if warnings else "")
         _refresh_panel_msg(msg_id, token, chat_id, profile, note=note)
 
 
@@ -7492,7 +7835,7 @@ def _handle_up_callback(msg_id: object, cb_id: str, token: str, chat_id: str) ->
 def _handle_hw_or_logs_callback(action: str, msg_id: object, cb_id: str, token: str, chat_id: str) -> None:
     _, profile, _ = get_active_profile()
     if action == "hw":
-        answer_callback_query(None, token, chat_id, cb_id, text="📊 正在并发采集在线槽位硬件占用...")
+        answer_callback_query(None, token, chat_id, cb_id, text="📊 正在并发采集在线实例硬件占用...")
         stats = fetch_all_hw_stats(profile, token=token, chat_id=chat_id)
         _edit_or_send(msg_id, token, chat_id, build_hw_text(profile, stats, token, chat_id), build_hw_markup())
         return
@@ -7503,7 +7846,7 @@ def _handle_hw_or_logs_callback(action: str, msg_id: object, cb_id: str, token: 
 def _handle_hwlogs_or_prefs_callback(action: str, msg_id: object, cb_id: str, token: str, chat_id: str) -> None:
     _, profile, _ = get_active_profile()
     if action == "prefs":
-        answer_callback_query(None, token, chat_id, cb_id, text="⚙️ 偏好 / 开机配置")
+        answer_callback_query(None, token, chat_id, cb_id, text="⚙️ 偏好 / 启动配置")
         _edit_or_send(msg_id, token, chat_id, build_prefs_text(profile), build_prefs_markup(profile))
         return
     answer_callback_query(None, token, chat_id, cb_id, text="📊 正在采集硬件与运行记录...")
@@ -7614,7 +7957,7 @@ def _resolve_idle_slot_summary(slot: str, profile: dict | None = None) -> tuple[
     profiles_map = _safe_load_raw_profiles_map()
     model_short = _resolve_profile_short_badge(prof_id, profiles_map, dep_mode or "deploy")
     if not model_short:
-        model_short = "纯保活" if dep_mode == "keepalive_only" else get_model_short_name(prof)
+        model_short = "仅保活" if dep_mode == "keepalive_only" else get_model_short_name(prof)
     tier_lbl = _sanitize_panel_tier(tier, acct, all_accts) or tier
     return model_short, tier_lbl, spec_short
 
@@ -7624,23 +7967,27 @@ def build_idle_warn_markup(slot: str) -> dict:
         "inline_keyboard": [
             [
                 {"text": "⏳ 续期 1 小时", "callback_data": _idle_callback_data("ext", slot)},
-                {"text": "🛑 立即关机", "callback_data": _idle_callback_data("off", slot)},
+                {"text": "🛑 立即停止", "callback_data": _idle_callback_data("off", slot)},
             ]
         ]
     }
 
 
-def build_idle_warn_text(slot: str, idle_sec: int, grace_sec: int, profile: dict | None = None) -> str:
+def build_idle_warn_text(
+    slot: str, idle_sec: int, grace_sec: int, profile: dict | None = None, slots: list[dict] | None = None
+) -> str:
     model_short, tier_lbl, spec_short = _resolve_idle_slot_summary(slot, profile)
+    disp_slots = slots if slots is not None else _active_display_slot_states(profile)
+    label = _format_slot_user_label(slot, tier=tier_lbl, spec_short=spec_short, slots=disp_slots or None)
     idle_min = max(1, (int(idle_sec) + 59) // 60)
     grace_min = max(1, (int(grace_sec) + 59) // 60)
     return (
-        f"⏰ <b>算力闲置预警</b> · <code>{esc(slot)}</code>\n"
-        f"{esc(model_short)} · {esc(tier_lbl)} · <b>{esc(spec_short)}</b>\n\n"
+        f"⏰ <b>算力闲置预警</b> · <b>{esc(label)}</b>\n"
+        f"模型：{esc(model_short)}\n\n"
         f"该实例已连续约 <b>{idle_min} 分钟</b>无真实推理或算力调用。\n"
-        f"若 <b>{grace_min} 分钟</b>内仍无新调用，将自动校验实例身份并安全关机停费。\n\n"
+        f"若 <b>{grace_min} 分钟</b>内仍无新调用，将自动校验实例身份并停止实例计费。\n\n"
         "• 发送任意推理请求将自动解除预警\n"
-        "• 也可点击下方按钮一键续期或立即关机"
+        "• 也可点击下方按钮续期 1 小时或立即停止"
     )
 
 
@@ -7682,18 +8029,21 @@ def resolve_idle_warning_card(
     if not SAFE_ID_RE.match(s):
         return False
     model_short, tier_lbl, spec_short = _resolve_idle_slot_summary(s)
+    label = _format_slot_user_label(
+        s, tier=tier_lbl, spec_short=spec_short, slots=_active_display_slot_states() or None
+    )
     panel_btn = {"inline_keyboard": [[{"text": "🎛 打开主面板", "callback_data": "refresh"}]]}
     if mode == "stopped":
         txt = (
-            f"🛑 <b>闲置超时已自动关机</b> · <code>{esc(s)}</code>\n"
-            f"{esc(model_short)} · {esc(tier_lbl)} · <b>{esc(spec_short)}</b> 已释放并停止计费。"
+            f"🛑 <b>闲置超时，已自动停止实例</b> · <b>{esc(label)}</b>\n"
+            f"模型：{esc(model_short)}，实例已释放并停止计费。"
         )
         if message_id > 0:
             return edit_message_text(session, token, chat_id, message_id, txt, reply_markup=panel_btn)
         return False
     txt = (
-        f"🟢 <b>已检测到新调用，自动关机已取消</b> · <code>{esc(s)}</code>\n"
-        f"{esc(model_short)} · {esc(tier_lbl)} · <b>{esc(spec_short)}</b> 已恢复活跃并重新计时。"
+        f"🟢 <b>已检测到新调用，自动停止已取消</b> · <b>{esc(label)}</b>\n"
+        f"模型：{esc(model_short)}，实例已恢复活跃并重新计时。"
     )
     if message_id > 0:
         return edit_message_text(session, token, chat_id, message_id, txt, reply_markup=panel_btn)
@@ -7727,19 +8077,22 @@ def _handle_idle_extend_callback(
     bound_rt = load_bound_runtime(slot)
     wanted = os.path.isfile(f"{KA_DIR}/want/{slot}") and not os.path.isfile(f"{KA_DIR}/dead/{slot}")
     if not bound_rt or not wanted:
-        answer_callback_query(None, token, chat_id, cb_id, text=f"ℹ️ 槽位 {slot} 已关机或离线", show_alert=True)
-        _edit_or_send(msg_id, token, chat_id, f"ℹ️ 槽位 <code>{esc(slot)}</code> 当前已不在线，无需续期。", panel_btn)
+        answer_callback_query(None, token, chat_id, cb_id, text="ℹ️ 该实例已停止或离线", show_alert=True)
+        _edit_or_send(msg_id, token, chat_id, f"ℹ️ 实例 <b>{esc(_format_slot_user_label(slot, slots=_active_display_slot_states(profile) or None))}</b> 当前已不在线，无需续期。", panel_btn)
         return
     kestrel_common.extend_slot_idle_guard(KA_DIR, slot, bound_rt, extend_sec=IDLE_EXTEND_DEFAULT_SEC)
     model_short, tier_lbl, spec_short = _resolve_idle_slot_summary(slot, profile)
+    label = _format_slot_user_label(
+        slot, tier=tier_lbl, spec_short=spec_short, slots=_active_display_slot_states(profile) or None
+    )
     append_profile_log(profile, f"ACTION=idle_extend slot={slot} sec={IDLE_EXTEND_DEFAULT_SEC}", token=token, chat_id=chat_id, slot=slot)
-    answer_callback_query(None, token, chat_id, cb_id, text=f"✅ 已为 {slot} 续期 1 小时，取消自动关机")
+    answer_callback_query(None, token, chat_id, cb_id, text=f"✅ 已为 {label} 续期 1 小时，取消自动停止")
     _edit_or_send(
         msg_id,
         token,
         chat_id,
-        f"✅ <b>已续期 1 小时</b> · <code>{esc(slot)}</code>\n"
-        f"{esc(model_short)} · {esc(tier_lbl)} · <b>{esc(spec_short)}</b> 已重置闲置计时并取消本次自动关机。",
+        f"✅ <b>已续期 1 小时</b> · <b>{esc(label)}</b>\n"
+        f"模型：{esc(model_short)}，已重置闲置计时并取消本次自动停止。",
         panel_btn,
     )
 
@@ -7749,14 +8102,15 @@ def _handle_idle_callback(action: str, msg_id: object, cb_id: str, token: str, c
     panel_btn = {"inline_keyboard": [[{"text": "🎛 打开主面板", "callback_data": "refresh"}]]}
     slot = _resolve_idle_callback_slot(action, profile)
     if not slot or not SAFE_ID_RE.match(slot):
-        answer_callback_query(None, token, chat_id, cb_id, text="❌ 非法或已失效的槽位", show_alert=True)
+        answer_callback_query(None, token, chat_id, cb_id, text=f"❌ 实例标识无效或已失效：{SLOT_ID_HINT}", show_alert=True)
         return
     if action.startswith(("idle_ext:", "idle_ext_h:")):
         _handle_idle_extend_callback(slot, profile, panel_btn, msg_id, cb_id, token, chat_id)
         return
     if action.startswith(("idle_off:", "idle_off_h:")):
-        answer_callback_query(None, token, chat_id, cb_id, text=f"🛑 正在关停 {slot}...")
-        msg, _, _ = execute_slot_down(slot, token=token, chat_id=chat_id, profile=profile)
+        answer_callback_query(None, token, chat_id, cb_id, text="🛑 正在停止实例...")
+        slots = _active_display_slot_states(profile)
+        msg, _, _ = execute_slot_down(slot, token=token, chat_id=chat_id, profile=profile, slot_states=slots)
         _edit_or_send(msg_id, token, chat_id, msg, panel_btn)
 
 
@@ -8021,7 +8375,7 @@ def _dispatch_polled_update(
     if not isinstance(text, str):
         return
     stripped = text.strip()
-    is_known_btn = stripped in ("🎛️ 控制台", "🔄 查状态", "🚀 一键开机", "🛑 一键关机")
+    is_known_btn = stripped in ("🎛️ 控制台", "🔄 查状态", "🚀 启动实例", "🛑 停止实例")
     if not is_known_btn and not stripped.startswith("/"):
         return
     if _is_readonly_text(stripped):

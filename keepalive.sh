@@ -589,7 +589,7 @@ protective_stop_machine(){
   log "[$M] protective stop ($reason): stop-pending set; attempting stop (want kept until success)"
   if ! gate_stop_identity "protective:$reason" "$stop_bound"; then
     log "[$M] ALERT protective stop ($reason) blocked by identity; stop-pending kept, want kept"
-    [ "$was_pending" -eq 0 ] && [[ "$reason" == CU* ]] && notify_tg "⚠️ Colab CU 余额过低 [$M]（账户: $M_ACCT）：$reason，触发保护性停机但被身份校验阻塞（stop-pending 已设）"
+    [ "$was_pending" -eq 0 ] && [[ "$reason" == CU* ]] && notify_tg "⚠️ 余额不足（$reason）：停止实例被身份校验阻塞（账号 $M_ACCT），实例仍在计费，已保留并在下轮重试"
     return 1
   fi
   if do_stop_machine "$stop_bound"; then
@@ -644,14 +644,14 @@ PY
     clear_protective_stop_task "$err_tag"
     log "[$M] protective stop ($reason): stop ok; want+bound+task cleared"
     if [ "$err_tag" = "protective_stop_idle_timeout" ]; then
-      notify_tg "🛑 Colab 闲置超时已自动关机 [$M]（账户: $M_ACCT）：$reason，已释放云端实例并停止计费"
+      notify_tg "🛑 实例长时间闲置，已自动停止计费（账号 $M_ACCT）：实例已释放，服务已停止"
     else
-      notify_tg "🛑 Colab 保护性停机完成 [$M]（账户: $M_ACCT）：$reason，已释放 want/$M 与 bound/$M"
+      notify_tg "🛑 余额不足，已暂停保活并释放实例（账号 $M_ACCT）：实例已释放，不再继续计费"
     fi
     return 0
   fi
   log "[$M] ALERT protective stop ($reason) FAILED; stop-pending kept, want kept (retry next loop)"
-  [ "$was_pending" -eq 0 ] && [[ "$reason" == CU* ]] && notify_tg "⚠️ Colab CU 余额过低 [$M]（账户: $M_ACCT）：$reason，触发保护性停机失败（stop-pending 已设，下轮重试）"
+  [ "$was_pending" -eq 0 ] && [[ "$reason" == CU* ]] && notify_tg "⚠️ 余额不足（$reason）：停止实例失败（账号 $M_ACCT），实例仍在计费，将自动重试"
   return 1
 }
 
@@ -1088,7 +1088,7 @@ PY
   )
   if [ "$should_notify" = "1" ]; then
     log "[$M] ALERT consecutive heartbeat failure (${cur_fails}x): $err_msg"
-    notify_tg "⚠️ Colab 保活心跳连续失败 [$M]（账户: $M_ACCT，连续 ${cur_fails} 次）：${err_msg}，内核活跃度未推进，存在空闲回收风险！"
+    notify_tg "⚠️ 实例连接异常（账号 $M_ACCT，已连续失败 ${cur_fails} 次）：内核活跃度未推进，正在尝试恢复"
   fi
 }
 
@@ -1098,7 +1098,7 @@ clear_exec_alert(){
   rm -f "$M_EXEC_ALERT" "$M_EXEC_FAILS"
   if [ "$send_recovery" = "1" ] && [ "$had_alert" -eq 1 ]; then
     log "[$M] heartbeat recovered; exec-alert cleared"
-    notify_tg "✅ Colab 保活心跳已恢复 [$M]（账户: $M_ACCT）"
+    notify_tg "✅ 实例连接已恢复（账号 $M_ACCT）"
   fi
 }
 
@@ -1116,7 +1116,7 @@ handle_auth(){
   if [ $(( now - since )) -ge "$AUTH_WINDOW" ]; then
     touch "$M_AUTH_STOPPED"
     log "[$M] ALERT AUTH window exhausted (${AUTH_WINDOW}s); auth-stopped set, want KEPT; machine will be skipped until a human fixes the login"
-    notify_tg "🔑 Colab 鉴权窗口耗尽 [$M]（账户: $M_ACCT）：已写入 auth-stopped（fails=$fails, window=${AUTH_WINDOW}s），请人工修复登录"
+    notify_tg "🔑 登录已失效（账号 $M_ACCT）：请重新执行 bin/kestrel-login 完成登录后再恢复保活"
     return 0
   fi
   ( exec 9>&-; sleep "$AUTH_BACKOFF" ) & cpid=$!; wait "$cpid" 2>/dev/null || true; cpid=""
@@ -1238,7 +1238,7 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
 PY
   fi
   log "[$M] ALERT runtime gone (authoritative ${GONE_NEED}x; last ok exec ${LAST_OK[$M]:-none}); dead flag set; NOT restarting — waiting for human/agent re-arm"
-  notify_tg "🚨 Colab 运行时失联 [$M]（账户: $M_ACCT）：已确认失联 ${GONE_NEED}x，写入 dead/$M（最后正常心跳: ${LAST_OK[$M]:-none}）"
+  notify_tg "🚨 实例连接已中断（账号 $M_ACCT）：已多次确认无法恢复，已暂停保活，请手动重新启动实例"
 }
 
 cu_balance(){
@@ -1420,7 +1420,7 @@ dispatch_idle_tg_warn(){
   fi
   idle_m=$(( (idle_s + 59) / 60 ))
   grace_m=$(( (grace_s + 59) / 60 ))
-  notify_tg "⏰ Colab 闲置预警 [$slot]（账户: $M_ACCT）：已连续闲置约 ${idle_m} 分钟，若 ${grace_m} 分钟内仍无新调用将自动关机释放实例"
+  notify_tg "⏰ 闲置预警（账号 $M_ACCT）：实例已连续闲置约 ${idle_m} 分钟，若 ${grace_m} 分钟内仍无新调用将自动停止计费"
 }
 
 dispatch_idle_tg_clear(){
@@ -1431,7 +1431,7 @@ dispatch_idle_tg_clear(){
     return 0
   fi
   if [ "$mode" = "resumed" ]; then
-    notify_tg "🟢 Colab 检测到新调用 [$slot]（账户: $M_ACCT）：已恢复活跃，取消本次闲置自动关机"
+    notify_tg "🟢 已检测到新调用（账号 $M_ACCT）：实例已恢复活跃，已取消本次自动停止"
   fi
 }
 
@@ -1637,7 +1637,7 @@ while true; do
           _had_id_alert=0
           [ -f "$M_IDENTITY_ALERT" ] && _had_id_alert=1
           quarantine_identity "CU-low but identity irc=$irc; refusing protective stop"
-          [ "$_had_id_alert" -eq 0 ] && notify_tg "⚠️ Colab CU 余额过低 [$M]（账户: $M_ACCT）：CU $B < $CU_MIN，但身份校验异常 (irc=$irc) 已隔离拒绝停机"
+          [ "$_had_id_alert" -eq 0 ] && notify_tg "⚠️ 余额低于保护阈值（当前 $B，阈值 $CU_MIN），停止实例被身份校验阻塞（账号 $M_ACCT），实例仍在计费，将自动重试"
           continue
         fi
         protective_stop_machine "CU $B < $CU_MIN (account $_acct)" || true
