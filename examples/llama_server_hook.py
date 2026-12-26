@@ -624,6 +624,7 @@ else:
             raise RuntimeError(f"deferred-health server exited before spawn stabilization: {redact_err(tail_txt) or 'process exited'}")
         ready = True
     else:
+        check_ports = [listen_port] + [p for p in _norm_spec_listen_ports(spec.get("extra_listen_ports")) if p != listen_port]
         while time.monotonic() < deadline:
             if not is_live_pid(spid, sstart):
                 try:
@@ -632,17 +633,15 @@ else:
                     pass
                 tail_txt = pathlib.Path(srv_log_p).read_text(encoding="utf-8", errors="replace")[-600:].strip() if os.path.isfile(srv_log_p) else ""
                 raise RuntimeError(f"llama-server exited before healthy: {redact_err(tail_txt) or 'process exited'}")
-            try:
-                with urllib.request.urlopen(urllib.request.Request(health_url, method="GET"), timeout=3.0) as resp:
-                    if int(resp.status) == 200:
-                        ready = True
-                        break
-                    last_h_err = f"HTTP {resp.status}"
-            except urllib.error.HTTPError as he:
-                last_h_err = f"HTTP {he.code}"
-                he.close()
-            except Exception as exc:
-                last_h_err = str(exc)
+            unready_port = 0
+            for cp in check_ports:
+                if not probe_http_200(f"http://127.0.0.1:{cp}{spec['check_endpoint']}", timeout=3.0):
+                    unready_port = cp
+                    break
+            if unready_port == 0:
+                ready = True
+                break
+            last_h_err = f"port {unready_port} not ready"
             time.sleep(0.25)
 
         if not ready:

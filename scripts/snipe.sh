@@ -428,18 +428,45 @@ if any(c in acct_tf for c in "\n\r\0"):
     sys.exit("invalid token_file")
 
 _llama_cfg = prof.get("llama_server") if isinstance(prof.get("llama_server"), dict) else {}
+_krea2_cfg = prof.get("krea2") if isinstance(prof.get("krea2"), dict) else {}
 _ps = task.get("profile_snapshot") if isinstance(task.get("profile_snapshot"), dict) else {}
 _ps_llama = _ps.get("llama_server") if isinstance(_ps.get("llama_server"), dict) else {}
-deferred_health = "1" if (_llama_cfg.get("deferred_health") or _ps_llama.get("deferred_health")) else "0"
-hp = str(_llama_cfg.get("health_path") or "").strip()
-ce = str(_llama_cfg.get("check_endpoint") or "").strip()
+_ps_krea2 = _ps.get("krea2") if isinstance(_ps.get("krea2"), dict) else {}
+_k2_def = (
+    bool(_krea2_cfg.get("deferred_health"))
+    if "deferred_health" in _krea2_cfg and _krea2_cfg.get("deferred_health") is not None
+    else (
+        bool(_ps_krea2.get("deferred_health"))
+        if "deferred_health" in _ps_krea2 and _ps_krea2.get("deferred_health") is not None
+        else bool(_krea2_cfg or _ps_krea2)
+    )
+)
+_exp_def = prof.get("deferred_health") if "deferred_health" in prof and prof.get("deferred_health") is not None else None
+deferred_health = "1" if ((_exp_def if _exp_def is not None else (_llama_cfg.get("deferred_health") or _ps_llama.get("deferred_health") or _k2_def))) else "0"
+hp = str(prof.get("health_path") or _llama_cfg.get("health_path") or _krea2_cfg.get("health_path") or "").strip()
+ce = str(_llama_cfg.get("check_endpoint") or _krea2_cfg.get("check_endpoint") or "").strip()
 health_path = hp or ce or "/health"
 if not health_path.startswith("/"):
     health_path = "/" + health_path
 if any(c in health_path for c in "\n\r\0"):
     sys.exit("invalid HEALTH_PATH")
 
-for x in (pid, acct, tier, slot, spec_id, spec_label, variant, gpu, shape, "1" if sup_dep else "0", dep_mode, str(port), race_id, " ".join(peers), deploy_py, log_f, acct_tf, deferred_health, health_path):
+extra_ports_list = []
+if dep_mode == "deploy":
+    for blk in (task, prof, _llama_cfg, _krea2_cfg, _ps, _ps_llama, _ps_krea2):
+        raw_ep = blk.get("extra_local_ports") if isinstance(blk, dict) else None
+        if not isinstance(raw_ep, (list, tuple)):
+            continue
+        for item in raw_ep:
+            try:
+                ep_i = int(item)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= ep_i <= 65535 and ep_i != int(port or 0) and ep_i not in extra_ports_list:
+                extra_ports_list.append(ep_i)
+extra_local_ports = ",".join(str(p) for p in extra_ports_list)
+
+for x in (pid, acct, tier, slot, spec_id, spec_label, variant, gpu, shape, "1" if sup_dep else "0", dep_mode, str(port), race_id, " ".join(peers), deploy_py, log_f, acct_tf, deferred_health, health_path, extra_local_ports):
     print(x)
 PY
 )
@@ -472,9 +499,11 @@ DEPLOY_PY="${_CFG[14]}"
 LOG="${_CFG[15]}"
 ACCT_TOKEN_FILE="${_CFG[16]:-$KA/accounts/$ACCT/.config/colab-cli/token.json}"
 HEALTH_PATH="${_CFG[18]:-/health}"
+EXTRA_LOCAL_PORTS="${_CFG[19]:-}"
 
 if [ "$PRINT_CONFIG" -eq 1 ]; then
   printf 'HEALTH_PATH=%s\n' "$HEALTH_PATH"
+  printf 'EXTRA_LOCAL_PORTS=%s\n' "$EXTRA_LOCAL_PORTS"
   printf "PROFILE_ID=%s\nACCT=%s\nTIER=%s\nSLOT=%s\nSPEC_ID=%s\nSPEC_LABEL=%s\nVARIANT=%s\nGPU=%s\nSHAPE=%s\nSUPPORTS_DEPLOY=%s\nDEPLOY_MODE=%s\nLOCAL_PORT=%s\nRACE_ID=%s\nRACE_PEERS=%s\nDEPLOY_PY=%s\nLOG=%s\nSYSTEMD_SCOPE=%s\n" \
     "$PROFILE_ID" "$ACCT" "$TIER" "$SLOT" "$SPEC_ID" "$SPEC_LABEL" "$VARIANT" "$GPU" "$SHAPE" "$SUPPORTS_DEPLOY" "$DEPLOY_MODE" "$LOCAL_PORT" "$RACE_ID" "$RACE_PEERS" "$DEPLOY_PY" "$LOG" "$SYSTEMD_SCOPE"
   exit 0
@@ -589,10 +618,10 @@ PY
 
 update_task_json() {
   local t_slot="$1" t_status="$2" t_rt="${3:-}" t_err="${4:-}"
-  "$VENV_PY" - "$KA" "$t_slot" "$t_status" "$t_rt" "$t_err" "$PROFILE_ID" "$ACCT" "$TIER" "$SPEC_ID" "$SPEC_LABEL" "$VARIANT" "$GPU" "$SHAPE" "$DEPLOY_MODE" "$LOCAL_PORT" "$RACE_ID" "$RACE_PEERS" "$LOG" "$SLOT" "$SUPPORTS_DEPLOY" "$DEPLOY_PY" <<'PY' >/dev/null 2>&1 || true
+  "$VENV_PY" - "$KA" "$t_slot" "$t_status" "$t_rt" "$t_err" "$PROFILE_ID" "$ACCT" "$TIER" "$SPEC_ID" "$SPEC_LABEL" "$VARIANT" "$GPU" "$SHAPE" "$DEPLOY_MODE" "$LOCAL_PORT" "$RACE_ID" "$RACE_PEERS" "$LOG" "$SLOT" "$SUPPORTS_DEPLOY" "$DEPLOY_PY" "$EXTRA_LOCAL_PORTS" <<'PY' >/dev/null 2>&1 || true
 import fcntl, json, os, sys, tempfile, time
-clean_args = [a.encode("utf-8", errors="replace").decode("utf-8", errors="replace") for a in sys.argv[1:22]]
-(ka, t_slot, t_status, t_rt, t_err, pid, acct, tier, sid, slbl, var, gpu, shp, dmode, port, rid, peers, logf, own_slot, sup_dep, dpy) = clean_args
+clean_args = [a.encode("utf-8", errors="replace").decode("utf-8", errors="replace") for a in sys.argv[1:23]]
+(ka, t_slot, t_status, t_rt, t_err, pid, acct, tier, sid, slbl, var, gpu, shp, dmode, port, rid, peers, logf, own_slot, sup_dep, dpy, extra_ports_csv) = clean_args
 if dmode == "keepalive_only" or pid == "keepalive-only":
     pid = "keepalive-only"
     dmode = "keepalive_only"
@@ -615,11 +644,21 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
     if not data:
         data = {"slot": t_slot, "created_at": time.time()}
     if not data.get("spec_id") or t_slot == own_slot:
+        ep_list = []
+        if dmode == "deploy":
+            for tok in (extra_ports_csv or "").replace(",", " ").split():
+                try:
+                    pi = int(tok)
+                except ValueError:
+                    continue
+                if 1 <= pi <= 65535 and pi != int(port or 0) and pi not in ep_list:
+                    ep_list.append(pi)
         data.update({
             "slot": t_slot, "profile_id": pid, "account": acct, "tier": tier,
             "spec_id": sid, "spec_label": slbl, "variant": var, "accelerator": gpu,
             "shape": shp, "supports_deploy": (sup_dep == "1"),
             "deploy_mode": dmode, "deploy_script": dpy, "local_port": int(port or 0),
+            "extra_local_ports": ep_list,
             "race_id": rid, "race_peers": peers.split() if peers else [], "log_file": logf,
         })
     if dmode == "keepalive_only":
@@ -753,7 +792,22 @@ for fn in os.listdir(t_dir):
             td = json.load(rf) or {}
     except Exception:
         continue
-    if not isinstance(td, dict) or int(td.get("local_port") or 0) != want_p:
+    if not isinstance(td, dict):
+        continue
+    other_ports = set()
+    lp = int(td.get("local_port") or 0)
+    if lp > 0:
+        other_ports.add(lp)
+    raw_ex = td.get("extra_local_ports")
+    if isinstance(raw_ex, list):
+        for item in raw_ex:
+            try:
+                pi = int(item)
+                if pi > 0:
+                    other_ports.add(pi)
+            except (TypeError, ValueError):
+                pass
+    if want_p not in other_ports:
         continue
     if my_race and str(td.get("race_id") or "").strip() == my_race:
         continue
@@ -774,9 +828,9 @@ allocate_or_confirm_deploy_port() {
     return 0
   fi
   local alloc_out
-  alloc_out=$("$VENV_PY" - "$KA" "$SLOT" "$LOCAL_PORT" "$RACE_ID" "$PROFILE_ID" "$ACCT" "$TIER" "$SPEC_ID" "$SPEC_LABEL" "$VARIANT" "$GPU" "$SHAPE" "$DEPLOY_MODE" "$RACE_PEERS" "$LOG" "$SUPPORTS_DEPLOY" "$DEPLOY_PY" <<'PY'
+  alloc_out=$("$VENV_PY" - "$KA" "$SLOT" "$LOCAL_PORT" "$RACE_ID" "$PROFILE_ID" "$ACCT" "$TIER" "$SPEC_ID" "$SPEC_LABEL" "$VARIANT" "$GPU" "$SHAPE" "$DEPLOY_MODE" "$RACE_PEERS" "$LOG" "$SUPPORTS_DEPLOY" "$DEPLOY_PY" "$EXTRA_LOCAL_PORTS" <<'PY'
 import fcntl, json, os, pathlib, re, subprocess, sys, tempfile, time
-(ka, slot, cur_p_s, race_id, pid, acct, tier, sid, slbl, var, gpu, shp, dmode, peers, logf, sup_dep, dpy) = sys.argv[1:18]
+(ka, slot, cur_p_s, race_id, pid, acct, tier, sid, slbl, var, gpu, shp, dmode, peers, logf, sup_dep, dpy, extra_ports_csv) = sys.argv[1:19]
 cur_p = int(cur_p_s or 0)
 p_path = os.path.join(ka, "profiles.json")
 raw = json.loads(pathlib.Path(p_path).read_text(encoding="utf-8")) if os.path.isfile(p_path) else {}
@@ -822,14 +876,23 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
             continue
         if not isinstance(otd, dict):
             continue
-        op = int(otd.get("local_port") or 0)
-        if op <= 0:
-            continue
         if race_id and str(otd.get("race_id") or "").strip() == race_id:
             continue
         ost = str(otd.get("status") or "").strip()
-        if ost in ("sniping", "deploying", "online") or os.path.isfile(os.path.join(ka, "want", other)) or os.path.isfile(os.path.join(ka, "bound", other)):
+        if not (ost in ("sniping", "deploying", "online") or os.path.isfile(os.path.join(ka, "want", other)) or os.path.isfile(os.path.join(ka, "bound", other))):
+            continue
+        op = int(otd.get("local_port") or 0)
+        if op > 0:
             claimed.add(op)
+        raw_ex = otd.get("extra_local_ports")
+        if isinstance(raw_ex, list):
+            for item in raw_ex:
+                try:
+                    pi = int(item)
+                    if pi > 0:
+                        claimed.add(pi)
+                except (TypeError, ValueError):
+                    pass
 
     listen = listening_ports()
     pre_port = int(my_td.get("local_port") or 0) if isinstance(my_td, dict) else 0
@@ -849,11 +912,20 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
     if not isinstance(my_td, dict) or not my_td:
         my_td = {"slot": slot, "created_at": time.time()}
     keep_st = my_st if (own_bound and my_st == "online") else "sniping"
+    ep_list = []
+    for tok in (extra_ports_csv or "").replace(",", " ").split():
+        try:
+            pi = int(tok)
+        except ValueError:
+            continue
+        if 1 <= pi <= 65535 and pi != chosen and pi not in ep_list:
+            ep_list.append(pi)
     my_td.update({
         "slot": slot, "profile_id": pid, "account": acct, "tier": tier,
         "spec_id": sid, "spec_label": slbl, "variant": var, "accelerator": gpu,
         "shape": shp, "supports_deploy": (sup_dep == "1"),
         "deploy_mode": dmode, "deploy_script": dpy, "local_port": chosen,
+        "extra_local_ports": ep_list,
         "race_id": race_id, "race_peers": peers.split() if peers else [], "log_file": logf,
         "status": keep_st, "updated_at": time.time(),
     })
@@ -881,10 +953,61 @@ PY
 }
 
 probe_local_http_health() {
-  local p="${1:-0}" max_t="${2:-3}" path="${3:-/health}"
+  local p="${1:-0}" max_t="${2:-3}" path="${3:-/health}" extra="${4:-}"
   [[ "$path" == /* ]] || path="/$path"
   [ "$p" -gt 0 ] 2>/dev/null || return 1
-  curl -fsS --max-time "$max_t" -o /dev/null "http://127.0.0.1:${p}${path}" 2>/dev/null
+  "${VENV_PY:-python3}" - "$p" "$max_t" "$path" "$extra" <<'PY'
+import json, sys, urllib.error, urllib.request
+primary = int(sys.argv[1])
+to_s = max(0.5, float(sys.argv[2]))
+path = sys.argv[3]
+extra_raw = sys.argv[4] if len(sys.argv) > 4 else ""
+ports = [primary]
+for tok in extra_raw.replace(",", " ").split():
+    try:
+        pi = int(tok)
+    except ValueError:
+        continue
+    if 1 <= pi <= 65535 and pi not in ports:
+        ports.append(pi)
+for port in ports:
+    url = f"http://127.0.0.1:{port}{path}"
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=to_s) as resp:
+            if int(resp.status) != 200:
+                sys.exit(1)
+            body = resp.read(65536).decode("utf-8", errors="replace").strip()
+    except urllib.error.HTTPError as he:
+        fatal = ""
+        if int(he.code) == 503:
+            try:
+                parsed = json.loads(he.read(8192).decode("utf-8", errors="replace"))
+                if isinstance(parsed, dict):
+                    fatal = str(parsed.get("load_error") or "").strip()
+            except Exception:
+                fatal = ""
+        he.close()
+        if fatal:
+            sys.stderr.write(fatal[:240] + "\n")
+            sys.exit(42)
+        sys.exit(1)
+    except Exception:
+        sys.exit(1)
+    if body:
+        try:
+            parsed = json.loads(body)
+        except Exception:
+            parsed = None
+        if isinstance(parsed, dict):
+            fatal = str(parsed.get("load_error") or "").strip()
+            if fatal:
+                sys.stderr.write(fatal[:240] + "\n")
+                sys.exit(42)
+            if "loaded" in parsed and parsed.get("loaded") is not True:
+                sys.exit(1)
+sys.exit(0)
+PY
 }
 
 is_local_tunnel_http_responsive() {
@@ -930,7 +1053,7 @@ should_force_rebound_tunnel_heal() {
 guard_race_shared_port_ready() {
   [ -n "$RACE_ID" ] || return 0
   [ "${LOCAL_PORT:-0}" -gt 0 ] 2>/dev/null || return 0
-  probe_local_http_health "$LOCAL_PORT" 3 "$HEALTH_PATH" || return 0
+  probe_local_http_health "$LOCAL_PORT" 3 "$HEALTH_PATH" "$EXTRA_LOCAL_PORTS" >/dev/null 2>&1 || return 0
   local win_slot=""
   [ -f "$KA/state/races/${RACE_ID}.winner" ] && win_slot=$(tr -d '[:space:]' < "$KA/state/races/${RACE_ID}.winner" 2>/dev/null || true)
   if [ "$win_slot" != "$SLOT" ] || [ ! -s "$KA/bound/$SLOT" ]; then
@@ -946,7 +1069,7 @@ guard_existing_service() {
   if [ "$DEPLOY_MODE" = "deploy" ] && [ "${LOCAL_PORT:-0}" -gt 0 ]; then
     guard_race_shared_port_ready
     if [ -s "$KA/bound/$SLOT" ] && [ "${CREATED_BY_SELF:-0}" -eq 0 ] && ! is_port_claimed_by_other_slot "$LOCAL_PORT"; then
-      if probe_local_http_health "$LOCAL_PORT" 3 "$HEALTH_PATH"; then
+      if probe_local_http_health "$LOCAL_PORT" 3 "$HEALTH_PATH" "$EXTRA_LOCAL_PORTS" >/dev/null 2>&1; then
         log "已检测到 127.0.0.1:${LOCAL_PORT}${HEALTH_PATH} 正常，跳过重复抢机/部署"
         update_task_json "$SLOT" "online"
         exit 0
@@ -1892,9 +2015,15 @@ if [ "$DEPLOY_RC" -eq 0 ] && [ "${LOCAL_PORT:-0}" -gt 0 ] 2>/dev/null && [ "${KE
   fi
   _hw_dead_ms=$(( $(date +%s%3N) + _hw_sec * 1000 ))
   _hw_ok=0
+  _hw_fatal=""
   while true; do
-    if probe_local_http_health "$LOCAL_PORT" 3 "$HEALTH_PATH"; then
+    _hw_rc=0
+    _hw_err=$(probe_local_http_health "$LOCAL_PORT" 3 "$HEALTH_PATH" "$EXTRA_LOCAL_PORTS" 2>&1) || _hw_rc=$?
+    if [ "$_hw_rc" -eq 0 ]; then
       _hw_ok=1
+      break
+    elif [ "$_hw_rc" -eq 42 ]; then
+      _hw_fatal="$(printf '%s' "$_hw_err" | tr '\r\n' ' ' | head -c 200)"
       break
     fi
     [ "$(date +%s%3N)" -ge "$_hw_dead_ms" ] && break
@@ -1902,8 +2031,13 @@ if [ "$DEPLOY_RC" -eq 0 ] && [ "${LOCAL_PORT:-0}" -gt 0 ] 2>/dev/null && [ "${KE
   done
   if [ "$_hw_ok" -ne 1 ]; then
     DEPLOY_RC=69
-    DEPLOY_ERR_TAG="local_health_unreachable:${LOCAL_PORT}"
-    log "ERROR: deploy script exited 0 but local tunnel 127.0.0.1:${LOCAL_PORT}${HEALTH_PATH} failed within ${_hw_sec}s"
+    if [ -n "$_hw_fatal" ]; then
+      DEPLOY_ERR_TAG="remote_load_error:${_hw_fatal}"
+      log "ERROR: remote service reported fatal load_error on 127.0.0.1:${LOCAL_PORT}${HEALTH_PATH}: ${_hw_fatal}"
+    else
+      DEPLOY_ERR_TAG="local_health_unreachable:${LOCAL_PORT}"
+      log "ERROR: deploy script exited 0 but local tunnel 127.0.0.1:${LOCAL_PORT}${HEALTH_PATH} (extra=${EXTRA_LOCAL_PORTS:-none}) failed within ${_hw_sec}s"
+    fi
   fi
 fi
 

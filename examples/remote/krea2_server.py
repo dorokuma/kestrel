@@ -102,8 +102,22 @@ _loras_loaded: set[str] = set()
 _loras_unavailable: set[str] = set()
 _peak_vram_gib: float | None = None
 _gen_seconds: list[float] = []
+MAX_JOB_HISTORY = 200
 _jobs: dict[str, dict[str, Any]] = {}
 _jobs_lock = threading.Lock()
+
+
+def _prune_jobs_locked() -> None:
+    """Evict oldest terminal job records once _jobs exceeds MAX_JOB_HISTORY."""
+    if len(_jobs) <= MAX_JOB_HISTORY:
+        return
+    evictable = [
+        jid for jid, rec in _jobs.items()
+        if rec.get("status") in ("done", "error")
+    ]
+    overflow = len(_jobs) - MAX_JOB_HISTORY
+    for jid in evictable[:overflow]:
+        _jobs.pop(jid, None)
 _job_queue: "queue.Queue[dict[str, Any]]" = queue.Queue()
 _worker_started = False
 
@@ -582,6 +596,7 @@ def _create_job(data: dict[str, Any], kind: str) -> dict[str, Any]:
     }
     with _jobs_lock:
         _jobs[job_id] = record
+        _prune_jobs_locked()
     _job_queue.put(record)
     _ensure_worker()
     return {"job_id": job_id, "status": "queued"}
@@ -654,9 +669,12 @@ def _run_job(record: dict[str, Any]) -> None:
         record["error"] = str(exc)[:1000]
         _log(f"job {record['job_id']} failed: {exc}")
     finally:
+        record.pop("_params", None)
         _disable_adapters()
         if record["status"] in ("done", "error"):
             record["completed_at"] = datetime.now(timezone.utc).isoformat()
+        with _jobs_lock:
+            _prune_jobs_locked()
         if torch is not None and torch.cuda.is_available():
             try:
                 torch.cuda.empty_cache()

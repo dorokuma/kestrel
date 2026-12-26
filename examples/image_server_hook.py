@@ -121,6 +121,7 @@ def extract_krea2_spec(profile_id: str, prof: dict, local_port: int = 18095, all
         "min_free_gb": max(0.0, float(block.get("min_free_gb", DEFAULT_MIN_FREE_GB) or 0.0)) if block.get("min_free_gb") is not None else DEFAULT_MIN_FREE_GB,
         "startup_timeout_sec": float(block.get("startup_timeout_sec", DEFAULT_STARTUP_TIMEOUT) or DEFAULT_STARTUP_TIMEOUT),
         "prepull_timeout_sec": float(block.get("prepull_timeout_sec", DEFAULT_PREPULL_TIMEOUT) or DEFAULT_PREPULL_TIMEOUT),
+        "deferred_health": bool(block.get("deferred_health", prof.get("deferred_health", True))),
         "env": env_map,
         "tunnel_cmd": _render_tunnel_cmd(str(block.get("tunnel_cmd") or ""), int(local_port), listen_port),
     }
@@ -414,12 +415,41 @@ same_server = (
     and dict(cur_active_spec.get("env") or {}) == dict(spec.get("env") or {})
     and int(cur_active_spec.get("listen_port") or 0) == listen_port
 )
-if same_server:
+def _probe_krea2_health(url, timeout=3.0):
     try:
-        with urllib.request.urlopen(urllib.request.Request(health_url, method="GET"), timeout=3.0) as resp:
+        with urllib.request.urlopen(urllib.request.Request(url, method="GET"), timeout=timeout) as resp:
             if int(resp.status) != 200:
-                same_server = False
+                return False, ""
+            body = resp.read(8192)
+    except urllib.error.HTTPError as he:
+        load_err = ""
+        if int(he.code) == 503:
+            try:
+                parsed_err = json.loads(he.read(8192).decode("utf-8", errors="replace"))
+                if isinstance(parsed_err, dict):
+                    load_err = str(parsed_err.get("load_error") or "").strip()
+            except Exception:
+                load_err = ""
+        he.close()
+        return False, load_err
     except Exception:
+        return False, ""
+    try:
+        parsed = json.loads(body.decode("utf-8", errors="replace"))
+    except Exception:
+        return True, ""
+    if isinstance(parsed, dict):
+        load_err = str(parsed.get("load_error") or "").strip()
+        if load_err:
+            return False, load_err
+        if "loaded" in parsed:
+            return (parsed.get("loaded") is True), ""
+    return True, ""
+
+
+if same_server:
+    ok_now, _ = _probe_krea2_health(health_url, timeout=3.0)
+    if not ok_now:
         same_server = False
 
 if same_server:
@@ -445,32 +475,62 @@ else:
         child_env, stdout_path=srv_log_p, stderr_path=srv_log_p, trunc_out=True,
     )
     awrite(srv_pid_p, f"{spid} {sstart}\n" if sstart else f"{spid}\n")
-    deadline = time.monotonic() + max(1.0, float(spec.get("startup_timeout_sec") or 1200.0))
-    ready = False
-    while time.monotonic() < deadline:
-        if not is_live_pid(spid, sstart):
+    deferred_health = bool(spec.get("deferred_health", True))
+    if deferred_health:
+        # Spawn-and-return mode so slow Krea2 model loading never stalls past the
+        # 320s Colab MCP execute_code timeout. Still fail-fast if the process dies
+        # or reports a fatal load_error during the stabilization window.
+        stab_deadline = time.monotonic() + float(spec.get("deferred_stabilize_sec") or 4.0)
+        while time.monotonic() < stab_deadline:
+            if not is_live_pid(spid, sstart):
+                try:
+                    os.unlink(srv_pid_p)
+                except OSError:
+                    pass
+                tail = pathlib.Path(srv_log_p).read_text(encoding="utf-8", errors="replace")[-600:] if os.path.isfile(srv_log_p) else ""
+                raise RuntimeError(f"krea2 server exited before spawn stabilization: {tail}")
+            ok_h, load_err = _probe_krea2_health(health_url, timeout=2.0)
+            if load_err:
+                terminate_pid_group(spid, sstart, wait_term=8.0)
+                try:
+                    os.unlink(srv_pid_p)
+                except OSError:
+                    pass
+                raise RuntimeError(f"krea2 server load failed: {load_err}")
+            if ok_h:
+                break
+            time.sleep(0.5)
+    else:
+        deadline = time.monotonic() + max(1.0, float(spec.get("startup_timeout_sec") or 1200.0))
+        ready = False
+        while time.monotonic() < deadline:
+            if not is_live_pid(spid, sstart):
+                try:
+                    os.unlink(srv_pid_p)
+                except OSError:
+                    pass
+                tail = pathlib.Path(srv_log_p).read_text(encoding="utf-8", errors="replace")[-600:] if os.path.isfile(srv_log_p) else ""
+                raise RuntimeError(f"krea2 server exited before healthy: {tail}")
+            ok_h, load_err = _probe_krea2_health(health_url, timeout=3.0)
+            if load_err:
+                terminate_pid_group(spid, sstart, wait_term=8.0)
+                try:
+                    os.unlink(srv_pid_p)
+                except OSError:
+                    pass
+                raise RuntimeError(f"krea2 server load failed: {load_err}")
+            if ok_h:
+                ready = True
+                break
+            time.sleep(0.5)
+        if not ready:
+            terminate_pid_group(spid, sstart, wait_term=8.0)
             try:
                 os.unlink(srv_pid_p)
             except OSError:
                 pass
-            tail = pathlib.Path(srv_log_p).read_text(encoding="utf-8", errors="replace")[-600:] if os.path.isfile(srv_log_p) else ""
-            raise RuntimeError(f"krea2 server exited before healthy: {tail}")
-        try:
-            with urllib.request.urlopen(urllib.request.Request(health_url, method="GET"), timeout=3.0) as resp:
-                if int(resp.status) == 200:
-                    ready = True
-                    break
-        except Exception:
-            pass
-        time.sleep(0.5)
-    if not ready:
-        terminate_pid_group(spid, sstart, wait_term=8.0)
-        try:
-            os.unlink(srv_pid_p)
-        except OSError:
-            pass
-        tail = pathlib.Path(srv_log_p).read_text(encoding="utf-8", errors="replace")[-400:] if os.path.isfile(srv_log_p) else ""
-        raise RuntimeError(f"krea2 server health timeout: {tail}")
+            tail = pathlib.Path(srv_log_p).read_text(encoding="utf-8", errors="replace")[-400:] if os.path.isfile(srv_log_p) else ""
+            raise RuntimeError(f"krea2 server health timeout: {tail}")
 
 t_cmd = str(spec.get("tunnel_cmd") or "").strip()
 if t_cmd:
