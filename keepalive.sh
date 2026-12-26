@@ -56,6 +56,23 @@ load_kestrel_dotenv() {
 }
 load_kestrel_dotenv "$KA/.env"
 
+# S1: keep the systemd scope consistent across the keepalive -> snipe.sh ->
+# kestrel_common.py chain so unit-busy probes never silently fall back to the
+# system bus in a user-mode install. Only an explicit user/system scope is
+# exported; with `auto`/unset, kestrel_common.py probes both scopes instead.
+_kestrel_scope="$(printf '%s' "${KESTREL_SYSTEMD_SCOPE:-auto}" | tr '[:upper:]' '[:lower:]')"
+case "$_kestrel_scope" in
+  user|system) export KESTREL_RESOLVED_SYSTEMD_SCOPE="$_kestrel_scope" ;;
+  *)
+    _eff_uid="${KESTREL_ASSUME_UID:-$(id -u)}"
+    _xdg_cfg="${XDG_CONFIG_HOME:-$HOME/.config}"
+    _unit_pref="${KESTREL_SNIPER_UNIT_PREFIX:-kestrel-sniper@}"
+    if [ "$_eff_uid" -ne 0 ] 2>/dev/null && { [ -f "$_xdg_cfg/systemd/user/${_unit_pref}.service" ] || [ -f "$_xdg_cfg/systemd/user/kestrel-sniper@.service" ]; }; then
+      export KESTREL_RESOLVED_SYSTEMD_SCOPE=user
+    fi
+    ;;
+esac
+
 if [ -f "$KA/bin/colab_keyring.py" ]; then
   KA_BIN_DIR="$KA/bin"
 else
@@ -303,6 +320,13 @@ IDLE_POLL_SEC=${KESTREL_IDLE_POLL_SEC:-30}
 if [[ ! "$IDLE_POLL_SEC" =~ ^[0-9]+$ ]] || [ "$IDLE_POLL_SEC" -le 0 ]; then
   IDLE_POLL_SEC=30
 fi
+RECONCILE_INTERVAL_SEC=${KESTREL_RECONCILE_INTERVAL_SEC:-300}
+if [[ ! "$RECONCILE_INTERVAL_SEC" =~ ^[0-9]+$ ]]; then
+  printf '%s\n' "keepalive: invalid KESTREL_RECONCILE_INTERVAL_SEC '${RECONCILE_INTERVAL_SEC}'; falling back to safe default 300" >&2
+  RECONCILE_INTERVAL_SEC=300
+fi
+LAST_RECONCILE_EPOCH=0
+MCP_ACCT_BIN="${KESTREL_MCP_ACCT_BIN:-${KA_BIN_DIR:-$KA/bin}/mcp_acct.sh}"
 if [ -z "${TG_NOTIFY:-}" ]; then
   if [ -x "${KA_TG_NOTIFY:-}" ]; then
     TG_NOTIFY="$KA_TG_NOTIFY"
@@ -368,7 +392,7 @@ if ! exec 9>"$LOCK"; then
   exit 1
 fi
 if ! flock -n 9; then
-  echo "$(date '+%F %T') another keepalive holds $LOCK; exit" >> "$LOG"
+  echo "$(date '+%F %T') keepalive lock busy; skipping overlapping tick (lock=$LOCK)" >> "$LOG"
   exit 0
 fi
 KA_TMP=$(mktemp /tmp/kestrel_ka_code.XXXXXX.py)
@@ -513,7 +537,9 @@ slot_binding_unchanged(){
   [ "$(read_bound_runtime)" = "$exp_b" ]
 }
 listed_runtimes(){
-  mcp_list_runtimes 2>/dev/null || true
+  # fd 9 (keepalive.lock) must never be inherited: an orphaned child holding
+  # the lock would block the next tick for up to 700s after an OOM/SIGKILL.
+  ( exec 9>&-; mcp_list_runtimes 2>/dev/null || true )
 }
 verify_bound_identity(){
   local exp_rt="${1:-}" bound listed
@@ -534,13 +560,14 @@ do_stop_machine(){
   if [ -z "$target_rt" ]; then
     target_rt=$(read_bound_runtime)
   fi
+  local _drc=0
   if [ -n "${KA_STOP_CMD:-}" ]; then
-    MCP_RUNTIME="$target_rt" timeout 120 bash -c "$KA_STOP_CMD" 2>&1 | sanitize_log_stream >> "$LOG"
-    return "${PIPESTATUS[0]}"
+    ( exec 9>&-; MCP_RUNTIME="$target_rt" timeout 120 bash -c "$KA_STOP_CMD" 2>&1 | sanitize_log_stream >> "$LOG"; exit "${PIPESTATUS[0]}" ) || _drc=$?
+    return "$_drc"
   fi
   [ -n "$target_rt" ] || return 1
-  MCP_RUNTIME="$target_rt" mcp_stop_this_vm "protective-stop:$M" 2>&1 | sanitize_log_stream >> "$LOG"
-  return "${PIPESTATUS[0]}"
+  ( exec 9>&-; MCP_RUNTIME="$target_rt" mcp_stop_this_vm "protective-stop:$M" 2>&1 | sanitize_log_stream >> "$LOG"; exit "${PIPESTATUS[0]}" ) || _drc=$?
+  return "$_drc"
 }
 gate_stop_identity(){
   local reason="$1" exp_rt="${2:-}" irc=0
@@ -796,8 +823,15 @@ resolve_slot_tunnel_target(){
     return 1
   fi
   _clear_stale_swap_markers
-  "${MCP_PY:-python3}" - "$t_json" <<'PY' 2>/dev/null
+  (
+    exec 9>&-
+    "${MCP_PY:-python3}" - "$t_json" "${KA_BIN_DIR:-$KA/bin}" "$KA" <<'PY' 2>/dev/null
 import json, pathlib, sys
+sys.path.insert(0, sys.argv[2])
+try:
+    from kestrel_common import task_extra_local_ports
+except ImportError:
+    task_extra_local_ports = None
 try:
     d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}
 except Exception:
@@ -806,7 +840,7 @@ if isinstance(d, dict) and d.get("status") in ("online", "deploy_failed") and d.
     pt = int(d.get("local_port") or 0)
     pf = str(d.get("profile_id") or "").strip()
     if pt > 0 and pf:
-        extras = d.get("extra_local_ports")
+        extras = task_extra_local_ports(d, ka_dir=sys.argv[3]) if task_extra_local_ports else d.get("extra_local_ports")
         ex = ""
         if isinstance(extras, list):
             try:
@@ -817,6 +851,7 @@ if isinstance(d, dict) and d.get("status") in ("online", "deploy_failed") and d.
         sys.exit(0)
 sys.exit(1)
 PY
+  )
 }
 
 trigger_slot_tunnel_self_heal(){
@@ -1019,7 +1054,7 @@ PY
   fi
   : > "$OUT"
   local session="" s_rc=0 s_err
-  session=$(mcp_ensure_session 2>"$OUT") || s_rc=$?
+  session=$( exec 9>&-; mcp_ensure_session 2>"$OUT" ) || s_rc=$?
   if [ "$s_rc" -ne 0 ] || [ -z "$session" ]; then
     s_err=$(sanitize_exec_err "$(grep -av '^\s*$' "$OUT" 2>/dev/null | tail -1)")
     [ -z "$s_err" ] && s_err="ensure_session failed (rc=$s_rc)"
@@ -1033,7 +1068,7 @@ PY
   cpid=""
   local out; out=$(grep -a '^ka ' "$OUT" | head -1)
   if [ -n "$out" ]; then echo "$out"; return 0; fi
-  local err; err=$(grep -av '^\s*$' "$OUT" | tail -1 | cut -c1-200)
+  local err; err=$(grep -av '^\s*$' "$OUT" | tail -1 | sanitize_log_stream | cut -c1-200)
   classify_probe_error "$rc" "$err"
   return $?
 }
@@ -1401,14 +1436,74 @@ slot_idle_loading_or_deploying(){
   fi
   local t_json="$KA/state/tasks/$M.json"
   [ -f "$t_json" ] || return 1
-  "${MCP_PY:-python3}" -c '
-import json, pathlib, sys
-try:
-    st = str((json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}).get("status") or "")
-except Exception:
-    st = ""
-sys.exit(0 if st in ("sniping", "deploying") else 1)
-' "$t_json" 2>/dev/null
+  # F2: a sniping/deploying task older than KESTREL_STATE_STALE_SEC with no live
+  # sniper process/unit and no active hot-swap is a stuck leftover. Advance it
+  # atomically (under tasks.lock, fd 9 closed) so idle auto-stop and /switch
+  # recover instead of being skipped forever.
+  local _st_out="" _st_kind="" _st_new=""
+  _st_out=$( exec 9>&-; "${MCP_PY:-python3}" "${KA_BIN_DIR:-$KA/bin}/kestrel_common.py" stale-task-eval "$KA" "$M" 2>/dev/null ) || _st_out=""
+  if [ -z "$_st_out" ]; then
+    # S3 fail-safe: a broken/absent CLI must never fail-open into shutting down
+    # a slot that is still sniping/deploying. Fall back to the raw task status.
+    if grep -Eq '"status"[[:space:]]*:[[:space:]]*"(sniping|deploying)"' "$t_json" 2>/dev/null; then
+      log "[$M] stale-task-eval unavailable; conservatively keeping sniping/deploying task exempt from idle shutdown"
+      return 0
+    fi
+    return 1
+  fi
+  read -r _st_kind _st_new <<< "$_st_out"
+  case "$_st_kind" in
+    busy) return 0 ;;
+    stale)
+      if [ "$_st_new" = "deploy_failed" ]; then
+        log "[$M] ALERT stale deploying state exceeded stale timeout; marked deploy_failed (stale_deploy_timeout); releasing idle guard"
+        notify_tg "⚠️ 实例部署状态超时（账号 $M_ACCT），已标记为部署失败并恢复闲置保护"
+      elif [ "$_st_new" = "online" ]; then
+        log "[$M] stale deploying state but the local service answers 200; marked online and releasing idle guard"
+      elif [ "$_st_new" = "stopped" ]; then
+        log "[$M] stale sniping state exceeded stale timeout; marked stopped (stale_snipe_timeout)"
+      else
+        log "[$M] stale sniping/deploying state detected (no live sniper/swap); idle guard no longer exempt"
+      fi
+      return 1 ;;
+    *) return 1 ;;
+  esac
+}
+
+reconcile_slot_orphans(){
+  # F1 resident reconciler: clear crash-leftover create-inflight markers and
+  # alert (never blind-delete) on unmanaged billable runtimes. Cloud auto-reap
+  # only happens with KESTREL_RECONCILE_AUTO_REAP=1.
+  [ "$RECONCILE_INTERVAL_SEC" -gt 0 ] 2>/dev/null || return 0
+  local now_s; now_s=$(date +%s)
+  if [ "$LAST_RECONCILE_EPOCH" -gt 0 ] && [ $(( now_s - LAST_RECONCILE_EPOCH )) -lt "$RECONCILE_INTERVAL_SEC" ]; then
+    return 0
+  fi
+  LAST_RECONCILE_EPOCH=$now_s
+  local py_b="${MCP_PY:-python3}" out="" line kind body rc=0 to_s="${KESTREL_RECONCILE_TIMEOUT_SEC:-120}"
+  [ -f "${KA_BIN_DIR:-$KA/bin}/kestrel_common.py" ] || return 0
+  [ -f "$MCP_ACCT_BIN" ] || return 0
+  # S2: bound the whole pass so a hung MCP call can never stall the heartbeat loop.
+  case "$to_s" in ''|*[!0-9]*) to_s=120 ;; esac
+  [ "$to_s" -gt 0 ] 2>/dev/null || to_s=120
+  out=$( exec 9>&-; timeout "$to_s" "$py_b" "${KA_BIN_DIR:-$KA/bin}/kestrel_common.py" reconcile "$KA" "$MCP_ACCT_BIN" 2>/dev/null ) || rc=$?
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+    log "WARN: orphan reconcile timed out after ${to_s}s; skipping this pass"
+    return 0
+  fi
+  if [ "$rc" -ne 0 ] || [ -z "$out" ]; then
+    return 0
+  fi
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    kind="${line%% *}"
+    body="${line#* }"
+    [ "$kind" = "$line" ] && body=""
+    case "$kind" in
+      NOTIFY) notify_tg "$body" ;;
+      LOG) log "$body" ;;
+    esac
+  done <<< "$out"
 }
 
 dispatch_idle_tg_warn(){
@@ -1447,6 +1542,7 @@ cleanup_idle_stopped_ports(){
 while true; do
   check_gen
   discover_machines
+  reconcile_slot_orphans
   now=$(date +%s); gap=$(( now - last_loop )); last_loop=$now
   [ $gap -gt $GAPX ] && log "GAP ${gap}s since previous loop (box suspended/frozen? no keepalive exec in that window)"
   declare -A _PASS_PROBED=() _PASS_ACT=() _PASS_RNOW=() _PASS_BOUND=() _ATTEMPTED_PROBE=()

@@ -1778,6 +1778,9 @@ def _start_local_sniper_fallback(slot: str) -> tuple[bool, str]:
     env = os.environ.copy()
     env["KESTREL_HOME"] = KA_DIR
     env["KA_DIR"] = KA_DIR
+    # S1: hand the resolved scope to snipe.sh/kestrel_common.py so unit probes
+    # use the same bus as tg_bot's own systemctl calls.
+    env["KESTREL_RESOLVED_SYSTEMD_SCOPE"] = resolve_systemd_scope()
     log_p = slot_log_path(slot)
     try:
         with _get_sniper_slot_lock(slot):
@@ -2501,6 +2504,35 @@ def _resolve_explicit_port(mapping: dict | None, fallback: int = 18090) -> int:
     return int(fallback)
 
 
+def _load_profiles_for_task_fallback() -> dict:
+    try:
+        return load_profiles_config()[1] or {}
+    except Exception:
+        return {}
+
+
+def _task_extra_local_ports(td: dict | None, profiles: dict | None = None) -> list[int]:
+    """A task's extra_local_ports, falling back to its profile for v0.4.2 tasks.
+
+    M3: a task written before `extra_local_ports` existed carries no such key
+    while the slot's dual-mode secondary tunnel is still listening, so fall back
+    to `profile_snapshot` and then to the current profile definition.
+    """
+    if not isinstance(td, dict):
+        return []
+    ports = kestrel_common.normalize_port_list(td.get("extra_local_ports"))
+    if ports:
+        return ports
+    ports = kestrel_common.profile_extra_local_ports(td.get("profile_snapshot"))
+    if ports:
+        return ports
+    pid = str(td.get("profile_id") or "").strip()
+    if not pid:
+        return []
+    profs = profiles if isinstance(profiles, dict) else _load_profiles_for_task_fallback()
+    return kestrel_common.profile_extra_local_ports(profs.get(pid))
+
+
 def _collect_claimed_ports(exclude_slots: set[str] | None = None) -> set[int]:
     claimed: set[int] = set()
     t_dir = f"{KA_DIR}/state/tasks"
@@ -2515,10 +2547,25 @@ def _collect_claimed_ports(exclude_slots: set[str] | None = None) -> set[int]:
             continue
         td = read_slot_task(slot)
         st = str(td.get("status") or "")
-        p = int(td.get("local_port") or 0)
-        if p > 0 and st in ("sniping", "deploying", "online", "deploy_failed") and is_slot_occupied(slot):
-            claimed.add(p)
+        if st in ("sniping", "deploying", "online", "deploy_failed") and is_slot_occupied(slot):
+            claimed |= kestrel_common.slot_port_set(td.get("local_port"), _task_extra_local_ports(td))
     return claimed
+
+
+def _profile_extra_ports_busy(
+    profile: dict | None, exclude_slots: set[str] | None = None, own_ports: set[int] | None = None
+) -> bool:
+    """True when a profile's extra_local_ports collide with another live slot or a local listener.
+
+    Ports in `own_ports` (the slot's existing local_port / extra_local_ports) are
+    its own and never a conflict.
+    """
+    own = own_ports or set()
+    cand = [p for p in kestrel_common.profile_extra_local_ports(profile) if p not in own]
+    if not cand:
+        return False
+    busy = _collect_claimed_ports(exclude_slots=exclude_slots) | _get_listening_ports()
+    return any(p in busy or check_health(p, timeout=1.0)[0] for p in cand)
 
 
 def _is_candidate_port_free(port: int, exclude_slots: set[str] | None = None) -> bool:
@@ -2533,11 +2580,17 @@ def allocate_local_port(
     reserved_ports: set[int] | None = None,
     exclude_slots: set[str] | None = None,
     profile: dict | None = None,
+    own_ports: set[int] | None = None,
 ) -> int | None:
     if deploy_mode == "keepalive_only" or _profile_uses_no_tunnel(profile):
         return 0
+    if _profile_extra_ports_busy(profile, exclude_slots=exclude_slots, own_ports=own_ports):
+        return None
     _, pool = load_pool_settings()
-    busy = _collect_claimed_ports(exclude_slots=exclude_slots) | _get_listening_ports() | (reserved_ports or set())
+    busy = (
+        _collect_claimed_ports(exclude_slots=exclude_slots) | _get_listening_ports()
+        | (reserved_ports or set()) | set(kestrel_common.profile_extra_local_ports(profile))
+    )
     for port in pool:
         if port in busy:
             continue
@@ -3786,8 +3839,25 @@ def _resolve_discovered_slot_account(
     }
 
 
+def _slot_task_state_is_stale(slot: str) -> bool:
+    """True when a slot's sniping/deploying task aged out with no live sniper/swap."""
+    if not slot or not SAFE_ID_RE.match(slot):
+        return False
+    try:
+        ev = kestrel_common.evaluate_stale_slot_task(KA_DIR, slot)
+    except Exception:
+        return False
+    return ev.get("kind") == "stale"
+
+
 def _classify_bound_slot_state(
-    dep_mode: str, port: int, t_status: str, unit_busy: bool, sw_active: bool = False, path: str = "/health"
+    dep_mode: str,
+    port: int,
+    t_status: str,
+    unit_busy: bool,
+    sw_active: bool = False,
+    path: str = "/health",
+    slot: str = "",
 ) -> tuple[str, bool]:
     if sw_active:
         hok = check_health(port, timeout=1.5, path=path)[0] if (dep_mode == "deploy" and port > 0) else False
@@ -3799,8 +3869,12 @@ def _classify_bound_slot_state(
     health_ok = check_health(port, timeout=1.5, path=path)[0]
     if health_ok:
         return "online", True
-    if unit_busy or t_status == "deploying":
+    if unit_busy:
         return "deploying", False
+    if t_status == "deploying":
+        # F2: a deploying task older than KESTREL_STATE_STALE_SEC with no live
+        # sniper/hot-swap is a stuck leftover, not an active deployment.
+        return ("deploy_failed", False) if _slot_task_state_is_stale(slot) else ("deploying", False)
     return "tunnel_down", False
 
 
@@ -3815,9 +3889,12 @@ def _classify_discovered_slot_state(
     t_status: str,
     sw_active: bool = False,
     path: str = "/health",
+    slot: str = "",
 ) -> tuple[str, bool]:
     if bound_rt and wanted and not dead:
-        return _classify_bound_slot_state(dep_mode, port, t_status, unit_busy, sw_active=sw_active, path=path)
+        return _classify_bound_slot_state(
+            dep_mode, port, t_status, unit_busy, sw_active=sw_active, path=path, slot=slot
+        )
     if unit_busy or inflight:
         return ("deploying" if (bound_rt and t_status == "deploying") else "sniping"), False
     if dead and wanted:
@@ -3885,7 +3962,7 @@ def _build_discovered_slot_record(
     sw_state = _read_slot_switch_state(slot)
     state, health_ok = _classify_discovered_slot_state(
         bound_rt, wanted, dead, inflight, unit_busy, dep_mode, port, str(td.get("status", "")),
-        sw_active=(sw_state is not None), path=_resolve_profile_health_path(health_prof)
+        sw_active=(sw_state is not None), path=_resolve_profile_health_path(health_prof), slot=slot
     )
     if not state:
         return None
@@ -5062,7 +5139,10 @@ def get_compatible_deploy_profiles(spec_id: str, all_profiles: dict[str, dict]) 
 def _is_slot_currently_deploying(slot: str, sinfo: dict) -> bool:
     if str(sinfo.get("state") or "") == "deploying":
         return True
-    return str(read_slot_task(slot).get("status") or "").strip() == "deploying"
+    if str(read_slot_task(slot).get("status") or "").strip() != "deploying":
+        return False
+    # F2: a stale deploying task with no live sniper/hot-swap must not block /switch.
+    return not _slot_task_state_is_stale(slot)
 
 
 def get_swappable_bound_slots(profile: dict | None = None) -> list[dict]:
@@ -5504,11 +5584,20 @@ def _resolve_launch_port_locked(
     race_peers: list[str] | None,
 ) -> int | None:
     excl = {slot, *(race_peers or [])}
+    # M3: a v0.4.2 task has no `extra_local_ports` key; fall back to its profile
+    # snapshot so the slot's own listening secondary tunnel is not a conflict.
+    td_own = read_slot_task(slot)
+    own_ports = kestrel_common.slot_port_set(td_own.get("local_port"), _task_extra_local_ports(td_own))
     if forced_port is None:
-        return allocate_local_port(dmode, exclude_slots=excl, profile=prof)
-    if forced_port <= 0 or race_id or _is_candidate_port_free(int(forced_port), exclude_slots={slot}):
+        return allocate_local_port(dmode, exclude_slots=excl, profile=prof, own_ports=own_ports)
+    if forced_port in kestrel_common.profile_extra_local_ports(prof):
+        return None
+    if forced_port <= 0 or race_id or (
+        _is_candidate_port_free(int(forced_port), exclude_slots={slot})
+        and not _profile_extra_ports_busy(prof, exclude_slots=excl, own_ports=own_ports)
+    ):
         return int(forced_port)
-    return allocate_local_port(dmode, exclude_slots={slot}, profile=prof)
+    return allocate_local_port(dmode, exclude_slots={slot}, profile=prof, own_ports=own_ports)
 
 
 def _build_sniping_task_payload(
@@ -5560,6 +5649,7 @@ def _build_sniping_task_payload(
         "supports_deploy": sup_dep,
         "deploy_mode": dmode,
         "local_port": int(port),
+        "extra_local_ports": kestrel_common.profile_extra_local_ports(prof) if int(port) > 0 else [],
         "race_id": race_id,
         "race_peers": [x for x in (race_peers or []) if x != slot],
         "deploy_script": d_script,
@@ -6031,9 +6121,32 @@ def _read_create_inflight_raw(slot: str) -> str:
         return ""
     try:
         with open(f"{KA_DIR}/state/{s}/create-inflight", "r", encoding="utf-8") as f:
-            return f.read(256).strip()
+            return f.read(4096).strip()
     except OSError:
         return ""
+
+
+def _filter_reapable_runtimes(runtimes: list[dict], protected: set[str], inflight_rec: dict) -> list[dict]:
+    """Reapable runtimes: exact rt= credential when present, else pre= + spec match."""
+    pre = set(inflight_rec.get("pre") or ())
+    target_rt = str(inflight_rec.get("rt") or "").strip()
+    var = str(inflight_rec.get("variant") or "")
+    gpu = str(inflight_rec.get("gpu") or "")
+    out: list[dict] = []
+    for rt in runtimes or []:
+        name = str(rt.get("name") or "").strip()
+        if not name or name in protected or name in pre:
+            continue
+        if target_rt:
+            # M2: the marker names the exact runtime this round created, so only
+            # that runtime can be reaped.
+            if name == target_rt:
+                out.append(rt)
+            continue
+        if not kestrel_common.runtime_spec_matches_target(rt, var, gpu):
+            continue
+        out.append(rt)
+    return out
 
 
 def _remove_inflight_if_matches(slot: str, expected_inflight: str = "") -> None:
@@ -6230,7 +6343,9 @@ def _run_inflight_reaper_once(
     if st2:
         return _resolve_reaper_guard_exit(st2, s, expected_inflight)
     protected |= prot2
-    reapable = [rt for rt in (runtimes or []) if rt.get("name") and rt["name"] not in protected]
+    reapable = _filter_reapable_runtimes(
+        runtimes, protected, kestrel_common.parse_inflight_record(_read_create_inflight_raw(s))
+    )
     if not rt_ok or not reapable:
         return _expire_or_pending_inflight(s, expected_inflight)
     mcp_bin = _resolve_repo_tool(MCP_ACCT, "bin/mcp_acct.sh")
@@ -6319,8 +6434,12 @@ def _clean_unused_slot_port(slot: str, port: int, prof: dict, all_accts: dict[st
         x for x in discover_slot_states(prof, all_accts)
         if x["slot"] != slot and x["state"] in ("online", "deploying", "sniping", "deploy_failed", "tunnel_down") and is_slot_occupied(x["slot"])
     ]
-    if any(int(x.get("local_port") or 0) == port for x in others):
-        return
+    for x in others:
+        other_slot = str(x.get("slot") or "")
+        td_other = read_slot_task(other_slot)
+        owned = kestrel_common.slot_port_set(x.get("local_port"), _task_extra_local_ports(td_other))
+        if port in owned:
+            return
     cleanup_relay_port(port)
 
 
@@ -6355,13 +6474,14 @@ def _resweep_unbound_slot_inflight(
     if not ok_prot or not safe0:
         return _defer_to_reaper()
     protected = set(protected) | prot0
+    inflight_rec = kestrel_common.parse_inflight_record(_read_create_inflight_raw(slot))
 
     rt_ok, runtimes, rt_err = list_account_runtimes(acct, token, chat_id)
     safe1, prot1 = _snapshot_reap_guard(acct, slot)
     if not safe1:
         return _defer_to_reaper()
     protected |= prot1
-    reapable = [r for r in (runtimes or []) if r.get("name") and r["name"] not in protected]
+    reapable = _filter_reapable_runtimes(runtimes, protected, inflight_rec)
 
     for delay in (INFLIGHT_RESWEEP_DELAYS if (rt_ok and not reapable) else ()):
         time.sleep(delay)
@@ -6372,7 +6492,7 @@ def _resweep_unbound_slot_inflight(
         if not safe2:
             return _defer_to_reaper()
         protected |= prot2
-        reapable = [r for r in (runtimes or []) if r.get("name") and r["name"] not in protected]
+        reapable = _filter_reapable_runtimes(runtimes, protected, inflight_rec)
         if (not rt_ok) or reapable:
             break
 
@@ -8059,13 +8179,9 @@ def cleanup_slot_all_ports(slot: str, profile: dict | None = None) -> None:
     all_accts = _safe_load_accounts(prof)
     td = read_slot_task(s)
     ports = [_resolve_down_slot_port(s, td, prof)]
-    extras = td.get("extra_local_ports")
-    if isinstance(extras, list):
-        for item in extras:
-            with contextlib.suppress(TypeError, ValueError):
-                ep = int(item)
-                if ep > 0 and ep not in ports:
-                    ports.append(ep)
+    for ep in _task_extra_local_ports(td):
+        if ep not in ports:
+            ports.append(ep)
     for pt in ports:
         if pt > 0:
             _clean_unused_slot_port(s, pt, prof, all_accts)

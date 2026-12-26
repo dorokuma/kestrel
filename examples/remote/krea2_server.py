@@ -23,6 +23,7 @@ import argparse
 import base64
 import binascii
 import hashlib
+import hmac
 import io
 import json
 import os
@@ -86,6 +87,28 @@ class Config:
             os.path.join(self.cache_dir, "loras", "krea2_general_edit_v2_r128.safetensors"),
         )
         self.mcp_token = os.environ.get("KREA2_MCP_TOKEN", "").strip()
+
+
+def _allow_unauthenticated() -> bool:
+    """Explicit opt-in to serve without a token (never the default)."""
+    return os.environ.get("KREA2_ALLOW_NO_AUTH", "").strip() == "1"
+
+
+def _auth_rejection(auth_header: str, path: str, token: str, allow_no_auth: bool) -> tuple[int, str] | None:
+    """Return (status_code, error) when the request must be rejected, else None.
+
+    Only /health stays open. An empty token fails closed (503) unless
+    KREA2_ALLOW_NO_AUTH=1 is explicitly set. Token comparison is constant time.
+    """
+    if path == "/health":
+        return None
+    if not token:
+        return None if allow_no_auth else (503, "server auth token not configured")
+    expected = f"Bearer {token}".encode("utf-8")
+    got = str(auth_header or "").encode("utf-8", errors="replace")
+    if not hmac.compare_digest(got, expected):
+        return 401, "unauthorized"
+    return None
 
 
 CFG: Config | None = None
@@ -781,10 +804,15 @@ app = FastAPI(title="Krea 2 Turbo Image Server", lifespan=_app_lifespan)
 @app.middleware("http")
 async def _auth_middleware(request: Request, call_next):
     token = CFG.mcp_token if CFG is not None else ""
-    if token and request.url.path not in ("/health",) and not request.url.path.startswith("/docs") and not request.url.path.startswith("/openapi"):
-        auth = request.headers.get("authorization", "")
-        if auth != f"Bearer {token}":
-            return JSONResponse({"error": "unauthorized"}, status_code=401)
+    rejected = _auth_rejection(
+        request.headers.get("authorization", ""),
+        request.url.path,
+        token,
+        _allow_unauthenticated(),
+    )
+    if rejected is not None:
+        status, error = rejected
+        return JSONResponse({"error": error}, status_code=status)
     return await call_next(request)
 
 
@@ -1051,8 +1079,10 @@ def main() -> int:
         CFG.out_dir = args.out_dir
     if CFG.mcp_token:
         _log("MCP token configured; /mcp and API require Bearer auth")
+    elif _allow_unauthenticated():
+        _log("WARNING: KREA2_MCP_TOKEN not set and KREA2_ALLOW_NO_AUTH=1; API is unauthenticated (localhost only)")
     else:
-        _log("WARNING: KREA2_MCP_TOKEN not set; API is unauthenticated (localhost only)")
+        _log("WARNING: KREA2_MCP_TOKEN not set; all endpoints except /health return 503 (set KREA2_ALLOW_NO_AUTH=1 to override)")
     Path(CFG.out_dir).mkdir(parents=True, exist_ok=True)
     threading.Thread(target=_load_model, daemon=True, name="krea2-load").start()
     global _MCP_INSTANCE

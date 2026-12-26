@@ -12412,5 +12412,1645 @@ class IdleRuntimeGuardTest(unittest.TestCase):
                 self.assertFalse(os.path.exists(ig_p))
 
 
+class V043HardeningRegressionTest(unittest.TestCase):
+    """v0.4.3 安全 / 计费 / 并发加固回归（fd 9 不泄露、陈旧部署自愈、双模端口、hook 超时、最长前缀、鉴权、预存实例保护与对账）。"""
+
+    def test_keepalive_fd9_closed_for_mcp_children_and_lock_busy_log(self) -> None:
+        import fcntl
+        import subprocess as sp
+
+        ka_sh = os.path.join(_REPO_ROOT, "keepalive.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            for d in (
+                "want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01",
+                "accounts/primary_pro/.config/colab-cli",
+            ):
+                os.makedirs(os.path.join(tmp, d), exist_ok=True)
+            pathlib.Path(tmp, "accounts/primary_pro/.config/colab-cli/token.json").write_text("{}", encoding="utf-8")
+            pathlib.Path(tmp, "profiles.json").write_text(json.dumps({
+                "default": "keepalive-only",
+                "default_account": "primary_pro",
+                "accounts": {"primary_pro": {"tier": "Pro", "slot_prefix": "pro-slot", "slot": "pro-slot-01", "quota_project": "proj"}},
+            }), encoding="utf-8")
+            pathlib.Path(tmp, "want", "pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmp, "bound", "pro-slot-01").write_text("runtimes/rt-fd9-1\n", encoding="utf-8")
+            pathlib.Path(tmp, "state", "pro-slot-01", "mcp_session").write_text(
+                "runtimes/rt-fd9-1/sessions/pro-slot-01\n", encoding="utf-8"
+            )
+            pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(json.dumps({
+                "slot": "pro-slot-01", "account": "primary_pro", "status": "online", "runtime_name": "runtimes/rt-fd9-1",
+            }), encoding="utf-8")
+            fd_log = os.path.join(tmp, "fd9.log")
+            fake_mcp = os.path.join(tmp, "fake_mcp.py")
+            pathlib.Path(fake_mcp).write_text(
+                "import json, os, sys\n"
+                "tool = sys.argv[2] if len(sys.argv) > 2 else ''\n"
+                f"with open({fd_log!r}, 'a', encoding='utf-8') as f:\n"
+                "    f.write(f'{tool} fd9={os.path.exists(\"/proc/self/fd/9\")}\\n')\n"
+                "if tool == 'list_runtimes':\n"
+                "    print(json.dumps({'runtimes': [{'name': 'runtimes/rt-fd9-1'}]}))\n"
+                "elif tool == 'execute_code':\n"
+                "    print(json.dumps({'stdout': 'ka 12345.0 act=0\\n'}))\n"
+                "else:\n"
+                "    print('{}')\n",
+                encoding="utf-8",
+            )
+            fake_colab = os.path.join(tmp, "fake_colab.sh")
+            pathlib.Path(fake_colab).write_text(
+                "#!/bin/bash\n"
+                "printf 'Subscription tier: Free\\nCurrent balance: 0.00 compute units\\nUsage rate: 0.00/hr\\nActive assignments: 0\\n'\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_colab, 0o755)
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("TG_", "KESTREL_IDLE_", "KESTREL_RECONCILE_"))}
+            env.update({
+                "KESTREL_HOME": tmp,
+                "KA_DIR": tmp,
+                "MCP_PY": sys.executable,
+                "MCP_BIN": fake_mcp,
+                "KESTREL_COLAB_BIN": fake_colab,
+                "KA_TG_NOTIFY": "/bin/true",
+                "KESTREL_IDLE_WARN_SEC": "0",
+                "KESTREL_RECONCILE_INTERVAL_SEC": "0",
+            })
+            r1 = sp.run(["bash", ka_sh, "--once"], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r1.returncode, 0, r1.stderr or r1.stdout)
+            lines = pathlib.Path(fd_log).read_text(encoding="utf-8").splitlines()
+            self.assertTrue(any(ln.startswith("list_runtimes ") for ln in lines), lines)
+            self.assertTrue(any(ln.startswith("execute_code ") for ln in lines), lines)
+            self.assertEqual([ln for ln in lines if "fd9=True" in ln], [], "MCP children must not inherit keepalive fd 9")
+
+            # flock busy: an overlapping tick logs a timestamped line and exits 0
+            lock_p = os.path.join(tmp, "state", "keepalive.lock")
+            with open(lock_p, "a+", encoding="utf-8") as lf:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                r2 = sp.run(["bash", ka_sh, "--once"], env=env, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r2.returncode, 0, r2.stderr or r2.stdout)
+            log_txt = pathlib.Path(tmp, "logs", "keepalive.log").read_text(encoding="utf-8")
+            self.assertRegex(log_txt, r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} keepalive lock busy; skipping overlapping tick")
+
+    def test_stale_deploy_state_self_heals_idle_guard_panel_and_swap(self) -> None:
+        import subprocess as sp
+        import time as time_mod
+
+        import hot_swap  # noqa: PLC0415
+        import kestrel_common  # noqa: PLC0415
+
+        ka_sh = os.path.join(_REPO_ROOT, "keepalive.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            for d in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01"):
+                os.makedirs(os.path.join(tmp, d), exist_ok=True)
+            p_path = _write_two_account_fixture(os.path.join(tmp, "profiles.json"))
+            pathlib.Path(tmp, "want", "pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmp, "bound", "pro-slot-01").write_text("runtimes/rt-stale-1\n", encoding="utf-8")
+            pathlib.Path(tmp, "state", "pro-slot-01", "mcp_session").write_text(
+                "runtimes/rt-stale-1/sessions/pro-slot-01\n", encoding="utf-8"
+            )
+            t_path = os.path.join(tmp, "state", "tasks", "pro-slot-01.json")
+            base_task = {
+                "slot": "pro-slot-01", "account": "primary_pro", "tier": "Pro", "status": "deploying",
+                "deploy_mode": "deploy", "supports_deploy": True, "local_port": 18090,
+                "spec_id": "l4", "spec_label": "L4", "profile_id": "hooked-l4",
+                "runtime_name": "runtimes/rt-stale-1", "updated_at": time_mod.time(),
+            }
+            pathlib.Path(t_path).write_text(json.dumps(base_task), encoding="utf-8")
+            notify_log = os.path.join(tmp, "notify.log")
+            fake_notify = os.path.join(tmp, "fake_notify.sh")
+            pathlib.Path(fake_notify).write_text(f"#!/bin/bash\nprintf '%s\\n' \"$*\" >> {notify_log!r}\n", encoding="utf-8")
+            os.chmod(fake_notify, 0o755)
+            fake_mcp = os.path.join(tmp, "fake_mcp.py")
+            pathlib.Path(fake_mcp).write_text(
+                "import json, sys\n"
+                "tool = sys.argv[2] if len(sys.argv) > 2 else ''\n"
+                "if tool == 'list_runtimes':\n"
+                "    print(json.dumps({'runtimes': [{'name': 'runtimes/rt-stale-1'}]}))\n"
+                "elif tool == 'execute_code':\n"
+                "    print(json.dumps({'stdout': 'ka 12345.0 act=0\\n'}))\n"
+                "else:\n"
+                "    print('{}')\n",
+                encoding="utf-8",
+            )
+            fake_colab = os.path.join(tmp, "fake_colab.sh")
+            pathlib.Path(fake_colab).write_text(
+                "#!/bin/bash\n"
+                "printf 'Subscription tier: Free\\nCurrent balance: 0.00 compute units\\nUsage rate: 0.00/hr\\nActive assignments: 0\\n'\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_colab, 0o755)
+            env = {
+                k: v for k, v in os.environ.items()
+                if not k.startswith(("TG_", "KESTREL_IDLE_", "KESTREL_STATE_STALE_", "KESTREL_RECONCILE_"))
+            }
+            env.update({
+                "KESTREL_HOME": tmp,
+                "KA_DIR": tmp,
+                "MCP_PY": sys.executable,
+                "MCP_BIN": fake_mcp,
+                "KESTREL_COLAB_BIN": fake_colab,
+                "KA_TG_NOTIFY": fake_notify,
+                "KESTREL_IDLE_WARN_SEC": "3600",
+                "KESTREL_RECONCILE_INTERVAL_SEC": "0",
+            })
+            ig_p = os.path.join(tmp, "state", "pro-slot-01", "idle_guard.json")
+
+            # Fresh deploying task: still exempt, idle evaluation is skipped entirely
+            r_fresh = sp.run(["bash", ka_sh, "--once"], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r_fresh.returncode, 0, r_fresh.stderr or r_fresh.stdout)
+            self.assertFalse(os.path.exists(ig_p), "fresh deploying task must keep skipping idle evaluation")
+            self.assertEqual(json.loads(pathlib.Path(t_path).read_text(encoding="utf-8"))["status"], "deploying")
+
+            # Stale deploying task with no live sniper/swap: self-heal + idle evaluation resumes
+            pathlib.Path(t_path).write_text(
+                json.dumps(dict(base_task, updated_at=time_mod.time() - 4000)), encoding="utf-8"
+            )
+            r_stale = sp.run(["bash", ka_sh, "--once"], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(r_stale.returncode, 0, r_stale.stderr or r_stale.stdout)
+            self.assertTrue(os.path.isfile(ig_p), "stale deploying state must release the idle guard")
+            healed = json.loads(pathlib.Path(t_path).read_text(encoding="utf-8"))
+            self.assertEqual((healed["status"], healed["last_error"]), ("deploy_failed", "stale_deploy_timeout"))
+            self.assertIn("部署状态超时", pathlib.Path(notify_log).read_text(encoding="utf-8"))
+
+            # Shared helpers: disabled threshold or a live sniper keeps the state authoritative
+            pathlib.Path(t_path).write_text(
+                json.dumps(dict(base_task, updated_at=time_mod.time() - 4000)), encoding="utf-8"
+            )
+            self.assertEqual(kestrel_common.evaluate_stale_slot_task(tmp, "pro-slot-01", stale_sec=0)["kind"], "busy")
+            sleeper = sp.Popen(["sleep", "30"])
+            sniper_pid_f = os.path.join(tmp, "state", "pro-slot-01", "sniper.pid")
+            try:
+                pathlib.Path(sniper_pid_f).write_text(f"{sleeper.pid}\n", encoding="utf-8")
+                self.assertEqual(kestrel_common.evaluate_stale_slot_task(tmp, "pro-slot-01")["kind"], "busy")
+            finally:
+                sleeper.terminate()
+                sleeper.wait(timeout=5)
+                os.unlink(sniper_pid_f)
+            self.assertEqual(kestrel_common.evaluate_stale_slot_task(tmp, "pro-slot-01")["kind"], "stale")
+
+            # Reviewer-R2: the probe runs outside state/tasks.lock and the locked write
+            # re-checks status + updated_at, so a concurrent refresh is never clobbered
+            orig_eval = kestrel_common.evaluate_stale_slot_task
+
+            def _eval_then_refresh(ka_dir, slot, now=None, stale_sec=None):
+                res = orig_eval(ka_dir, slot, now=now, stale_sec=stale_sec)
+                pathlib.Path(t_path).write_text(
+                    json.dumps(dict(base_task, status="online", updated_at=time_mod.time())), encoding="utf-8"
+                )
+                return res
+
+            with mock.patch.object(
+                kestrel_common, "evaluate_stale_slot_task", side_effect=_eval_then_refresh
+            ):
+                res_race = kestrel_common.advance_stale_slot_task(tmp, "pro-slot-01")
+            self.assertEqual(res_race["kind"], "busy")
+            self.assertEqual(json.loads(pathlib.Path(t_path).read_text(encoding="utf-8"))["status"], "online")
+            pathlib.Path(t_path).write_text(
+                json.dumps(dict(base_task, updated_at=time_mod.time() - 4000)), encoding="utf-8"
+            )
+
+            # Panel + /switch: a stale deploying bound slot is deploy_failed and swappable again
+            def _slot_state(prof: dict) -> tuple[str, list[str]]:
+                recs = [s for s in tg_bot.discover_slot_states(prof) if s["slot"] == "pro-slot-01"]
+                return recs[0]["state"], [s["slot"] for s in tg_bot.get_swappable_bound_slots(prof)]
+
+            panel_mocks = (
+                mock.patch.object(tg_bot, "KA_DIR", tmp),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "unreachable")),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "get_cu_usage", return_value={"ok": True, "balance": 90.0}),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, [{"name": "runtimes/rt-stale-1"}], "")),
+            )
+            for cm in panel_mocks:
+                cm.start()
+            try:
+                _, prof, _ = tg_bot.get_active_profile()
+                self.assertEqual(_slot_state(prof), ("deploy_failed", ["pro-slot-01"]))
+                plan, err = hot_swap.build_swap_plan(tmp, "pro-slot-01", "hooked-l4")
+                self.assertIsNotNone(plan, err)
+
+                # Negative control: a fresh deploying task still blocks /switch
+                pathlib.Path(t_path).write_text(json.dumps(dict(base_task, updated_at=time_mod.time())), encoding="utf-8")
+                self.assertEqual(_slot_state(prof), ("deploying", []))
+                plan_fresh, err_fresh = hot_swap.build_swap_plan(tmp, "pro-slot-01", "hooked-l4")
+                self.assertIsNone(plan_fresh)
+                self.assertIn("currently deploying", err_fresh)
+            finally:
+                for cm in reversed(panel_mocks):
+                    cm.stop()
+
+    def test_extra_local_ports_claimed_and_protected_across_chain(self) -> None:
+        import signal
+        import subprocess as sp
+        import time
+        from types import SimpleNamespace
+
+        import hot_swap  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01", "state/pro-slot-02"):
+                os.makedirs(os.path.join(tmp, sub), exist_ok=True)
+            p_path = _write_two_account_fixture(os.path.join(tmp, "profiles.json"))
+            raw = json.loads(pathlib.Path(p_path).read_text(encoding="utf-8"))
+            raw["port_pool"] = [18090, 18091, 18092]
+            raw["profiles"]["hooked-l4"]["extra_local_ports"] = [18091]
+            pathlib.Path(p_path).write_text(json.dumps(raw), encoding="utf-8")
+            pathlib.Path(tmp, "want", "pro-slot-01").write_text("", encoding="utf-8")
+            pathlib.Path(tmp, "bound", "pro-slot-01").write_text("runtimes/rt-extra-1\n", encoding="utf-8")
+            pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(json.dumps({
+                "slot": "pro-slot-01", "account": "primary_pro", "status": "online",
+                "deploy_mode": "deploy", "local_port": 18090, "extra_local_ports": [18091],
+                "runtime_name": "runtimes/rt-extra-1",
+            }), encoding="utf-8")
+
+            prof = raw["profiles"]["hooked-l4"]
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmp),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "_get_listening_ports", return_value=set()),
+            ):
+                self.assertEqual(tg_bot._collect_claimed_ports(exclude_slots={"pro-slot-02"}), {18090, 18091})
+                self.assertIsNone(tg_bot.allocate_local_port("deploy", exclude_slots={"pro-slot-02"}, profile=prof))
+                self.assertEqual(
+                    tg_bot.allocate_local_port("deploy", exclude_slots={"pro-slot-01", "pro-slot-02"}, profile=prof),
+                    18090,
+                )
+                with mock.patch.object(tg_bot, "cleanup_relay_port") as m_clean:
+                    tg_bot._clean_unused_slot_port("pro-slot-02", 18091, prof, tg_bot._safe_load_accounts(prof))
+                    m_clean.assert_not_called()
+                    tg_bot._clean_unused_slot_port("pro-slot-02", 18092, prof, tg_bot._safe_load_accounts(prof))
+                    m_clean.assert_called_once_with(18092)
+
+            self.assertEqual(hot_swap._collect_claimed_task_ports(tmp, "pro-slot-02"), {18090, 18091})
+            with mock.patch.object(hot_swap, "_get_listening_tcp_ports", return_value=set()):
+                self.assertEqual(hot_swap._cleanup_host_relay_port(tmp, "pro-slot-02", 18091), [])
+                plan_conflict = SimpleNamespace(
+                    ka_dir=tmp, slot="pro-slot-02", target_profile=prof, port_pool=[18090, 18091, 18092]
+                )
+                self.assertEqual(hot_swap._allocate_port_locked(plan_conflict), 0)
+                plan_free = SimpleNamespace(
+                    ka_dir=tmp, slot="pro-slot-02", target_profile={"local_port": 18090}, port_pool=[18090, 18091, 18092]
+                )
+                self.assertEqual(hot_swap._allocate_port_locked(plan_free), 18092)
+
+            # S5: a foreign local listener on a target extra port is a conflict, while the
+            # slot's own extras/local_port are not; the abort reason names the extras
+            plan_other = SimpleNamespace(ka_dir=tmp, slot="pro-slot-02", target_profile=prof, prev_local_port=0)
+            self.assertTrue(hot_swap._target_extra_ports_conflict(plan_other, set(), {18091}))
+            plan_self = SimpleNamespace(ka_dir=tmp, slot="pro-slot-01", target_profile=prof, prev_local_port=18090)
+            self.assertFalse(hot_swap._target_extra_ports_conflict(plan_self, set(), {18091}))
+
+            # M3: a v0.4.2 legacy task (no extra_local_ports key) still owns its profile
+            # extras, so /redeploy and a forced /switch of an upgraded dual-mode slot
+            # never abort on its own listening secondary tunnel
+            legacy_task = {
+                "slot": "pro-slot-01", "account": "primary_pro", "status": "online",
+                "deploy_mode": "deploy", "local_port": 18090, "profile_id": "hooked-l4",
+                "runtime_name": "runtimes/rt-extra-1",
+            }
+            pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(
+                json.dumps(legacy_task), encoding="utf-8"
+            )
+            # Oracle-R3 Finding 2: the same v0.4.2 sibling still protects its profile's
+            # secondary tunnel in hot_swap port allocation / host-relay cleanup.
+            self.assertEqual(hot_swap._collect_claimed_task_ports(tmp, "pro-slot-02"), {18090, 18091})
+            self.assertEqual(hot_swap._slot_existing_extra_ports(tmp, "pro-slot-01"), set())
+            self.assertEqual(hot_swap._slot_existing_extra_ports(tmp, "pro-slot-01", prof), {18091})
+            plan_legacy = SimpleNamespace(
+                ka_dir=tmp, slot="pro-slot-01", target_profile=prof, prev_local_port=18090, prev_profile=prof
+            )
+            self.assertFalse(hot_swap._target_extra_ports_conflict(plan_legacy, set(), {18091}))
+            plan_legacy_res = SimpleNamespace(
+                ka_dir=tmp, slot="pro-slot-01", runtime="runtimes/rt-extra-1",
+                target_profile=prof, prev_profile=prof, prev_local_port=18090,
+                port_pool=[18090, 18091, 18092], log_file=os.path.join(tmp, "logs", "swap.log"),
+            )
+            with mock.patch.object(hot_swap, "_get_listening_tcp_ports", return_value={18091}):
+                self.assertEqual(hot_swap._reserve_cutover_slot_and_port(plan_legacy_res), (0, 18090, ""))
+            # profile_snapshot alone (without plan.prev_profile) is enough too
+            pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(
+                json.dumps(dict(legacy_task, profile_snapshot=prof)), encoding="utf-8"
+            )
+            plan_legacy_snap = SimpleNamespace(
+                ka_dir=tmp, slot="pro-slot-01", target_profile=prof, prev_local_port=18090
+            )
+            self.assertFalse(hot_swap._target_extra_ports_conflict(plan_legacy_snap, set(), {18091}))
+
+            # R6: failed deploy rollback restores old extras; SIGKILL after reserve
+            # must not hide an old listening secondary behind the target extras.
+            r6_task_path = pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json")
+            plan_failed = SimpleNamespace(**dict(
+                vars(plan_legacy_res), target_profile_id="target-extra",
+                target_profile=dict(prof, extra_local_ports=[18093]), target_raw_script="noop_hook.py",
+                prev_profile_id="hooked-l4", prev_deploy_mode="deploy",
+                prev_script_path="noop_hook.py", prev_raw_script="noop_hook.py", force=True, notify_tg=False,
+            ))
+            with (
+                self.subTest(probe="R6", path="rollback-failed"),
+                mock.patch.object(hot_swap, "_get_listening_tcp_ports", return_value={18090, 18091}),
+                mock.patch.object(hot_swap, "_invoke_hook_phase", return_value=7) as failed_hook,
+                mock.patch.object(hot_swap, "_cleanup_host_relay_port") as clean_relay,
+            ):
+                r6_task_path.write_text(
+                    json.dumps(dict(legacy_task, extra_local_ports=[18091], profile_snapshot=prof)), encoding="utf-8"
+                )
+                self.assertEqual(hot_swap._reserve_cutover_slot_and_port(plan_failed), (0, 18090, ""))
+                self.assertEqual(json.loads(r6_task_path.read_text(encoding="utf-8"))["extra_local_ports"], [18093])
+                rb_rc = hot_swap._execute_rollback(plan_failed, 0.0, target_port=18090)
+                failed_hook.assert_called_once_with(
+                    plan_failed, "noop_hook.py", "hooked-l4", prof, "rollback", 18090, force_hook=True
+                )
+                clean_relay.assert_called_once_with(tmp, "pro-slot-01", 18090)
+                self.assertEqual(rb_rc, hot_swap.EXIT_CUTOVER_FAILED)
+                failed_task = json.loads(r6_task_path.read_text(encoding="utf-8"))
+                self.assertEqual(failed_task["status"], "deploy_failed")
+                self.assertEqual(failed_task["local_port"], 18090)
+                self.assertEqual(failed_task["extra_local_ports"], [18091])
+                self.assertFalse(hot_swap._target_extra_ports_conflict(plan_legacy_snap, set(), {18091}))
+            with self.subTest(probe="R6", path="sigkill-residue"):
+                r6_task_path.write_text(
+                    json.dumps(dict(legacy_task, extra_local_ports=[18093], profile_snapshot=prof)), encoding="utf-8"
+                )
+                self.assertEqual(hot_swap._slot_existing_extra_ports(tmp, "pro-slot-01"), {18091, 18093})
+                self.assertEqual(
+                    hot_swap._slot_existing_extra_ports(tmp, "pro-slot-01", {"extra_local_ports": [18094]}),
+                    {18091, 18093, 18094},
+                )
+                self.assertFalse(hot_swap._target_extra_ports_conflict(plan_legacy_snap, set(), {18091}))
+
+            # M3 (tg_bot): the same legacy task falls back to its profile extras in
+            # _collect_claimed_ports / _clean_unused_slot_port / _resolve_launch_port_locked
+            pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(
+                json.dumps(legacy_task), encoding="utf-8"
+            )
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmp),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "_get_listening_ports", return_value={18091}),
+            ):
+                self.assertEqual(tg_bot._collect_claimed_ports(exclude_slots={"pro-slot-02"}), {18090, 18091})
+                with mock.patch.object(tg_bot, "cleanup_relay_port") as m_clean:
+                    tg_bot._clean_unused_slot_port("pro-slot-02", 18091, prof, tg_bot._safe_load_accounts(prof))
+                    m_clean.assert_not_called()
+                self.assertEqual(
+                    tg_bot._resolve_launch_port_locked("pro-slot-01", "deploy", prof, 18092, "", None), 18092
+                )
+                pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(
+                    json.dumps(dict(legacy_task, profile_id="", profile_snapshot=prof)), encoding="utf-8"
+                )
+                self.assertEqual(tg_bot._collect_claimed_ports(exclude_slots={"pro-slot-02"}), {18090, 18091})
+            # restore the modern task shape for the snipe.sh scenarios below
+            pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(json.dumps({
+                "slot": "pro-slot-01", "account": "primary_pro", "status": "online",
+                "deploy_mode": "deploy", "local_port": 18090, "extra_local_ports": [18091],
+                "runtime_name": "runtimes/rt-extra-1",
+            }), encoding="utf-8")
+            plan_res = SimpleNamespace(
+                ka_dir=tmp, slot="pro-slot-02", runtime="runtimes/rt-extra-2",
+                target_profile=prof, prev_local_port=0, port_pool=[18090, 18091, 18092],
+                log_file=os.path.join(tmp, "logs", "swap.log"),
+            )
+            pathlib.Path(tmp, "bound", "pro-slot-02").write_text("runtimes/rt-extra-2\n", encoding="utf-8")
+            pathlib.Path(tmp, "want", "pro-slot-02").write_text("", encoding="utf-8")
+            try:
+                with mock.patch.object(hot_swap, "_get_listening_tcp_ports", return_value=set()):
+                    code, port, reason = hot_swap._reserve_cutover_slot_and_port(plan_res)
+                self.assertEqual((code, port, reason), (hot_swap.EXIT_VALIDATION, 0, "extra_ports_conflict"))
+                self.assertIn("extra_local_ports conflict", pathlib.Path(plan_res.log_file).read_text(encoding="utf-8"))
+            finally:
+                os.unlink(os.path.join(tmp, "bound", "pro-slot-02"))
+                os.unlink(os.path.join(tmp, "want", "pro-slot-02"))
+
+            # snipe.sh allocate_or_confirm_deploy_port treats a sibling's extra tunnel as claimed
+            hook_py = os.path.join(tmp, "noop_hook.py")
+            pathlib.Path(hook_py).write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+            os.chmod(hook_py, 0o755)
+            raw["profiles"]["hooked-l4"]["deploy_script"] = "noop_hook.py"
+            pathlib.Path(p_path).write_text(json.dumps(raw), encoding="utf-8")
+            fake_mcp = os.path.join(tmp, "fake_mcp_acct.sh")
+            pathlib.Path(fake_mcp).write_text(
+                "#!/bin/bash\n"
+                "if [ \"$2\" = \"list_runtimes\" ]; then echo '{\"runtimes\":[]}'; exit 0; fi\n"
+                "if [ \"$2\" = \"create_runtime\" ]; then sleep 20; exit 1; fi\n"
+                "echo '{}'\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_mcp, 0o755)
+            s_env = dict(
+                os.environ, KESTREL_HOME=tmp, MCP_ACCT_BIN=fake_mcp, KA_TG_NOTIFY="/bin/true",
+                SNIPE_INTERVAL="1", DISABLE_SYSTEMD_STOP="1", DISABLE_SYSTEMD_RUN="1",
+            )
+            snipe_sh = os.path.join(_REPO_ROOT, "scripts", "snipe.sh")
+            t2_path = os.path.join(tmp, "state", "tasks", "pro-slot-02.json")
+
+            # S4 + M3: a sibling's extra tunnel blocks the standalone snipe.sh allocation,
+            # even when that sibling is a v0.4.2 task without an extra_local_ports key
+            pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(json.dumps({
+                "slot": "pro-slot-01", "account": "primary_pro", "status": "online",
+                "deploy_mode": "deploy", "local_port": 18090, "profile_id": "hooked-l4",
+                "runtime_name": "runtimes/rt-extra-1",
+            }), encoding="utf-8")
+            proc = sp.Popen(["bash", snipe_sh, "--slot", "pro-slot-02"], env=s_env, stdout=sp.PIPE, stderr=sp.PIPE, text=True)
+            try:
+                _out_c, _err_c = proc.communicate(timeout=40)
+            finally:
+                if proc.poll() is None:
+                    proc.send_signal(signal.SIGTERM)
+                    proc.communicate(timeout=15)
+            self.assertEqual(proc.returncode, 2, _out_c + _err_c)
+            self.assertIn("extra_local_ports conflict", _err_c)
+            self.assertNotIn("port pool exhausted", _err_c)
+            self.assertFalse(os.path.isfile(t2_path), "conflicting extras must abort before the task is written")
+
+            # Once the sibling releases the port, snipe.sh allocates and records extra_local_ports
+            pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(json.dumps({
+                "slot": "pro-slot-01", "account": "primary_pro", "status": "stopped",
+                "deploy_mode": "deploy", "local_port": 18090, "extra_local_ports": [18091],
+            }), encoding="utf-8")
+            os.unlink(os.path.join(tmp, "want", "pro-slot-01"))
+            os.unlink(os.path.join(tmp, "bound", "pro-slot-01"))
+            proc2 = sp.Popen(["bash", snipe_sh, "--slot", "pro-slot-02"], env=s_env, stdout=sp.PIPE, stderr=sp.PIPE, text=True)
+            try:
+                for _ in range(120):
+                    if os.path.isfile(t2_path) and os.path.getsize(t2_path) > 0:
+                        break
+                    time.sleep(0.1)
+                self.assertTrue(os.path.isfile(t2_path), "snipe never allocated a deploy port")
+                t2 = json.loads(pathlib.Path(t2_path).read_text(encoding="utf-8"))
+                self.assertEqual(t2["local_port"], 18090)
+                self.assertEqual(t2["extra_local_ports"], [18091])
+            finally:
+                proc2.send_signal(signal.SIGTERM)
+                proc2.communicate(timeout=15)
+
+            # M3 (snipe.sh): the slot's own v0.4.2 legacy task keeps its listening
+            # secondary tunnel exempt while bound, so a redeploy in place does not conflict
+            snipe_src = pathlib.Path(_REPO_ROOT, "scripts", "snipe.sh").read_text(encoding="utf-8")
+            alloc_py = (
+                snipe_src.split("allocate_or_confirm_deploy_port() {", 1)[1]
+                .split("<<'PY'\n", 1)[1]
+                .split("\nPY\n", 1)[0]
+            )
+            fake_bin = os.path.join(tmp, "fakebin")
+            os.makedirs(fake_bin, exist_ok=True)
+            fake_ss = os.path.join(fake_bin, "ss")
+            pathlib.Path(fake_ss).write_text(
+                "#!/bin/bash\n"
+                "echo 'State  Recv-Q Send-Q Local Address:Port Peer Address:Port'\n"
+                "echo 'LISTEN 0 4096 127.0.0.1:18091 0.0.0.0:*'\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_ss, 0o755)
+            pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(json.dumps({
+                "slot": "pro-slot-01", "account": "primary_pro", "status": "stopped",
+                "deploy_mode": "deploy", "local_port": 18090, "profile_id": "hooked-l4",
+            }), encoding="utf-8")
+            pathlib.Path(tmp, "state", "tasks", "pro-slot-02.json").write_text(json.dumps({
+                "slot": "pro-slot-02", "account": "primary_pro", "status": "online",
+                "deploy_mode": "deploy", "local_port": 18090, "profile_id": "hooked-l4",
+            }), encoding="utf-8")
+            pathlib.Path(tmp, "bound", "pro-slot-02").write_text("runtimes/rt-legacy-2\n", encoding="utf-8")
+            r_own = sp.run(
+                [
+                    sys.executable, "-", tmp, "pro-slot-02", "18090", "", "hooked-l4", "primary_pro",
+                    "Pro", "l4", "L4", "VARIANT_GPU", "L4", "SHAPE_STANDARD", "deploy", "",
+                    os.path.join(tmp, "logs", "snipe.log"), "1", "noop_hook.py",
+                ],
+                input=alloc_py, capture_output=True, text=True, timeout=30,
+                env=dict(os.environ, PATH=fake_bin + os.pathsep + os.environ.get("PATH", "")),
+            )
+            self.assertEqual(r_own.returncode, 0, r_own.stderr)
+            self.assertEqual(r_own.stdout.strip(), "18090")
+            t2_legacy = json.loads(pathlib.Path(tmp, "state", "tasks", "pro-slot-02.json").read_text(encoding="utf-8"))
+            self.assertEqual(t2_legacy["extra_local_ports"], [18091])
+
+            # Oracle-R4 A-1: a single-port sibling owns the preferred primary;
+            # the target's own secondary must not become its primary instead.
+            raw["profiles"]["single"] = {"local_port": 18090}
+            pathlib.Path(p_path).write_text(json.dumps(raw), encoding="utf-8")
+            single_task = dict(legacy_task, profile_id="single")
+            pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(json.dumps(single_task), encoding="utf-8")
+            pathlib.Path(tmp, "want", "pro-slot-01").touch()
+            pathlib.Path(tmp, "bound", "pro-slot-01").write_text("runtimes/rt-extra-1\n", encoding="utf-8")
+            pathlib.Path(t2_path).write_text(json.dumps({"status": "sniping", "local_port": 0}), encoding="utf-8")
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmp),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "_get_listening_ports", return_value={18090}),
+            ):
+                with self.subTest(probe="A-1", path="pool"):
+                    launch_port = tg_bot._resolve_launch_port_locked("pro-slot-02", "deploy", prof, None, "", None)
+                    self.assertEqual(launch_port, 18092)
+                    payload = tg_bot._build_sniping_task_payload(
+                        slot="pro-slot-02", prof=prof, acct="primary_pro", tier="Pro", sid="l4",
+                        scfg={}, sup_dep=True, dmode="deploy", port=launch_port, d_script="noop_hook.py",
+                    )
+                    self.assertNotIn(payload["local_port"], payload["extra_local_ports"])
+                for race_id in ("", "race-self-collision"):
+                    with self.subTest(probe="A-1", forced_port=18091, race_id=race_id):
+                        self.assertIsNone(tg_bot._resolve_launch_port_locked(
+                            "pro-slot-02", "deploy", prof, 18091, race_id, None
+                        ))
+
+            # A-2: allocation also excludes extras without a listener; cutover
+            # must reallocate a now-conflicting old primary, or fail without writing.
+            pathlib.Path(tmp, "want", "pro-slot-02").touch()
+            self.assertTrue(hot_swap.is_slot_still_owned(tmp, "pro-slot-02", "runtimes/rt-legacy-2"))
+            plan_collision = SimpleNamespace(
+                ka_dir=tmp, slot="pro-slot-02", runtime="runtimes/rt-legacy-2", target_profile=prof,
+                prev_profile={"local_port": 18091}, prev_local_port=18091,
+                port_pool=[18090, 18091, 18092], log_file=os.path.join(tmp, "logs", "swap.log"),
+            )
+            with self.subTest(probe="A-2", path="allocate"), mock.patch.object(
+                hot_swap, "_get_listening_tcp_ports", return_value=set()
+            ):
+                self.assertEqual(hot_swap._allocate_port_locked(plan_collision), 18092)
+            for pool, expected in (
+                ([18090, 18091, 18092], (0, 18092, "")),
+                ([18090, 18091], (hot_swap.EXIT_VALIDATION, 0, "port_pool_exhausted")),
+            ):
+                with self.subTest(probe="A-2", pool=pool), mock.patch.object(
+                    hot_swap, "_get_listening_tcp_ports", return_value={18091}
+                ):
+                    pathlib.Path(t2_path).write_text(json.dumps(dict(single_task, local_port=18091)), encoding="utf-8")
+                    plan_collision.port_pool = pool
+                    self.assertFalse(hot_swap._target_extra_ports_conflict(plan_collision, {18090}, {18091}))
+                    self.assertEqual(hot_swap._reserve_cutover_slot_and_port(plan_collision), expected)
+                    reserved = json.loads(pathlib.Path(t2_path).read_text(encoding="utf-8"))
+                    self.assertEqual(reserved["local_port"], 18092 if expected[0] == 0 else 18091)
+                    if expected[0] == 0:
+                        self.assertEqual(reserved["extra_local_ports"], [18091])
+
+            # A-3: execute the actual snipe heredoc, including cur_p and pre_port reuse.
+            pathlib.Path(fake_ss).write_text(
+                "#!/bin/bash\necho 'LISTEN 0 4096 127.0.0.1:18090 0.0.0.0:*'\n", encoding="utf-8"
+            )
+            os.unlink(os.path.join(tmp, "bound", "pro-slot-02"))
+            for pre_port, cur_port in ((0, 0), (0, 18091), (18091, 18091)):
+                with self.subTest(probe="A-3", pre_port=pre_port, cur_port=cur_port):
+                    pathlib.Path(t2_path).write_text(json.dumps({
+                        "status": "sniping", "deploy_mode": "deploy", "local_port": pre_port, "profile_id": "hooked-l4",
+                    }), encoding="utf-8")
+                    allocated = sp.run(
+                        [sys.executable, "-", tmp, "pro-slot-02", str(cur_port), "", "hooked-l4", "primary_pro",
+                         "Pro", "l4", "L4", "VARIANT_GPU", "L4", "SHAPE_STANDARD", "deploy", "",
+                         os.path.join(tmp, "logs", "snipe.log"), "1", "noop_hook.py"],
+                        input=alloc_py, capture_output=True, text=True, timeout=30,
+                        env=dict(os.environ, PATH=fake_bin + os.pathsep + os.environ.get("PATH", "")),
+                    )
+                    self.assertEqual(allocated.returncode, 0, allocated.stderr)
+                    self.assertEqual(allocated.stdout.strip(), "18092")
+                    allocated_task = json.loads(pathlib.Path(t2_path).read_text(encoding="utf-8"))
+                    self.assertEqual(allocated_task["local_port"], 18092)
+                    self.assertEqual(allocated_task["extra_local_ports"], [18091])
+
+            # B-1 / B-2: task -> snapshot -> current profile, plus keepalive's
+            # explicit-key compatibility fallback when the shared module is absent.
+            ka_src = pathlib.Path(_REPO_ROOT, "keepalive.sh").read_text(encoding="utf-8")
+            resolve_fn = "resolve_slot_tunnel_target(){" + ka_src.split(
+                "resolve_slot_tunnel_target(){", 1
+            )[1].split("\ntrigger_slot_tunnel_self_heal(){", 1)[0]
+            fallback_cases = (
+                ({"extra_local_ports": [18093], "profile_snapshot": {"extra_local_ports": [18092]}}, 18093),
+                ({"profile_snapshot": {"extra_local_ports": [18092]}}, 18092),
+                ({}, 18091),
+            )
+            for fields, extra in fallback_cases:
+                pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(
+                    json.dumps(dict(legacy_task, **fields)), encoding="utf-8"
+                )
+                with self.subTest(probe="B-1", fields=fields):
+                    resolved = sp.run(
+                        ["bash", "-c", "_slot_swap_active(){ return 1; }\n_clear_stale_swap_markers(){ :; }\n"
+                         + resolve_fn + "\nexec 9>/dev/null\nresolve_slot_tunnel_target\n"],
+                        env=dict(os.environ, KA=tmp, M="pro-slot-01", MCP_PY=sys.executable,
+                                 KA_BIN_DIR=os.path.join(_REPO_ROOT, "bin")),
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    self.assertEqual(resolved.returncode, 0, resolved.stderr)
+                    self.assertEqual(resolved.stdout.strip(), f"18090 hooked-l4 {extra}")
+                with (
+                    self.subTest(probe="B-2", fields=fields),
+                    mock.patch.object(tg_bot, "KA_DIR", tmp),
+                    mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                    mock.patch.object(tg_bot, "_clean_unused_slot_port") as clean_ports,
+                ):
+                    accounts = tg_bot._safe_load_accounts(prof)
+                    tg_bot.cleanup_slot_all_ports("pro-slot-01", prof)
+                    self.assertEqual(clean_ports.call_args_list, [
+                        mock.call("pro-slot-01", 18090, prof, accounts),
+                        mock.call("pro-slot-01", extra, prof, accounts),
+                    ])
+            pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(
+                json.dumps(dict(legacy_task, extra_local_ports=[18093])), encoding="utf-8"
+            )
+            with self.subTest(probe="B-1", path="import-fallback"):
+                resolved = sp.run(
+                    ["bash", "-c", "_slot_swap_active(){ return 1; }\n_clear_stale_swap_markers(){ :; }\n"
+                     + resolve_fn + "\nresolve_slot_tunnel_target\n"],
+                    env=dict(os.environ, KA=tmp, M="pro-slot-01", MCP_PY=sys.executable, KA_BIN_DIR=fake_bin),
+                    capture_output=True, text=True, timeout=30,
+                )
+                self.assertEqual(resolved.returncode, 0, resolved.stderr)
+                self.assertEqual(resolved.stdout.strip(), "18090 hooked-l4 18093")
+
+            # R5: cutover reserve persists target extras, and interrupt restore /
+            # keepalive-only rollback symmetrically clear or restore them.
+            pathlib.Path(tmp, "bound", "pro-slot-02").write_text("runtimes/rt-restore\n", encoding="utf-8")
+            pathlib.Path(tmp, "want", "pro-slot-02").touch()
+            restore_task = {
+                "slot": "pro-slot-02", "account": "primary_pro", "status": "deploying",
+                "deploy_mode": "deploy", "local_port": 18092, "extra_local_ports": [18091],
+                "runtime_name": "runtimes/rt-restore",
+            }
+            pathlib.Path(t2_path).write_text(json.dumps(restore_task), encoding="utf-8")
+            restore_base = dict(
+                ka_dir=tmp, slot="pro-slot-02", runtime="runtimes/rt-restore",
+                target_profile_id="hooked-l4", target_profile=prof,
+                log_file=os.path.join(tmp, "logs", "swap.log"), notify_tg=False,
+            )
+            restore_deploy = SimpleNamespace(
+                **restore_base, prev_deploy_mode="deploy", prev_profile_id="hooked-l4",
+                prev_profile={"extra_local_ports": [18092]}, prev_supports_deploy=True,
+                prev_raw_script="noop_hook.py", prev_local_port=18090, prev_status="online",
+            )
+            with (
+                mock.patch.object(hot_swap, "_cleanup_remote_keepalive_rollback"),
+                mock.patch.object(hot_swap, "_cleanup_host_relay_port"),
+            ):
+                hot_swap._restore_interrupted_cutover(restore_deploy, 0)
+            restored = json.loads(pathlib.Path(t2_path).read_text(encoding="utf-8"))
+            self.assertEqual(restored["extra_local_ports"], [18092])
+
+            pathlib.Path(t2_path).write_text(json.dumps(restore_task), encoding="utf-8")
+            restore_keep = SimpleNamespace(
+                **restore_base, prev_deploy_mode="keepalive_only", prev_profile_id="keepalive-only",
+                prev_profile={"extra_local_ports": [18092]}, prev_supports_deploy=False,
+                prev_raw_script="", prev_local_port=0, prev_status="online",
+            )
+            with (
+                mock.patch.object(hot_swap, "_cleanup_remote_keepalive_rollback"),
+                mock.patch.object(hot_swap, "_cleanup_host_relay_port"),
+            ):
+                hot_swap._restore_interrupted_cutover(restore_keep, 18091)
+            restored_keep = json.loads(pathlib.Path(t2_path).read_text(encoding="utf-8"))
+            self.assertEqual(restored_keep["extra_local_ports"], [])
+
+            pathlib.Path(t2_path).write_text(json.dumps(restore_task), encoding="utf-8")
+            rollback_plan = SimpleNamespace(
+                **restore_base, prev_deploy_mode="keepalive_only", prev_profile_id="keepalive-only",
+                prev_profile={}, prev_script_path="",
+            )
+            with (
+                mock.patch.object(hot_swap, "_cleanup_remote_keepalive_rollback"),
+                mock.patch.object(hot_swap, "_cleanup_host_relay_port"),
+            ):
+                rb_rc = hot_swap._execute_rollback(rollback_plan, 0.0, target_port=18091)
+            self.assertEqual(rb_rc, hot_swap.EXIT_CUTOVER_FAILED)
+            rolled = json.loads(pathlib.Path(t2_path).read_text(encoding="utf-8"))
+            self.assertEqual(rolled["extra_local_ports"], [])
+
+            # R5: snipe.sh is_port_claimed_by_other_slot resolves a v0.4.2 legacy
+            # sibling (no extra_local_ports key) through the shared three-level fallback.
+            claimed_fn = "is_port_claimed_by_other_slot() {" + snipe_src.split(
+                "is_port_claimed_by_other_slot() {", 1
+            )[1].split("\n}\n", 1)[0] + "\n}"
+            legacy_sibling = os.path.join(tmp, "state", "tasks", "pro-slot-03.json")
+            pathlib.Path(legacy_sibling).write_text(json.dumps({
+                "slot": "pro-slot-03", "account": "primary_pro", "status": "online",
+                "deploy_mode": "deploy", "local_port": 18090, "profile_id": "hooked-l4",
+            }), encoding="utf-8")
+            claimed_env = dict(
+                os.environ, KA=tmp, SLOT="pro-slot-02", VENV_PY=sys.executable, RACE_ID="",
+                KESTREL_BIN_DIR=os.path.join(_REPO_ROOT, "bin"),
+            )
+            claimed = sp.run(
+                ["bash", "-c", claimed_fn + "\nis_port_claimed_by_other_slot 18091\n"],
+                env=claimed_env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(claimed.returncode, 0, claimed.stderr)
+            unclaimed = sp.run(
+                ["bash", "-c", claimed_fn + "\nis_port_claimed_by_other_slot 18092\n"],
+                env=claimed_env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(unclaimed.returncode, 1, unclaimed.stderr)
+            fallback_legacy = sp.run(
+                ["bash", "-c", claimed_fn + "\nis_port_claimed_by_other_slot 18091\n"],
+                env=dict(claimed_env, KESTREL_BIN_DIR=fake_bin), capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(fallback_legacy.returncode, 1, fallback_legacy.stderr)
+            pathlib.Path(legacy_sibling).write_text(json.dumps({
+                "slot": "pro-slot-03", "account": "primary_pro", "status": "online",
+                "deploy_mode": "deploy", "local_port": 18090, "profile_id": "hooked-l4",
+                "extra_local_ports": [18091],
+            }), encoding="utf-8")
+            fallback_explicit = sp.run(
+                ["bash", "-c", claimed_fn + "\nis_port_claimed_by_other_slot 18091\n"],
+                env=dict(claimed_env, KESTREL_BIN_DIR=fake_bin), capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(fallback_explicit.returncode, 0, fallback_explicit.stderr)
+
+    def test_hot_swap_hook_phase_timeout_and_longest_prefix_match(self) -> None:
+        import time
+
+        import hot_swap  # noqa: PLC0415
+        import kestrel_common  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for sub in ("state/pro-slot-01", "logs"):
+                os.makedirs(os.path.join(tmp, sub), exist_ok=True)
+            child_pid_f = os.path.join(tmp, "child.pid")
+            hanging_hook = os.path.join(tmp, "hang_hook.py")
+            pathlib.Path(hanging_hook).write_text(
+                "#!/usr/bin/env python3\n"
+                "import subprocess, sys, time\n"
+                "print('KESTREL_SUPPORTS_DEPLOY_PHASES', flush=True)\n"
+                "if '--phase' in sys.argv and sys.argv[sys.argv.index('--phase') + 1] == 'prepull':\n"
+                "    child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+                f"    open({child_pid_f!r}, 'w', encoding='utf-8').write(str(child.pid))\n"
+                "    time.sleep(120)\n"
+                "sys.exit(0)\n",
+                encoding="utf-8",
+            )
+            plan = hot_swap.SwapPlan(
+                ka_dir=tmp, slot="pro-slot-01", runtime="runtimes/rt-hang", account="primary_pro",
+                tier="Pro", acct_cfg={}, spec_id="l4", spec_label="L4",
+                log_file=os.path.join(tmp, "logs", "sniper_pro-slot-01.log"),
+                swap_session_id="swap-pro-slot-01", prev_profile_id="hooked-l4", prev_profile={},
+                prev_deploy_mode="deploy", prev_supports_deploy=True, prev_status="online",
+                prev_raw_script="", prev_script_path="", prev_local_port=18090,
+                target_profile_id="hooked-l4", target_profile={}, target_raw_script="",
+                target_script_path="", compat_profiles={}, port_pool=[18090], notify_tg=False, force=False,
+            )
+            with mock.patch.dict(os.environ, {"KESTREL_HOOK_PHASE_TIMEOUT_SEC": "1"}):
+                t0 = time.time()
+                rc = hot_swap._invoke_hook_phase(plan, hanging_hook, "hooked-l4", {}, "prepull", 18090)
+                self.assertEqual(rc, 124)
+                self.assertLess(time.time() - t0, 30.0)
+            self.assertIn("timed out after", plan.last_hook_stderr)
+            self.assertIn("prepull", plan.last_hook_stderr)
+            child_pid = int(pathlib.Path(child_pid_f).read_text(encoding="utf-8").strip())
+            deadline = time.time() + 5.0
+            while time.time() < deadline and kestrel_common.pid_alive(child_pid):
+                time.sleep(0.05)
+            self.assertFalse(kestrel_common.pid_alive(child_pid), "hook child process group must be terminated")
+
+            with mock.patch.dict(os.environ, {"KESTREL_HOOK_PHASE_TIMEOUT_SEC": ""}):
+                self.assertEqual(hot_swap._resolve_hook_phase_timeout({}, "prepull"), 1800.0)
+                self.assertEqual(hot_swap._resolve_hook_phase_timeout({}, "cutover"), 900.0)
+                self.assertEqual(hot_swap._resolve_hook_phase_timeout({}, "rollback"), 300.0)
+                self.assertEqual(hot_swap._resolve_hook_phase_timeout({"prepull_timeout_sec": 42}, "prepull"), 42.0)
+                self.assertEqual(
+                    hot_swap._resolve_hook_phase_timeout({"llama_server": {"hook_phase_timeout_sec": 7}}, "cutover"), 7.0
+                )
+            with mock.patch.dict(os.environ, {"KESTREL_HOOK_PHASE_TIMEOUT_SEC": "5"}):
+                self.assertEqual(hot_swap._resolve_hook_phase_timeout({"prepull_timeout_sec": 42}, "prepull"), 5.0)
+
+            # P1-7: longest prefix wins over a shorter overlapping one; exact slot still wins
+            accts = {
+                "acct_short": {"tier": "Pro", "slot_prefix": "pro-slot"},
+                "acct_long": {"tier": "Pro", "slot_prefix": "pro-slot-2"},
+            }
+            self.assertEqual(hot_swap._match_slot_prefix_account("pro-slot-2-01", accts), "acct_long")
+            self.assertEqual(hot_swap._match_slot_prefix_account("pro-slot-2-02", accts), "acct_long")
+            self.assertEqual(hot_swap._match_slot_prefix_account("pro-slot-01", accts), "acct_short")
+            accts_exact = dict(accts, acct_short={"tier": "Pro", "slot_prefix": "pro-slot", "slot": "pro-slot-2-01"})
+            self.assertEqual(hot_swap._match_slot_prefix_account("pro-slot-2-01", accts_exact), "acct_short")
+
+    def test_krea2_server_fail_closed_auth_and_constant_time_compare(self) -> None:
+        import importlib.util
+        import types
+
+        srv_path = os.path.join(_REPO_ROOT, "examples", "remote", "krea2_server.py")
+
+        class _StubApp:
+            def __init__(self, *a, **kw) -> None:
+                pass
+
+            def middleware(self, *_a, **_kw):
+                return lambda fn: fn
+
+            def get(self, *_a, **_kw):
+                return lambda fn: fn
+
+            def post(self, *_a, **_kw):
+                return lambda fn: fn
+
+        stub_fastapi = types.ModuleType("fastapi")
+        stub_fastapi.FastAPI = _StubApp
+        stub_fastapi.Request = object
+        stub_responses = types.ModuleType("fastapi.responses")
+        stub_responses.JSONResponse = lambda *a, **kw: (a, kw)
+        stub_pil = types.ModuleType("PIL")
+        stub_pil_image = types.ModuleType("PIL.Image")
+        stub_pil.Image = stub_pil_image
+        stub_pil_image.Image = object
+        stubs = {
+            "fastapi": stub_fastapi,
+            "fastapi.responses": stub_responses,
+            "PIL": stub_pil,
+            "PIL.Image": stub_pil_image,
+        }
+        saved = {k: sys.modules.get(k) for k in stubs}
+        sys.modules.update(stubs)
+        try:
+            spec = importlib.util.spec_from_file_location("krea2_server_v043_test", srv_path)
+            krea2 = importlib.util.module_from_spec(spec)  # type: ignore[arg-type]
+            spec.loader.exec_module(krea2)  # type: ignore[union-attr]
+        finally:
+            for key, prev in saved.items():
+                if prev is None:
+                    sys.modules.pop(key, None)
+                else:
+                    sys.modules[key] = prev
+
+        self.assertIsNone(krea2._auth_rejection("", "/health", "s3cret", False))
+        for path in ("/docs", "/openapi.json", "/mcp", "/generate"):
+            self.assertEqual(krea2._auth_rejection("", path, "s3cret", False), (401, "unauthorized"))
+            self.assertEqual(krea2._auth_rejection("Bearer wrong", path, "s3cret", False), (401, "unauthorized"))
+        self.assertIsNone(krea2._auth_rejection("Bearer s3cret", "/generate", "s3cret", False))
+
+        # empty token: fail closed (503) unless KREA2_ALLOW_NO_AUTH=1 is explicit
+        self.assertEqual(krea2._auth_rejection("", "/generate", "", False), (503, "server auth token not configured"))
+        self.assertIsNone(krea2._auth_rejection("", "/generate", "", True))
+        self.assertIsNone(krea2._auth_rejection("", "/health", "", False))
+        with mock.patch.dict(os.environ, {"KREA2_ALLOW_NO_AUTH": "1"}):
+            self.assertTrue(krea2._allow_unauthenticated())
+        with mock.patch.dict(os.environ, {"KREA2_ALLOW_NO_AUTH": "0"}):
+            self.assertFalse(krea2._allow_unauthenticated())
+
+        # constant-time comparison, never a plain == on the bearer header
+        src = pathlib.Path(srv_path).read_text(encoding="utf-8")
+        self.assertIn("hmac.compare_digest", src)
+        self.assertNotIn('auth != f"Bearer {token}"', src)
+        with mock.patch.object(krea2.hmac, "compare_digest", return_value=False) as m_cd:
+            self.assertEqual(krea2._auth_rejection("Bearer s3cret", "/mcp", "s3cret", False), (401, "unauthorized"))
+            m_cd.assert_called_once()
+
+    def test_create_inflight_pre_field_protects_preexisting_runtimes(self) -> None:
+        import signal
+        import subprocess as sp
+        import time
+
+        import kestrel_common  # noqa: PLC0415
+
+        legacy = kestrel_common.parse_inflight_record("1700000000 primary_pro req-1")
+        self.assertEqual((legacy["account"], legacy["variant"], legacy["gpu"], legacy["pre"]), ("primary_pro", "", "", set()))
+        modern = kestrel_common.parse_inflight_record(
+            "1700000000 primary_pro req-2 VARIANT_GPU L4 pre=runtimes/rt-a,runtimes/rt-b"
+        )
+        self.assertEqual(modern["pre"], {"runtimes/rt-a", "runtimes/rt-b"})
+        self.assertEqual(modern["rt"], "")
+        modern_rt = kestrel_common.parse_inflight_record(
+            "1700000000 primary_pro req-3 VARIANT_GPU L4 pre=- rt=runtimes/rt-new"
+        )
+        self.assertEqual(
+            (modern_rt["has_pre"], modern_rt["pre"], modern_rt["rt"]), (True, set(), "runtimes/rt-new")
+        )
+        legacy_rt = kestrel_common.parse_inflight_record("1700000000 primary_pro req-4")
+        self.assertEqual((legacy_rt["has_pre"], legacy_rt["rt"]), (False, ""))
+        # M2: the tg_bot inflight reaper prefers an exact rt= match over spec matching
+        both_rt = [
+            {"name": "runtimes/rt-orphan", "variant": "VARIANT_GPU", "accelerator": "L4"},
+            {"name": "runtimes/rt-manual-after", "variant": "VARIANT_GPU", "accelerator": "L4"},
+        ]
+        picked_rt = tg_bot._filter_reapable_runtimes(
+            both_rt, set(),
+            kestrel_common.parse_inflight_record(
+                "1700000000 primary_pro req-5 VARIANT_GPU L4 pre=- rt=runtimes/rt-orphan"
+            ),
+        )
+        self.assertEqual([r["name"] for r in picked_rt], ["runtimes/rt-orphan"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01"):
+                os.makedirs(os.path.join(tmp, sub), exist_ok=True)
+            p_path = _write_two_account_fixture(os.path.join(tmp, "profiles.json"))
+            inf_p = os.path.join(tmp, "state", "pro-slot-01", "create-inflight")
+            snap = f"{int(time.time())} primary_pro req-pre VARIANT_GPU L4 pre=runtimes/rt-manual"
+            pathlib.Path(inf_p).write_text(snap + "\n", encoding="utf-8")
+            deletes: list[str] = []
+
+            def fake_cmd(cmd, env=None, timeout=30):
+                if "delete_runtime" in cmd:
+                    deletes.append(json.loads(cmd[3])["name"])
+                return 0, "{}"
+
+            runtimes = [
+                {"name": "runtimes/rt-manual", "variant": "VARIANT_GPU", "accelerator": "L4"},
+                {"name": "runtimes/rt-other-spec", "variant": "VARIANT_GPU", "accelerator": "T4"},
+                {"name": "runtimes/rt-orphan", "variant": "VARIANT_GPU", "accelerator": "L4"},
+            ]
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmp),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "list_account_runtimes", return_value=(True, runtimes, "")),
+                mock.patch.object(tg_bot, "run_cmd", side_effect=fake_cmd),
+            ):
+                _, prof, _ = tg_bot.get_active_profile()
+                outcome = tg_bot._run_inflight_reaper_once("primary_pro", "pro-slot-01", prof, expected_inflight=snap)
+            self.assertEqual(outcome, "done")
+            self.assertEqual(deletes, ["runtimes/rt-orphan"])
+            self.assertFalse(os.path.exists(inf_p))
+
+            # snipe.sh writes the account's pre-existing runtimes into create-inflight
+            hook_py = os.path.join(tmp, "noop_hook.py")
+            pathlib.Path(hook_py).write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(0)\n", encoding="utf-8")
+            os.chmod(hook_py, 0o755)
+            pathlib.Path(tmp, "profiles.json").write_text(json.dumps({
+                "default": "p1", "default_account": "primary_pro", "port_pool": [39190],
+                "accounts": {"primary_pro": {"tier": "Pro", "slot_prefix": "pro-slot", "quota_project": "p1"}},
+                "profiles": {"p1": {
+                    "name": "P1", "gpu": "L4", "local_port": 39190,
+                    "deploy_script": "noop_hook.py", "compatible_specs": ["l4"],
+                }},
+            }), encoding="utf-8")
+            fake_mcp = os.path.join(tmp, "fake_mcp_acct.sh")
+            pathlib.Path(fake_mcp).write_text(
+                "#!/bin/bash\n"
+                "if [ \"$2\" = \"list_runtimes\" ]; then\n"
+                "  echo '{\"runtimes\":[{\"name\":\"runtimes/rt-user-manual\",\"runtimeSpec\":{\"variant\":\"VARIANT_GPU\",\"accelerator\":\"T4\",\"shape\":\"SHAPE_STANDARD\"}}]}'\n"
+                "  exit 0\n"
+                "fi\n"
+                "if [ \"$2\" = \"create_runtime\" ]; then sleep 20; exit 1; fi\n"
+                "echo '{}'\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_mcp, 0o755)
+            snipe_sh = os.path.join(_REPO_ROOT, "scripts", "snipe.sh")
+            s_env = dict(
+                os.environ, KESTREL_HOME=tmp, MCP_ACCT_BIN=fake_mcp, KA_TG_NOTIFY="/bin/true",
+                SNIPE_INTERVAL="1", DISABLE_SYSTEMD_STOP="1", DISABLE_SYSTEMD_RUN="1",
+            )
+            inf_p2 = os.path.join(tmp, "state", "pro-slot-02", "create-inflight")
+            os.makedirs(os.path.join(tmp, "state", "pro-slot-02"), exist_ok=True)
+            proc = sp.Popen(["bash", snipe_sh, "--slot", "pro-slot-02"], env=s_env, stdout=sp.PIPE, stderr=sp.PIPE, text=True)
+            try:
+                for _ in range(80):
+                    if os.path.isfile(inf_p2):
+                        break
+                    time.sleep(0.1)
+                self.assertTrue(os.path.isfile(inf_p2), "snipe never wrote create-inflight")
+                inf_txt = pathlib.Path(inf_p2).read_text(encoding="utf-8").strip()
+            finally:
+                proc.send_signal(signal.SIGTERM)
+                proc.communicate(timeout=15)
+            self.assertIn("pre=runtimes/rt-user-manual", inf_txt)
+            self.assertEqual(kestrel_common.parse_inflight_record(inf_txt)["pre"], {"runtimes/rt-user-manual"})
+
+            # M2: snipe.sh appends the exact created runtime as `rt=` atomically and idempotently
+            snipe_src = pathlib.Path(_REPO_ROOT, "scripts", "snipe.sh").read_text(encoding="utf-8")
+            append_fn = (
+                "append_inflight_field() {"
+                + snipe_src.split("append_inflight_field() {", 1)[1].split("\n}\n", 1)[0]
+                + "\n}\n"
+            )
+            inf_helper = os.path.join(tmp, "state", "pro-slot-02", "create-inflight")
+            os.makedirs(os.path.dirname(inf_helper), exist_ok=True)
+            base_rec = "1800000000 primary_pro req-rt VARIANT_GPU L4 pre=runtimes/rt-user-manual"
+            pathlib.Path(inf_helper).write_text(base_rec + "\n", encoding="utf-8")
+            for _ in range(2):
+                rh = sp.run(
+                    [
+                        "bash", "-c",
+                        f"INFLIGHT_FILE={inf_helper!r}; INFLIGHT_TMP=''\n" + append_fn
+                        + "append_inflight_field rt runtimes/rt-created\n",
+                    ],
+                    capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(rh.returncode, 0, rh.stderr)
+            self.assertEqual(
+                pathlib.Path(inf_helper).read_text(encoding="utf-8").strip(),
+                base_rec + " rt=runtimes/rt-created",
+            )
+            self.assertEqual(
+                kestrel_common.parse_inflight_record(pathlib.Path(inf_helper).read_text(encoding="utf-8"))["rt"],
+                "runtimes/rt-created",
+            )
+
+    def test_peer_late_reaper_and_keepalive_reconciler_orphan_handling(self) -> None:
+        import subprocess as sp
+        import time
+
+        import kestrel_common  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/ultra-slot-02"):
+                os.makedirs(os.path.join(tmp, sub), exist_ok=True)
+            _write_two_account_fixture(os.path.join(tmp, "profiles.json"))
+
+            # 1) snipe.sh peer late reaper honours pre= and skips spec-mismatched runtimes
+            snipe_src = pathlib.Path(_REPO_ROOT, "scripts", "snipe.sh").read_text(encoding="utf-8")
+            reaper_fn = (
+                "spawn_peer_late_reaper() {"
+                + snipe_src.split("spawn_peer_late_reaper() {", 1)[1].split("\nPREV_TASK_STATUS=", 1)[0]
+            )
+            pathlib.Path(tmp, "state", "ultra-slot-02", "account").write_text("secondary_ultra\n", encoding="utf-8")
+            exp_inf = f"{int(time.time())} secondary_ultra req-peer VARIANT_GPU L4 pre=runtimes/rt-manual"
+            inf_p = os.path.join(tmp, "state", "ultra-slot-02", "create-inflight")
+            pathlib.Path(inf_p).write_text(exp_inf + "\n", encoding="utf-8")
+            del_log = os.path.join(tmp, "peer_del.log")
+            fake_mcp = os.path.join(tmp, "fake_mcp_acct.sh")
+            pathlib.Path(fake_mcp).write_text(
+                "#!/bin/bash\n"
+                "if [ \"$2\" = \"list_runtimes\" ]; then\n"
+                "  echo '{\"runtimes\":["
+                "{\"name\":\"runtimes/rt-manual\",\"runtimeSpec\":{\"variant\":\"VARIANT_GPU\",\"accelerator\":\"L4\"}},"
+                "{\"name\":\"runtimes/rt-other-spec\",\"runtimeSpec\":{\"variant\":\"VARIANT_GPU\",\"accelerator\":\"T4\"}},"
+                "{\"name\":\"runtimes/rt-orphan\",\"runtimeSpec\":{\"variant\":\"VARIANT_GPU\",\"accelerator\":\"L4\"}}]}'\n"
+                "  exit 0\n"
+                "fi\n"
+                "if [ \"$2\" = \"delete_runtime\" ]; then\n"
+                f"  printf '%s\\n' \"$3\" >> {del_log!r}\n"
+                "  echo '{}'\n"
+                "  exit 0\n"
+                "fi\n"
+                "echo '{}'\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_mcp, 0o755)
+            reaper_cmd = (
+                f"KA={tmp!r}; VENV_PY={sys.executable!r}; MCP_ACCT={fake_mcp!r}; "
+                "RACE_REAPER_DELAYS='0'; SYSTEMD_SCOPE=system; DISABLE_SYSTEMD_STOP=1; "
+                "DISABLE_SYSTEMD_RUN=1; SNIPE_RUN_REAPER_SYNC=1; KESTREL_RESOLVED_SYSTEMD_SCOPE=system\n"
+                + reaper_fn
+                + f"\nspawn_peer_late_reaper ultra-slot-02 \"{exp_inf}\"\n"
+            )
+            r = sp.run(["bash", "-c", reaper_cmd], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr or r.stdout)
+            deleted = [
+                json.loads(ln)["name"]
+                for ln in pathlib.Path(del_log).read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            self.assertEqual(deleted, ["runtimes/rt-orphan"])
+            self.assertFalse(os.path.exists(inf_p))
+
+            # M2: an exact rt= credential beats spec matching in the peer reaper too
+            exp_inf_rt = (
+                f"{int(time.time())} secondary_ultra req-peer-rt VARIANT_GPU L4 pre=- rt=runtimes/rt-other-spec"
+            )
+            pathlib.Path(inf_p).write_text(exp_inf_rt + "\n", encoding="utf-8")
+            pathlib.Path(del_log).write_text("", encoding="utf-8")
+            reaper_cmd_rt = (
+                f"KA={tmp!r}; VENV_PY={sys.executable!r}; MCP_ACCT={fake_mcp!r}; "
+                "RACE_REAPER_DELAYS='0'; SYSTEMD_SCOPE=system; DISABLE_SYSTEMD_STOP=1; "
+                "DISABLE_SYSTEMD_RUN=1; SNIPE_RUN_REAPER_SYNC=1; KESTREL_RESOLVED_SYSTEMD_SCOPE=system\n"
+                + reaper_fn
+                + f"\nspawn_peer_late_reaper ultra-slot-02 \"{exp_inf_rt}\"\n"
+            )
+            r_rt = sp.run(["bash", "-c", reaper_cmd_rt], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r_rt.returncode, 0, r_rt.stderr or r_rt.stdout)
+            deleted_rt = [
+                json.loads(ln)["name"]
+                for ln in pathlib.Path(del_log).read_text(encoding="utf-8").splitlines()
+                if ln.strip()
+            ]
+            self.assertEqual(deleted_rt, ["runtimes/rt-other-spec"])
+            self.assertFalse(os.path.exists(inf_p))
+
+            # 2) reconciler: reap crash-leftover orphan named by rt=, honour pre=, mark sniping task stopped
+            os.makedirs(os.path.join(tmp, "state", "pro-slot-01"), exist_ok=True)
+            now = 1_800_000_000.0
+            pathlib.Path(tmp, "state", "pro-slot-01", "create-inflight").write_text(
+                f"{int(now) - 900} primary_pro req-crash VARIANT_GPU L4 pre=runtimes/rt-manual rt=runtimes/rt-orphan\n",
+                encoding="utf-8",
+            )
+            pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(json.dumps({
+                "slot": "pro-slot-01", "account": "primary_pro", "status": "sniping", "updated_at": now - 900,
+            }), encoding="utf-8")
+            listed = {
+                "primary_pro": [
+                    {"name": "runtimes/rt-manual", "variant": "VARIANT_GPU", "accelerator": "L4"},
+                    {"name": "runtimes/rt-orphan", "variant": "VARIANT_GPU", "accelerator": "L4"},
+                ],
+                "secondary_ultra": [
+                    {"name": "runtimes/rt-unmanaged", "variant": "VARIANT_GPU", "accelerator": "L4"},
+                ],
+            }
+            deleted2: list[tuple[str, str]] = []
+
+            def list_fn(acct: str):
+                return listed.get(acct, [])
+
+            def del_fn(acct: str, name: str) -> bool:
+                deleted2.append((acct, name))
+                return True
+
+            msgs = kestrel_common.reconcile_slot_state(
+                tmp, list_fn, del_fn, accounts=["secondary_ultra"], now=now, auto_reap=True
+            )
+            self.assertEqual(deleted2, [("primary_pro", "runtimes/rt-orphan")])
+            self.assertFalse(os.path.exists(os.path.join(tmp, "state", "pro-slot-01", "create-inflight")))
+            task_after = json.loads(pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+            self.assertEqual(task_after["status"], "stopped")
+            notifies = [m[1] for m in msgs if m[0] == "NOTIFY"]
+            self.assertTrue(any("自动回收" in n for n in notifies), msgs)
+            self.assertTrue(any("未纳管" in n for n in notifies), msgs)
+            orphan_p = os.path.join(tmp, "state", "orphans", "secondary_ultra.json")
+            self.assertEqual(json.loads(pathlib.Path(orphan_p).read_text(encoding="utf-8"))["instances"], ["runtimes/rt-unmanaged"])
+
+            # duplicate alert inside the window is suppressed; a changed set alerts again
+            msgs2 = kestrel_common.reconcile_slot_state(tmp, list_fn, del_fn, accounts=["secondary_ultra"], now=now + 60)
+            self.assertFalse(any(m[0] == "NOTIFY" for m in msgs2), msgs2)
+            msgs3 = kestrel_common.reconcile_slot_state(tmp, list_fn, del_fn, accounts=["secondary_ultra"], now=now + 3601)
+            self.assertTrue(any(m[0] == "NOTIFY" for m in msgs3), msgs3)
+            listed["secondary_ultra"] = []
+            msgs4 = kestrel_common.reconcile_slot_state(tmp, list_fn, del_fn, accounts=["secondary_ultra"], now=now + 3700)
+            self.assertFalse(any(m[0] == "NOTIFY" for m in msgs4), msgs4)
+            self.assertFalse(os.path.exists(orphan_p))
+
+            # 3) keepalive --once drives the reconciler CLI and forwards the alert
+            notify_log = os.path.join(tmp, "ka_notify.log")
+            fake_notify = os.path.join(tmp, "ka_notify.sh")
+            pathlib.Path(fake_notify).write_text(f"#!/bin/bash\nprintf '%s\\n' \"$*\" >> {notify_log!r}\n", encoding="utf-8")
+            os.chmod(fake_notify, 0o755)
+            listed["secondary_ultra"] = [
+                {"name": "runtimes/rt-unmanaged", "variant": "VARIANT_GPU", "accelerator": "L4"}
+            ]
+            fake_acct_bin = os.path.join(tmp, "fake_mcp_acct_bin.sh")
+            pathlib.Path(fake_acct_bin).write_text(
+                "#!/bin/bash\n"
+                "if [ \"$2\" = \"list_runtimes\" ]; then\n"
+                "  if [ \"$1\" = \"secondary_ultra\" ]; then\n"
+                "    echo '{\"runtimes\":[{\"name\":\"runtimes/rt-unmanaged\",\"runtimeSpec\":{\"variant\":\"VARIANT_GPU\",\"accelerator\":\"L4\"}}]}'\n"
+                "  else\n"
+                "    echo '{\"runtimes\":[]}'\n"
+                "  fi\n"
+                "  exit 0\n"
+                "fi\n"
+                "echo '{}'\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_acct_bin, 0o755)
+            fake_colab = os.path.join(tmp, "fake_colab.sh")
+            pathlib.Path(fake_colab).write_text(
+                "#!/bin/bash\n"
+                "printf 'Subscription tier: Free\\nCurrent balance: 0.00 compute units\\nUsage rate: 0.00/hr\\nActive assignments: 0\\n'\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_colab, 0o755)
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("TG_", "KESTREL_IDLE_", "KESTREL_ORPHAN_"))}
+            env.update({
+                "KESTREL_HOME": tmp,
+                "KA_DIR": tmp,
+                "MCP_PY": sys.executable,
+                "KESTREL_MCP_ACCT_BIN": fake_acct_bin,
+                "KESTREL_COLAB_BIN": fake_colab,
+                "KA_TG_NOTIFY": fake_notify,
+                "KESTREL_IDLE_WARN_SEC": "0",
+                "KESTREL_RECONCILE_INTERVAL_SEC": "300",
+            })
+            rk = sp.run(["bash", os.path.join(_REPO_ROOT, "keepalive.sh"), "--once"],
+                        env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(rk.returncode, 0, rk.stderr or rk.stdout)
+            self.assertIn("未纳管", pathlib.Path(notify_log).read_text(encoding="utf-8"))
+    def test_reconcile_default_mode_alerts_instead_of_reaping_manual_instances(self) -> None:
+        import kestrel_common  # noqa: PLC0415
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01"):
+                os.makedirs(os.path.join(tmp, sub), exist_ok=True)
+            _write_two_account_fixture(os.path.join(tmp, "profiles.json"))
+            now = 1_800_000_000.0
+            inf_p = os.path.join(tmp, "state", "pro-slot-01", "create-inflight")
+            # crash leftover: modern record, nothing pre-existing at crash time
+            pathlib.Path(inf_p).write_text(
+                f"{int(now) - 900} primary_pro req-crash VARIANT_GPU L4 pre=-\n", encoding="utf-8"
+            )
+            pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(json.dumps({
+                "slot": "pro-slot-01", "account": "primary_pro", "status": "sniping", "updated_at": now - 900,
+            }), encoding="utf-8")
+            # the user opens a same-spec Colab by hand after the crash; list_runtimes cannot
+            # tell it apart from the crash orphan, so the default pass must not delete anything
+            runtimes = [{"name": "runtimes/rt-user-manual", "variant": "VARIANT_GPU", "accelerator": "L4"}]
+            deletes: list[tuple[str, str]] = []
+
+            def del_fn(acct: str, name: str) -> bool:
+                deletes.append((acct, name))
+                return True
+
+            with mock.patch.dict(os.environ, {"KESTREL_RECONCILE_AUTO_REAP": ""}, clear=False):
+                msgs = kestrel_common.reconcile_slot_state(
+                    tmp, lambda acct: runtimes, del_fn, accounts=["primary_pro"], now=now
+                )
+            self.assertEqual(deletes, [], "default mode must never delete a cloud runtime")
+            self.assertFalse(os.path.exists(inf_p), "the stale local marker must be cleared")
+            task_after = json.loads(pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+            self.assertEqual(task_after["status"], "stopped")
+            notifies = [m[1] for m in msgs if m[0] == "NOTIFY"]
+            self.assertTrue(any("未纳管" in n for n in notifies), msgs)
+            self.assertFalse(any("自动回收" in n for n in notifies), msgs)
+            orphan_p = os.path.join(tmp, "state", "orphans", "primary_pro.json")
+            self.assertEqual(
+                json.loads(pathlib.Path(orphan_p).read_text(encoding="utf-8"))["instances"],
+                ["runtimes/rt-user-manual"],
+            )
+            # only an explicit "1" turns cloud auto-reap on
+            self.assertTrue(kestrel_common.reconcile_auto_reap_enabled("1"))
+            self.assertFalse(kestrel_common.reconcile_auto_reap_enabled("true"))
+            self.assertFalse(kestrel_common.reconcile_auto_reap_enabled(""))
+
+    def test_reconcile_auto_reap_gates_sibling_legacy_ambiguity_and_delete_failure(self) -> None:
+        import kestrel_common  # noqa: PLC0415
+
+        now = 1_800_000_000.0
+
+        def _seed(tmp: str, inflight_txt: str, task_updated_at: float | None = None) -> None:
+            for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01"):
+                os.makedirs(os.path.join(tmp, sub), exist_ok=True)
+            pathlib.Path(tmp, "state", "pro-slot-01", "create-inflight").write_text(inflight_txt, encoding="utf-8")
+            pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(json.dumps({
+                "slot": "pro-slot-01", "account": "primary_pro", "status": "sniping",
+                "updated_at": now - 900 if task_updated_at is None else task_updated_at,
+            }), encoding="utf-8")
+
+        def _one_l4() -> list[dict]:
+            return [{"name": "runtimes/rt-orphan", "variant": "VARIANT_GPU", "accelerator": "L4"}]
+
+        # (a) R1: a sibling slot of the same account is mid-create -> whole account defers
+        with tempfile.TemporaryDirectory() as tmp:
+            _seed(tmp, f"{int(now) - 900} primary_pro req-crash VARIANT_GPU L4 pre=-\n")
+            os.makedirs(os.path.join(tmp, "state", "pro-slot-02"), exist_ok=True)
+            pathlib.Path(tmp, "state", "pro-slot-02", "create-inflight").write_text(
+                f"{int(now) - 60} primary_pro req-sib VARIANT_GPU L4 pre=-\n", encoding="utf-8"
+            )
+            deletes: list[tuple[str, str]] = []
+            msgs = kestrel_common.reconcile_slot_state(
+                tmp, lambda acct: _one_l4(), lambda a, n: deletes.append((a, n)) or True,
+                accounts=["primary_pro"], now=now, auto_reap=True,
+            )
+            self.assertEqual(deletes, [], "a fresh sibling create must defer the whole account")
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "state", "pro-slot-01", "create-inflight")))
+            self.assertTrue(any("deferring" in m[1] for m in msgs if m[0] == "LOG"), msgs)
+
+        # (b) R3: a legacy 5-field record without pre= is never auto-reaped
+        with tempfile.TemporaryDirectory() as tmp:
+            _seed(tmp, f"{int(now) - 900} primary_pro req-legacy VARIANT_GPU L4\n")
+            deletes = []
+            msgs = kestrel_common.reconcile_slot_state(
+                tmp, lambda acct: _one_l4(), lambda a, n: deletes.append((a, n)) or True,
+                accounts=["primary_pro"], now=now, auto_reap=True,
+            )
+            self.assertEqual(deletes, [])
+            self.assertFalse(os.path.isfile(os.path.join(tmp, "state", "pro-slot-01", "create-inflight")))
+            self.assertTrue(any("未纳管" in m[1] for m in msgs if m[0] == "NOTIFY"), msgs)
+
+        # (c) M2: no rt= credential (crash before create_runtime returned) -> never guess
+        # by spec; the same-spec instance the user opened afterwards stays untouched
+        with tempfile.TemporaryDirectory() as tmp:
+            _seed(tmp, f"{int(now) - 900} primary_pro req-crash VARIANT_GPU L4 pre=-\n")
+            deletes = []
+            manual = [{"name": "runtimes/rt-manual-after", "variant": "VARIANT_GPU", "accelerator": "L4"}]
+            msgs = kestrel_common.reconcile_slot_state(
+                tmp, lambda acct: manual, lambda a, n: deletes.append((a, n)) or True,
+                accounts=["primary_pro"], now=now, auto_reap=True,
+            )
+            self.assertEqual(deletes, [], "a marker without rt= must never delete by spec guess")
+            self.assertFalse(os.path.isfile(os.path.join(tmp, "state", "pro-slot-01", "create-inflight")))
+            task_after = json.loads(pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+            self.assertEqual(task_after["status"], "stopped")
+            self.assertTrue(any("no rt=" in m[1] for m in msgs if m[0] == "LOG"), msgs)
+            self.assertTrue(any("未纳管" in m[1] for m in msgs if m[0] == "NOTIFY"), msgs)
+            self.assertFalse(any("自动回收" in m[1] for m in msgs if m[0] == "NOTIFY"), msgs)
+
+        # (d) M2: an exact rt= credential deletes only that runtime, leaving a
+        # same-spec instance opened by hand completely untouched
+        with tempfile.TemporaryDirectory() as tmp:
+            _seed(tmp, f"{int(now) - 900} primary_pro req-crash VARIANT_GPU L4 pre=- rt=runtimes/rt-orphan\n")
+            deletes = []
+            both = [
+                {"name": "runtimes/rt-orphan", "variant": "VARIANT_GPU", "accelerator": "L4"},
+                {"name": "runtimes/rt-manual-after", "variant": "VARIANT_GPU", "accelerator": "L4"},
+            ]
+            msgs = kestrel_common.reconcile_slot_state(
+                tmp, lambda acct: both, lambda a, n: deletes.append((a, n)) or True,
+                accounts=["primary_pro"], now=now, auto_reap=True,
+            )
+            self.assertEqual(deletes, [("primary_pro", "runtimes/rt-orphan")])
+            self.assertFalse(os.path.isfile(os.path.join(tmp, "state", "pro-slot-01", "create-inflight")))
+            self.assertTrue(any("自动回收" in m[1] for m in msgs if m[0] == "NOTIFY"), msgs)
+            self.assertTrue(any("未纳管" in m[1] for m in msgs if m[0] == "NOTIFY"), msgs)
+            orphan_p = os.path.join(tmp, "state", "orphans", "primary_pro.json")
+            self.assertEqual(
+                json.loads(pathlib.Path(orphan_p).read_text(encoding="utf-8"))["instances"],
+                ["runtimes/rt-manual-after"],
+            )
+
+        # (e) a failed delete keeps the marker for the next pass
+        with tempfile.TemporaryDirectory() as tmp:
+            _seed(tmp, f"{int(now) - 900} primary_pro req-crash VARIANT_GPU L4 pre=- rt=runtimes/rt-orphan\n")
+            msgs = kestrel_common.reconcile_slot_state(
+                tmp, lambda acct: _one_l4(), lambda a, n: False,
+                accounts=["primary_pro"], now=now, auto_reap=True,
+            )
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "state", "pro-slot-01", "create-inflight")))
+            self.assertTrue(any("auto-reap failed" in m[1] for m in msgs if m[0] == "LOG"), msgs)
+            self.assertFalse(any(m[0] == "NOTIFY" for m in msgs), msgs)
+
+        # (f) S-1 CAS: a fresh snipe round rewrites the marker while this pass is
+        # running -> the new marker and its new task must both survive
+        with tempfile.TemporaryDirectory() as tmp:
+            _seed(tmp, f"{int(now) - 900} primary_pro req-crash VARIANT_GPU L4 pre=- rt=runtimes/rt-orphan\n")
+            inf_p = os.path.join(tmp, "state", "pro-slot-01", "create-inflight")
+            new_snap = f"{int(now)} primary_pro req-new VARIANT_GPU L4 pre=- rt=runtimes/rt-new"
+
+            def _del_and_rewrite(acct: str, name: str) -> bool:
+                pathlib.Path(inf_p).write_text(new_snap + "\n", encoding="utf-8")
+                return True
+
+            msgs = kestrel_common.reconcile_slot_state(
+                tmp, lambda acct: _one_l4(), _del_and_rewrite,
+                accounts=["primary_pro"], now=now, auto_reap=True,
+            )
+            self.assertEqual(pathlib.Path(inf_p).read_text(encoding="utf-8").strip(), new_snap)
+            task_after = json.loads(pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+            self.assertEqual(task_after["status"], "sniping", "a rewritten round must keep its task")
+            self.assertTrue(any("changed during reconcile" in m[1] for m in msgs if m[0] == "LOG"), msgs)
+
+        # (g) S-1 CAS: a task refreshed after the scan start is not stopped
+        with tempfile.TemporaryDirectory() as tmp:
+            _seed(
+                tmp,
+                f"{int(now) - 900} primary_pro req-crash VARIANT_GPU L4 pre=- rt=runtimes/rt-orphan\n",
+                task_updated_at=now + 10,
+            )
+            kestrel_common.reconcile_slot_state(
+                tmp, lambda acct: _one_l4(), lambda a, n: True,
+                accounts=["primary_pro"], now=now, auto_reap=True,
+            )
+            task_after = json.loads(pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").read_text(encoding="utf-8"))
+            self.assertEqual(task_after["status"], "sniping", "a refreshed task must not be stopped")
+
+    def test_systemd_unit_busy_user_scope_and_stale_deploy_health_self_heal(self) -> None:
+        import http.server  # noqa: PLC0415
+        import threading  # noqa: PLC0415
+        import time as time_mod  # noqa: PLC0415
+
+        import kestrel_common  # noqa: PLC0415
+
+        # S2: a `--user` unit is visible when the scope is user, and when it is auto
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = os.path.join(tmp, "bin")
+            os.makedirs(fake_bin, exist_ok=True)
+            fake_sys = os.path.join(fake_bin, "systemctl")
+            pathlib.Path(fake_sys).write_text(
+                "#!/bin/bash\n"
+                "if [ \"$1\" = \"--user\" ]; then echo active; exit 0; fi\n"
+                "echo inactive\n"
+                "exit 3\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_sys, 0o755)
+            unit = "kestrel-sniper@pro-slot-01.service"
+            base_env = {
+                k: v for k, v in os.environ.items()
+                if k not in ("KESTREL_SYSTEMD_SCOPE", "KESTREL_RESOLVED_SYSTEMD_SCOPE")
+            }
+            base_env["PATH"] = fake_bin + os.pathsep + base_env.get("PATH", "")
+            with mock.patch.dict(os.environ, base_env, clear=True):
+                self.assertTrue(kestrel_common.systemd_unit_busy(unit), "auto scope must probe --user too")
+            with mock.patch.dict(os.environ, dict(base_env, KESTREL_SYSTEMD_SCOPE="user"), clear=True):
+                self.assertTrue(kestrel_common.systemd_unit_busy(unit))
+            with mock.patch.dict(os.environ, dict(base_env, KESTREL_RESOLVED_SYSTEMD_SCOPE="system"), clear=True):
+                self.assertFalse(kestrel_common.systemd_unit_busy(unit))
+            with mock.patch.dict(
+                os.environ,
+                dict(base_env, KESTREL_SYSTEMD_SCOPE="user", KESTREL_RESOLVED_SYSTEMD_SCOPE="system"),
+                clear=True,
+            ):
+                self.assertFalse(kestrel_common.systemd_unit_busy(unit), "RESOLVED scope must win")
+
+        # S1 / M1: a stale `deploying` task is online only when the primary and every
+        # extra port answer HTTP 200 with `loaded: true` (a 503 or `{"loaded": false}`
+        # means the tunnel is still loading and must never advance to online).
+        resp_state = [
+            {"code": 200, "body": b"ok"},
+            {"code": 200, "body": b"ok"},
+        ]
+
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                cfg = resp_state[int(self.server.port_idx)]
+                body = cfg["body"]
+                self.send_response(int(cfg["code"]))
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args) -> None:
+                return
+
+        servers: list = []
+        threads: list = []
+        try:
+            for idx in range(2):
+                srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+                srv.port_idx = idx  # type: ignore[attr-defined]
+                servers.append(srv)
+                th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+                threads.append(th)
+                th.start()
+            port = int(servers[0].server_address[1])
+            extra_port = int(servers[1].server_address[1])
+            with tempfile.TemporaryDirectory() as tmp:
+                for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/pro-slot-01"):
+                    os.makedirs(os.path.join(tmp, sub), exist_ok=True)
+                _write_two_account_fixture(os.path.join(tmp, "profiles.json"))
+                raw = json.loads(pathlib.Path(tmp, "profiles.json").read_text(encoding="utf-8"))
+                raw["profiles"]["dual"] = dict(
+                    raw["profiles"]["hooked-l4"], id="dual", extra_local_ports=[extra_port]
+                )
+                pathlib.Path(tmp, "profiles.json").write_text(json.dumps(raw), encoding="utf-8")
+                pathlib.Path(tmp, "want", "pro-slot-01").write_text("", encoding="utf-8")
+                pathlib.Path(tmp, "bound", "pro-slot-01").write_text("runtimes/rt-ok\n", encoding="utf-8")
+                t_path = os.path.join(tmp, "state", "tasks", "pro-slot-01.json")
+                base_task = {
+                    "slot": "pro-slot-01", "account": "primary_pro", "status": "deploying",
+                    "deploy_mode": "deploy", "local_port": port, "extra_local_ports": [extra_port],
+                    "profile_id": "hooked-l4", "runtime_name": "runtimes/rt-ok",
+                    "updated_at": time_mod.time() - 4000,
+                }
+
+                def _seed_stale() -> None:
+                    pathlib.Path(t_path).write_text(
+                        json.dumps(dict(base_task, updated_at=time_mod.time() - 4000)), encoding="utf-8"
+                    )
+
+                cases = [
+                    ((200, b"ok"), (200, b"ok"), "online", ""),
+                    ((200, b'{"loaded": true}'), (200, b'{"loaded": true}'), "online", ""),
+                    ((200, b'{"loaded": false}'), (200, b'{"loaded": true}'), "deploy_failed", "stale_deploy_timeout"),
+                    ((200, b'{"loaded": true}'), (503, b'{"loaded": false}'), "deploy_failed", "stale_deploy_timeout"),
+                    ((200, b'{"loaded": true}'), (200, b'{"loaded": false}'), "deploy_failed", "stale_deploy_timeout"),
+                ]
+                for (p_code, p_body), (e_code, e_body), want_st, want_err in cases:
+                    resp_state[0].update(code=p_code, body=p_body)
+                    resp_state[1].update(code=e_code, body=e_body)
+                    _seed_stale()
+                    ev = kestrel_common.evaluate_stale_slot_task(tmp, "pro-slot-01")
+                    self.assertEqual(
+                        (ev["kind"], ev["new_status"]), ("stale", want_st),
+                        f"primary={p_code}/{p_body!r} extra={e_code}/{e_body!r}",
+                    )
+                    kestrel_common.advance_stale_slot_task(tmp, "pro-slot-01")
+                    healed = json.loads(pathlib.Path(t_path).read_text(encoding="utf-8"))
+                    self.assertEqual((healed["status"], healed["last_error"]), (want_st, want_err))
+
+                # Oracle-R3 Finding 1: a v0.4.2 legacy dual-mode task carries neither
+                # `extra_local_ports` nor `profile_snapshot` — its secondary tunnel is
+                # resolved through `profiles.json[profile_id]`, so a still-loading
+                # secondary port (200 {"loaded": false}) must stay deploy_failed while
+                # a fully ready pair still advances to online.
+                legacy_task = {
+                    "slot": "pro-slot-01", "account": "primary_pro", "status": "deploying",
+                    "deploy_mode": "deploy", "local_port": port, "profile_id": "dual",
+                    "runtime_name": "runtimes/rt-ok", "updated_at": time_mod.time() - 4000,
+                }
+                resp_state[0].update(code=200, body=b'{"loaded": true}')
+                resp_state[1].update(code=200, body=b'{"loaded": false}')
+                pathlib.Path(t_path).write_text(json.dumps(legacy_task), encoding="utf-8")
+                ev_legacy = kestrel_common.evaluate_stale_slot_task(tmp, "pro-slot-01")
+                self.assertEqual(
+                    (ev_legacy["kind"], ev_legacy["new_status"]), ("stale", "deploy_failed"), ev_legacy
+                )
+                resp_state[1].update(code=200, body=b'{"loaded": true}')
+                ev_legacy_ok = kestrel_common.evaluate_stale_slot_task(tmp, "pro-slot-01")
+                self.assertEqual(
+                    (ev_legacy_ok["kind"], ev_legacy_ok["new_status"]), ("stale", "online"), ev_legacy_ok
+                )
+
+                # Oracle-R3 Observation 1: a sniper killed after writing bound/<slot>
+                # but before advancing the task to `deploying` leaves a stale `sniping`
+                # task — a fully ready local service advances to online, an unready
+                # one still stays deploy_failed.
+                pathlib.Path(t_path).write_text(
+                    json.dumps(dict(legacy_task, status="sniping")), encoding="utf-8"
+                )
+                ev_sniping_ok = kestrel_common.evaluate_stale_slot_task(tmp, "pro-slot-01")
+                self.assertEqual(
+                    (ev_sniping_ok["kind"], ev_sniping_ok["new_status"]), ("stale", "online"), ev_sniping_ok
+                )
+                resp_state[1].update(code=200, body=b'{"loaded": false}')
+                ev_sniping_bad = kestrel_common.evaluate_stale_slot_task(tmp, "pro-slot-01")
+                self.assertEqual(
+                    (ev_sniping_bad["kind"], ev_sniping_bad["new_status"]),
+                    ("stale", "deploy_failed"),
+                    ev_sniping_bad,
+                )
+
+                # Oracle-R4 A-4: a healthy primary cannot hide a conflicting extra.
+                with self.subTest(probe="A-4"):
+                    collision_task = dict(base_task, extra_local_ports=[port])
+                    self.assertFalse(kestrel_common._stale_deploy_locally_healthy(tmp, collision_task))
+                    pathlib.Path(t_path).write_text(json.dumps(collision_task), encoding="utf-8")
+                    collision_verdict = kestrel_common.evaluate_stale_slot_task(tmp, "pro-slot-01")
+                    self.assertEqual(collision_verdict["new_status"], "deploy_failed")
+
+                # negative control: once nothing listens locally it is a real deploy failure
+                for srv in servers:
+                    srv.shutdown()
+                    srv.server_close()
+                for th in threads:
+                    th.join(timeout=5)
+                _seed_stale()
+                ev2 = kestrel_common.evaluate_stale_slot_task(tmp, "pro-slot-01")
+                self.assertEqual((ev2["kind"], ev2["new_status"]), ("stale", "deploy_failed"), ev2)
+                kestrel_common.advance_stale_slot_task(tmp, "pro-slot-01")
+                healed2 = json.loads(pathlib.Path(t_path).read_text(encoding="utf-8"))
+                self.assertEqual((healed2["status"], healed2["last_error"]), ("deploy_failed", "stale_deploy_timeout"))
+        finally:
+            for srv in servers:
+                try:
+                    srv.shutdown()
+                    srv.server_close()
+                except Exception:
+                    pass
+            for th in threads:
+                th.join(timeout=5)
+
+    def test_keepalive_reconcile_timeout_and_stale_eval_fail_safe(self) -> None:
+        import subprocess as sp  # noqa: PLC0415
+        import time as time_mod  # noqa: PLC0415
+
+        ka_src = pathlib.Path(_REPO_ROOT, "keepalive.sh").read_text(encoding="utf-8")
+        rec_fn = (
+            "reconcile_slot_orphans(){"
+            + ka_src.split("reconcile_slot_orphans(){", 1)[1].split("\ndispatch_idle_tg_warn(){", 1)[0]
+        )
+        st_fn = (
+            "slot_idle_loading_or_deploying(){"
+            + ka_src.split("slot_idle_loading_or_deploying(){", 1)[1].split("\nreconcile_slot_orphans(){", 1)[0]
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            logf = os.path.join(tmp, "ka.log")
+            fake_common = os.path.join(tmp, "kestrel_common.py")
+            for sub in ("state/tasks", "state/pro-slot-01"):
+                os.makedirs(os.path.join(tmp, sub), exist_ok=True)
+            preamble = (
+                f"KA={tmp!r}\n"
+                f"KA_BIN_DIR={tmp!r}\n"
+                f"MCP_PY={sys.executable!r}\n"
+                "MCP_ACCT_BIN=/bin/true\n"
+                "M=pro-slot-01\n"
+                "M_ACCT=primary_pro\n"
+                f"M_STATE={tmp!r}/state/pro-slot-01\n"
+                f"log(){{ printf 'LOG %s\\n' \"$*\" >> {logf!r}; }}\n"
+                f"notify_tg(){{ printf 'TG %s\\n' \"$*\" >> {logf!r}; }}\n"
+                "_slot_swap_active(){ return 1; }\n"
+            )
+
+            # S2: a hung reconcile is bounded and never stalls the heartbeat loop
+            pathlib.Path(fake_common).write_text("import time\ntime.sleep(30)\n", encoding="utf-8")
+            script = (
+                preamble
+                + rec_fn
+                + "\nRECONCILE_INTERVAL_SEC=300; LAST_RECONCILE_EPOCH=0; KESTREL_RECONCILE_TIMEOUT_SEC=1\n"
+                + "reconcile_slot_orphans\necho RC=$?\n"
+            )
+            t0 = time_mod.time()
+            r = sp.run(["bash", "-c", script], capture_output=True, text=True, timeout=60)
+            self.assertLess(time_mod.time() - t0, 25.0, "the reconcile pass must be time-bounded")
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertIn("WARN: orphan reconcile timed out", pathlib.Path(logf).read_text(encoding="utf-8"))
+
+            # an invalid timeout value falls back to the 120s default instead of breaking the pass
+            pathlib.Path(fake_common).write_text("print('LOG reconcile: pass ok')\n", encoding="utf-8")
+            script_bad = (
+                preamble
+                + rec_fn
+                + "\nRECONCILE_INTERVAL_SEC=300; LAST_RECONCILE_EPOCH=0; KESTREL_RECONCILE_TIMEOUT_SEC=abc\n"
+                + "reconcile_slot_orphans\necho RC=$?\n"
+            )
+            r_bad = sp.run(["bash", "-c", script_bad], capture_output=True, text=True, timeout=60)
+            self.assertEqual(r_bad.returncode, 0, r_bad.stderr)
+            self.assertIn("reconcile: pass ok", pathlib.Path(logf).read_text(encoding="utf-8"))
+
+            # S3: a failing stale-task-eval CLI must not fail-open on a sniping/deploying task
+            pathlib.Path(fake_common).write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
+            t_path = os.path.join(tmp, "state", "tasks", "pro-slot-01.json")
+            script_s3 = (
+                preamble
+                + st_fn
+                + "\nif slot_idle_loading_or_deploying; then echo IDLE_EXEMPT_YES; else echo IDLE_EXEMPT_NO; fi\n"
+            )
+            pathlib.Path(t_path).write_text(
+                json.dumps({"slot": "pro-slot-01", "status": "deploying"}), encoding="utf-8"
+            )
+            r_s3 = sp.run(["bash", "-c", script_s3], capture_output=True, text=True, timeout=30)
+            self.assertIn("IDLE_EXEMPT_YES", r_s3.stdout, r_s3.stderr)
+            pathlib.Path(t_path).write_text(
+                json.dumps({"slot": "pro-slot-01", "status": "online"}), encoding="utf-8"
+            )
+            r_s3b = sp.run(["bash", "-c", script_s3], capture_output=True, text=True, timeout=30)
+            self.assertIn("IDLE_EXEMPT_NO", r_s3b.stdout, r_s3b.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

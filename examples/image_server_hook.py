@@ -144,7 +144,8 @@ def _upload_server_code(mcp: object, session: str, work_dir: str) -> None:
     local_path = os.path.join(_EXAMPLES_DIR, "remote", "krea2_server.py")
     if not os.path.isfile(local_path):
         raise RuntimeError(f"krea2 server source missing: {local_path}")
-    data = open(local_path, "rb").read()
+    with open(local_path, "rb") as f:
+        data = f.read()
     want = hashlib.sha256(data).hexdigest()
     remote_path = os.path.join(work_dir, "server.py")
     if _remote_hash_check(mcp, session, remote_path) == want:

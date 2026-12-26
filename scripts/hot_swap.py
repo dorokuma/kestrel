@@ -424,12 +424,21 @@ def _build_resolved_account_prefixes(accounts: dict[str, dict]) -> list[tuple[st
 def _match_slot_prefix_account(slot: str, accounts: dict[str, dict]) -> str:
     ns = normalize_slot_id(slot)
     resolved = _build_resolved_account_prefixes(accounts)
-    for aid, raw_sl, dis_pf, _legacy_pf in resolved:
+    for aid, raw_sl, _dis_pf, _legacy_pf in resolved:
         norm_sl = normalize_slot_id(raw_sl) if raw_sl else ""
-        if slot in (raw_sl, norm_sl) or (ns and ns == norm_sl) or _slot_has_prefix(slot, ns, dis_pf):
+        if slot in (raw_sl, norm_sl) or (ns and ns == norm_sl):
             return aid
-    for aid, _raw_sl, _dis_pf, legacy_pf in resolved:
-        if _slot_has_prefix(slot, ns, legacy_pf):
+    # Longest-prefix-first, exactly like tg_bot._slot_account_for_display,
+    # keepalive.sh and snipe.sh: `pro-slot-2-01` belongs to `pro-slot-2`,
+    # not to the shorter `pro-slot`.
+    pref_pairs: list[tuple[str, str]] = []
+    for aid, _raw_sl, dis_pf, legacy_pf in resolved:
+        if dis_pf:
+            pref_pairs.append((dis_pf, aid))
+        if legacy_pf and legacy_pf != dis_pf:
+            pref_pairs.append((legacy_pf, aid))
+    for pfx, aid in sorted(pref_pairs, key=lambda item: len(item[0]), reverse=True):
+        if _slot_has_prefix(slot, ns, pfx):
             return aid
     return next(iter(accounts), "")
 
@@ -552,6 +561,15 @@ def _load_profiles_and_accounts(ka_dir: str) -> tuple[dict, dict, dict]:
     return raw_cfg, raw_profiles, raw_accts
 
 
+def _task_deploy_state_stale(ka_dir: str, slot: str) -> bool:
+    """F2: stale deploying task with no live sniper/hot-swap must not block /switch."""
+    try:
+        ev = kestrel_common.evaluate_stale_slot_task(ka_dir, slot)
+    except Exception:
+        return False
+    return ev.get("kind") == "stale"
+
+
 def build_swap_plan(
     ka_dir: str,
     raw_slot: str,
@@ -569,7 +587,7 @@ def build_swap_plan(
 
     raw_cfg, raw_profiles, raw_accts = _load_profiles_and_accounts(ka_dir)
     task = _read_json_dict(os.path.join(ka_dir, "state", "tasks", f"{slot}.json"))
-    if str(task.get("status") or "").strip() == "deploying":
+    if str(task.get("status") or "").strip() == "deploying" and not _task_deploy_state_stale(ka_dir, slot):
         return None, f"slot {slot!r} is currently deploying; wait for initial deployment to finish"
     acct = _infer_slot_account(ka_dir, slot, task, raw_accts)
     if acct not in raw_accts:
@@ -694,6 +712,36 @@ def _terminate_child_proc_group(proc: subprocess.Popen) -> None:
         proc.wait()
 
 
+def _resolve_hook_phase_timeout(profile: dict, phase: str) -> float:
+    """Bounded timeout for one hook phase subprocess.
+
+    KESTREL_HOOK_PHASE_TIMEOUT_SEC (positive float) wins; otherwise a profile may
+    declare `<phase>_timeout_sec` / `hook_phase_timeout_sec` (root or
+    llama_server block); otherwise a safe per-phase default applies.
+    """
+    raw = str(os.environ.get("KESTREL_HOOK_PHASE_TIMEOUT_SEC") or "").strip()
+    if raw:
+        try:
+            val = float(raw)
+        except ValueError:
+            val = 0.0
+        if val > 0:
+            return val
+    blocks: list[dict] = [profile] if isinstance(profile, dict) else []
+    ls = profile.get("llama_server") if isinstance(profile, dict) else None
+    if isinstance(ls, dict):
+        blocks.append(ls)
+    for blk in blocks:
+        for key in (f"{phase}_timeout_sec", "hook_phase_timeout_sec"):
+            try:
+                val = float(blk.get(key) or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if val > 0:
+                return val
+    return {"prepull": 1800.0, "rollback": 300.0}.get(phase, 900.0)
+
+
 def _invoke_hook_phase(
     plan: SwapPlan,
     script_path: str,
@@ -757,6 +805,8 @@ def _invoke_hook_phase(
     # caller can inspect the tail for transient Colab control-plane errors; the
     # tail is then replayed verbatim to our own stderr to preserve log behavior.
     err_fp = tempfile.TemporaryFile()
+    phase_timeout = _resolve_hook_phase_timeout(phase_profile, phase)
+    timed_out = False
     try:
         if compat_file:
             compat_fd = os.open(compat_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -769,7 +819,14 @@ def _invoke_hook_phase(
                 raise
         proc = subprocess.Popen(cmd, env=env, start_new_session=True, stdin=subprocess.DEVNULL, stderr=err_fp)
         try:
-            rc = int(proc.wait())
+            try:
+                rc = int(proc.wait(timeout=phase_timeout))
+            except subprocess.TimeoutExpired:
+                # A hung hook must never keep switch.lock forever: kill the whole
+                # child process group and report 124 (timeout) like timeout(1).
+                timed_out = True
+                rc = 124
+                _terminate_child_proc_group(proc)
         finally:
             if proc.poll() is None:
                 _terminate_child_proc_group(proc)
@@ -785,6 +842,8 @@ def _invoke_hook_phase(
             with contextlib.suppress(OSError):
                 os.unlink(compat_file)
     tail_text = tail.decode("utf-8", "replace")
+    if timed_out:
+        tail_text += f"\n[hot_swap] hook phase {phase} timed out after {phase_timeout:g}s; child process group terminated\n"
     if tail_text:
         sys.stderr.write(tail_text)
         sys.stderr.flush()
@@ -823,20 +882,75 @@ def _collect_claimed_task_ports(ka_dir: str, exclude_slot: str) -> set[int]:
     tasks_dir = os.path.join(ka_dir, "state", "tasks")
     if not os.path.isdir(tasks_dir):
         return set()
+    # M3: read profiles.json once so a v0.4.2 sibling task (no extra_local_ports
+    # key) still resolves its profile's secondary tunnels.
+    cfg = _read_json_dict(os.path.join(ka_dir, "profiles.json"))
+    profs = cfg.get("profiles") if isinstance(cfg.get("profiles"), dict) else {}
     claimed: set[int] = set()
     inactive = {"stopped", "quota_capped", "entitlement_error"}
     for fn in os.listdir(tasks_dir):
         if fn.endswith(".json") and not fn.startswith(".") and fn != f"{exclude_slot}.json":
             slot_name = fn[:-5]
             td = _read_json_dict(os.path.join(tasks_dir, fn))
-            pt = int(td.get("local_port") or 0)
-            if pt > 0 and str(td.get("status") or "") not in inactive and _is_task_slot_live(ka_dir, slot_name, td):
-                claimed.add(pt)
+            if str(td.get("status") or "") in inactive or not _is_task_slot_live(ka_dir, slot_name, td):
+                continue
+            # F3: a sibling's secondary tunnels are as protected as its primary
+            # port, so neither _allocate_port_locked nor _cleanup_host_relay_port
+            # can steal or SIGTERM them.
+            claimed |= kestrel_common.slot_port_set(
+                td.get("local_port"),
+                kestrel_common.task_extra_local_ports(td, ka_dir=ka_dir, profiles=profs),
+            )
     return claimed
 
 
+def _slot_existing_extra_ports(
+    ka_dir: str, slot: str, prev_profile: dict | None = None
+) -> set[int]:
+    """Secondary tunnel ports this slot already owns.
+
+    M3: a v0.4.2 task json carries no `extra_local_ports` key even though its
+    dual-mode tunnels are still listening; fall back to the task's
+    `profile_snapshot` and the plan's previous profile so /redeploy and a forced
+    /switch recognise them as the slot's own ports instead of aborting.
+    """
+    td = _read_json_dict(os.path.join(ka_dir, "state", "tasks", f"{slot}.json"))
+    ports = set(kestrel_common.normalize_port_list(td.get("extra_local_ports")))
+    snap = td.get("profile_snapshot")
+    if isinstance(snap, dict):
+        ports |= set(_profile_extra_local_ports(snap))
+    if isinstance(prev_profile, dict):
+        ports |= set(_profile_extra_local_ports(prev_profile))
+    return ports
+
+
+def _target_extra_ports_conflict(
+    plan: SwapPlan, sibling_ports: set[int], listening: set[int] | None = None
+) -> bool:
+    """S5: target profile extras must not collide with a sibling slot or a foreign listener.
+
+    Ports the slot already owns (its current local_port and its own
+    extra_local_ports) are not conflicts.
+    """
+    extras = _profile_extra_local_ports(plan.target_profile)
+    if not extras:
+        return False
+    if any(p in sibling_ports for p in extras):
+        return True
+    if listening is None:
+        listening = _get_listening_tcp_ports()
+    own = _slot_existing_extra_ports(plan.ka_dir, plan.slot, getattr(plan, "prev_profile", None))
+    if plan.prev_local_port > 0:
+        own.add(plan.prev_local_port)
+    return any(p in listening and p not in own for p in extras)
+
+
 def _allocate_port_locked(plan: SwapPlan) -> int:
-    used = _get_listening_tcp_ports() | _collect_claimed_task_ports(plan.ka_dir, plan.slot)
+    sibling_ports = _collect_claimed_task_ports(plan.ka_dir, plan.slot)
+    listening = _get_listening_tcp_ports()
+    if _target_extra_ports_conflict(plan, sibling_ports, listening):
+        return 0
+    used = listening | sibling_ports | set(_profile_extra_local_ports(plan.target_profile))
     pref = int(plan.target_profile.get("local_port") or 0)
     ordered = ([pref] if pref in plan.port_pool else []) + [p for p in plan.port_pool if p != pref]
     return next((cand for cand in ordered if cand not in used), 0)
@@ -1257,6 +1371,8 @@ def _rollback_to_deploy_profile(plan: SwapPlan, prev_name: str, tgt_name: str, t
         plan,
         {
             "status": "deploy_failed",
+            "local_port": plan.prev_local_port,
+            "extra_local_ports": _profile_extra_local_ports(plan.prev_profile),
             "runtime_name": plan.runtime,
             "last_error": f"hot_swap_rollback_failed:{plan.target_profile_id}",
         },
@@ -1290,6 +1406,7 @@ def _execute_rollback(plan: SwapPlan, started_at: float, target_port: int = 0) -
             "deploy_mode": "keepalive_only",
             "deploy_script": "",
             "local_port": 0,
+            "extra_local_ports": [],
             "status": "online",
             "runtime_name": plan.runtime,
             "last_error": f"hot_swap_rolled_back:{plan.target_profile_id}",
@@ -1302,19 +1419,32 @@ def _execute_rollback(plan: SwapPlan, started_at: float, target_port: int = 0) -
     return EXIT_CUTOVER_FAILED
 
 
-def _reserve_cutover_slot_and_port(plan: SwapPlan) -> tuple[int, int]:
-    """Return (exit_code_if_failed_else_0, allocated_port)."""
+def _reserve_cutover_slot_and_port(plan: SwapPlan) -> tuple[int, int, str]:
+    """Return (exit_code_if_failed_else_0, allocated_port, error_reason)."""
     lock_p = os.path.join(plan.ka_dir, "state", "tasks.lock")
     t_path = os.path.join(plan.ka_dir, "state", "tasks", f"{plan.slot}.json")
     with _FileLock(lock_p):
         if not is_slot_still_owned(plan.ka_dir, plan.slot, plan.runtime):
-            return EXIT_SLOT_ABORTED, 0
+            return EXIT_SLOT_ABORTED, 0, "slot_aborted"
         if _profile_uses_no_tunnel(plan.target_profile):
             port = 0
         else:
-            port = plan.prev_local_port if plan.prev_local_port > 0 else _allocate_port_locked(plan)
+            sibling_ports = _collect_claimed_task_ports(plan.ka_dir, plan.slot)
+            listening = _get_listening_tcp_ports()
+            if _target_extra_ports_conflict(plan, sibling_ports, listening):
+                _append_slot_log(
+                    plan,
+                    "[deploy] target profile extra_local_ports conflict (owned by a sibling slot or a local "
+                    "listener); aborting cutover",
+                )
+                return EXIT_VALIDATION, 0, "extra_ports_conflict"
+            port = (
+                plan.prev_local_port
+                if plan.prev_local_port > 0 and plan.prev_local_port not in _profile_extra_local_ports(plan.target_profile)
+                else _allocate_port_locked(plan)
+            )
             if port <= 0:
-                return EXIT_VALIDATION, 0
+                return EXIT_VALIDATION, 0, "port_pool_exhausted"
         data = _read_json_dict(t_path)
         if not data:
             data = {"slot": plan.slot, "account": plan.account, "tier": plan.tier, "spec_id": plan.spec_id, "spec_label": plan.spec_label}
@@ -1324,12 +1454,13 @@ def _reserve_cutover_slot_and_port(plan: SwapPlan) -> tuple[int, int]:
                 "deploy_mode": "deploy",
                 "supports_deploy": True,
                 "local_port": port,
+                "extra_local_ports": _profile_extra_local_ports(plan.target_profile),
                 "runtime_name": plan.runtime,
                 "updated_at": time.time(),
             }
         )
         _write_json_atomic(t_path, data, mode=0o600)
-    return 0, port
+    return 0, port, ""
 
 
 def _restore_interrupted_cutover(plan: SwapPlan, reserved_port: int) -> None:
@@ -1350,6 +1481,7 @@ def _restore_interrupted_cutover(plan: SwapPlan, reserved_port: int) -> None:
             "deploy_mode": plan.prev_deploy_mode,
             "deploy_script": plan.prev_raw_script if plan.prev_deploy_mode == "deploy" else "",
             "local_port": plan.prev_local_port if plan.prev_deploy_mode == "deploy" else 0,
+            "extra_local_ports": _profile_extra_local_ports(plan.prev_profile) if plan.prev_deploy_mode == "deploy" else [],
             "status": plan.prev_status or "online",
             "runtime_name": plan.runtime,
             "last_error": f"hot_swap_interrupted:{plan.target_profile_id}",
@@ -1572,10 +1704,15 @@ def _run_swap_phases_locked(plan: SwapPlan, pid_path: str, cutover_tracker: dict
     if pre_status != 0:
         return pre_status
 
-    err_code, target_port = _reserve_cutover_slot_and_port(plan)
+    err_code, target_port, err_reason = _reserve_cutover_slot_and_port(plan)
     if err_code != 0:
         if err_code == EXIT_VALIDATION:
-            _append_slot_log(plan, "ERROR: local tunnel port pool exhausted during hot-swap")
+            if err_reason == "extra_ports_conflict":
+                _append_slot_log(
+                    plan, "ERROR: target profile extra_local_ports conflict during hot-swap (ports already owned)"
+                )
+            else:
+                _append_slot_log(plan, "ERROR: local tunnel port pool exhausted during hot-swap")
         return err_code
     if cutover_tracker is not None:
         cutover_tracker["reserved"] = True
