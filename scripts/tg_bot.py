@@ -2582,12 +2582,13 @@ def _collect_task_all_ports(td: dict | None, primary_fallback: int = 0) -> list[
     primary = _resolve_explicit_port(td, primary_fallback) if ("local_port" in td and td["local_port"] is not None) else int(primary_fallback or 0)
     if primary > 0:
         ports.append(primary)
-    extras = _extract_extra_local_ports(td, exclude_port=primary)
-    for ep in _task_extra_local_ports(td):
-        if ep != primary and ep not in extras:
-            extras.append(ep)
+    extras = _task_extra_local_ports(td)
+    if str(td.get("status") or "").strip() == "deploying":
+        for ep in _extract_extra_local_ports(td, exclude_port=primary):
+            if ep not in extras:
+                extras.append(ep)
     for ep in extras:
-        if ep not in ports:
+        if ep != primary and ep not in ports:
             ports.append(ep)
     return ports
 
@@ -4047,7 +4048,7 @@ def _build_discovered_slot_record(
         "spec_short": spec_short,
         "deploy_mode": dep_mode,
         "local_port": port,
-        "extra_local_ports": _extract_extra_local_ports(td, exclude_port=port) if dep_mode == "deploy" else [],
+        "extra_local_ports": [ep for ep in _collect_task_all_ports(td, port) if ep != port] if dep_mode == "deploy" else [],
         "runtime": bound_rt or str(td.get("runtime_name", "")),
         "health_ok": health_ok,
         "race_id": str(td.get("race_id", "")),

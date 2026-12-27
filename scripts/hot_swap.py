@@ -922,9 +922,14 @@ def _slot_existing_extra_ports(
     /switch recognise them as the slot's own ports instead of aborting.
     """
     td = _read_json_dict(os.path.join(ka_dir, "state", "tasks", f"{slot}.json"))
-    ports = set(kestrel_common.normalize_port_list(td.get("extra_local_ports")))
+    raw_ports = td.get("extra_local_ports")
+    ports = set(kestrel_common.normalize_port_list(raw_ports))
+    explicit_empty = (
+        "extra_local_ports" in td and raw_ports is not None and not ports
+        and str(td.get("status") or "").strip() != "deploying"
+    )
     snap = td.get("profile_snapshot")
-    if isinstance(snap, dict):
+    if isinstance(snap, dict) and not explicit_empty:
         ports |= set(_profile_extra_local_ports(snap))
     if isinstance(prev_profile, dict):
         ports |= set(_profile_extra_local_ports(prev_profile))
@@ -1001,15 +1006,6 @@ def _normalize_probe_path(raw_path: object) -> str:
     if not p:
         return ""
     return p if p.startswith("/") else f"/{p}"
-
-
-def _resolve_llama_server_probe_path(prof: dict) -> str:
-    ls = prof.get("llama_server")
-    if isinstance(ls, dict):
-        ls_hp = _normalize_probe_path(ls.get("health_path")) or _normalize_probe_path(ls.get("check_endpoint"))
-        if ls_hp:
-            return ls_hp
-    return "/health"
 
 
 def _resolve_health_probe_path(prof: dict) -> str:

@@ -12424,6 +12424,7 @@ class V043HardeningRegressionTest(unittest.TestCase):
         import subprocess as sp
         import threading
         import kestrel_common as common
+        import hot_swap
         tmp = self.enterContext(tempfile.TemporaryDirectory())
         class Handler(http.server.BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -12457,6 +12458,44 @@ class V043HardeningRegressionTest(unittest.TestCase):
                 self.assertEqual(common.task_extra_local_ports(dict(task, extra_local_ports=extras), profiles={"image": snapshot}), expected)
         with self.subTest(check="legacy-missing-key"):
             self.assertEqual(common.task_extra_local_ports({k: v for k, v in task.items() if k != "extra_local_ports"}), [removed])
+        split_dir = pathlib.Path(tmp, "split")
+        split_tasks = split_dir / "state" / "tasks"
+        split_tasks.mkdir(parents=True)
+        split_snapshot = {"extra_local_ports": [18091], "llama_server": {"extra_local_ports": [18093]},
+                          "krea2": {"extra_local_ports": [18095]}}
+        with (
+            mock.patch.object(tg_bot, "KA_DIR", str(split_dir)),
+            mock.patch.object(tg_bot, "PROFILES_FILE", str(split_dir / "profiles.json")),
+            mock.patch.object(tg_bot, "is_slot_occupied", return_value=True),
+            mock.patch.object(tg_bot, "_read_slot_liveness_flags", return_value=("", False, False, True, False)),
+            mock.patch.object(tg_bot, "load_pool_settings", return_value=(1, [18091, 18093, 18095])),
+            mock.patch.object(tg_bot, "_get_listening_ports", return_value=set()),
+            mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+        ):
+            for changes, snap, tg_extras, swap_extras in (
+                ({"status": "online", "extra_local_ports": []}, split_snapshot, [], set()),
+                ({"status": "deploying", "extra_local_ports": []}, split_snapshot, [18091, 18093, 18095], {18091, 18093, 18095}),
+                ({"status": "online", "extra_local_ports": [18093]}, {"extra_local_ports": [18091]}, [18093], {18091, 18093}),
+                ({"status": "online"}, split_snapshot, [18091, 18093, 18095], {18091, 18093, 18095}),
+                ({"status": "online", "extra_local_ports": None}, split_snapshot, [18091, 18093, 18095], {18091, 18093, 18095}),
+            ):
+                td = dict(changes, local_port=18090, deploy_mode="deploy", profile_snapshot=snap)
+                (split_tasks / "pro-slot-01.json").write_text(json.dumps(td), encoding="utf-8")
+                with self.subTest(check="split-task-ports", changes=changes):
+                    self.assertEqual(tg_bot._collect_task_all_ports(td, 18090), [18090, *tg_extras])
+                with self.subTest(check="split-task-claimed", changes=changes):
+                    self.assertEqual(tg_bot._collect_claimed_ports(), {18090, *tg_extras})
+                with self.subTest(check="split-task-discovered", changes=changes):
+                    slots = tg_bot.discover_slot_states(profile={}, all_accounts={}, catalog={})
+                    self.assertEqual([(s["slot"], s["extra_local_ports"]) for s in slots], [("pro-slot-01", tg_extras)])
+                with self.subTest(check="split-task-swap", changes=changes):
+                    self.assertEqual(hot_swap._slot_existing_extra_ports(str(split_dir), "pro-slot-01"), swap_extras)
+                if changes == {"status": "online", "extra_local_ports": []}:
+                    with self.subTest(check="split-task-allocate"):
+                        self.assertEqual(tg_bot.allocate_local_port(deploy_mode="deploy", profile={}), 18091)
+                    with self.subTest(check="split-task-prev-profile"):
+                        self.assertEqual(hot_swap._slot_existing_extra_ports(
+                            str(split_dir), "pro-slot-01", prev_profile={"extra_local_ports": [18097]}), {18097})
         with (
             self.subTest(check="cleanup-empty"),
             mock.patch.object(tg_bot, "KA_DIR", tmp),
