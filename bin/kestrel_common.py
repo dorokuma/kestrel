@@ -270,7 +270,7 @@ def task_extra_local_ports(task: object, ka_dir: str = "", profiles: object = No
 
     M3: a task written before `extra_local_ports` existed carries no such key
     while the slot's dual-mode secondary tunnels are still listening. Resolve in
-    three steps: the task's own `extra_local_ports` (used as-is when non-empty),
+    three steps: the task's own `extra_local_ports` (authoritative even when empty),
     then its `profile_snapshot`, then `profiles[profile_id]` — from the caller's
     `profiles` dict, or read safely from `<ka_dir>/profiles.json` when only
     `ka_dir` is given. Every caller (stale-deploy health probe, hot-swap port
@@ -279,9 +279,11 @@ def task_extra_local_ports(task: object, ka_dir: str = "", profiles: object = No
     """
     if not isinstance(task, dict):
         return []
-    ports = normalize_port_list(task.get("extra_local_ports"))
-    if ports:
-        return ports
+    raw_ports = task.get("extra_local_ports")
+    if isinstance(raw_ports, (list, tuple)):
+        return normalize_port_list(raw_ports)
+    if "extra_local_ports" in task and raw_ports is not None:
+        return []  # Malformed explicit values are not legacy missing-key tasks.
     ports = profile_extra_local_ports(task.get("profile_snapshot"))
     if ports:
         return ports
@@ -547,6 +549,10 @@ def _normalize_health_path(raw: object) -> str:
 
 
 def _profile_health_path(prof: object) -> str:
+    """Host path precedence; swap overrides require llama_swap_hook.py.
+
+    Host probes never synthesize hot_swap's /upstream/<model>/health fallback.
+    """
     if not isinstance(prof, dict):
         return ""
     explicit = _normalize_health_path(prof.get("health_path"))
@@ -567,7 +573,7 @@ def _profile_health_path(prof: object) -> str:
         if k2_hp:
             return k2_hp
     sw = prof.get("llama_swap")
-    if isinstance(sw, dict):
+    if isinstance(sw, dict) and os.path.basename(str(prof.get("deploy_script") or "").strip()) == "llama_swap_hook.py":
         sw_hp = _normalize_health_path(sw.get("health_path"))
         if sw_hp:
             return sw_hp

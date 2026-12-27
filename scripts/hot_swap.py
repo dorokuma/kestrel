@@ -1016,14 +1016,13 @@ def _resolve_health_probe_path(prof: dict) -> str:
     explicit = _normalize_probe_path(prof.get("health_path"))
     if explicit:
         return explicit
-    if _is_llama_server_profile(prof):
-        return _resolve_llama_server_probe_path(prof)
-    if _is_image_server_profile(prof):
-        k2 = prof.get("krea2")
-        if isinstance(k2, dict):
-            k2_hp = _normalize_probe_path(k2.get("health_path")) or _normalize_probe_path(k2.get("check_endpoint"))
-            if k2_hp:
-                return k2_hp
+    for key in ("llama_server", "krea2"):
+        block = prof.get(key)
+        if isinstance(block, dict):
+            path = _normalize_probe_path(block.get("health_path")) or _normalize_probe_path(block.get("check_endpoint"))
+            if path:
+                return path
+    if _is_llama_server_profile(prof) or _is_image_server_profile(prof):
         return "/health"
     sw = prof.get("llama_swap")
     if not isinstance(sw, dict):

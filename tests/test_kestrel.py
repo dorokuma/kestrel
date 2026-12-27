@@ -12418,6 +12418,132 @@ class IdleRuntimeGuardTest(unittest.TestCase):
 class V043HardeningRegressionTest(unittest.TestCase):
     """v0.4.3 安全 / 计费 / 并发加固回归（fd 9 不泄露、陈旧部署自愈、双模端口、hook 超时、最长前缀、鉴权、预存实例保护与对账）。"""
 
+    def test_v044_r2_empty_extras_and_deploy_snapshot_refresh(self) -> None:
+        import http.server
+        import socket
+        import subprocess as sp
+        import threading
+        import kestrel_common as common
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_GET(self):
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"loaded":true}')
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.addCleanup(server.server_close)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.shutdown)
+        unused = self.enterContext(socket.socket())
+        unused.bind(("127.0.0.1", 0))  # Bound but not listening: the removed extra cannot be healthy.
+        removed = unused.getsockname()[1]
+        port = server.server_address[1]
+        tasks = pathlib.Path(tmp, "state", "tasks")
+        tasks.mkdir(parents=True)
+        state = pathlib.Path(tmp, "state", "pro-slot-01")
+        state.mkdir()
+        snapshot = {"extra_local_ports": [removed]}
+        task = {"profile_id": "image", "status": "online", "deploy_mode": "deploy",
+                "local_port": port, "extra_local_ports": [], "profile_snapshot": snapshot}
+        task_path = tasks / "pro-slot-01.json"
+        task_path.write_text(json.dumps(task), encoding="utf-8")
+        pathlib.Path(tmp, "profiles.json").write_text(json.dumps({"profiles": {"image": snapshot}}), encoding="utf-8")
+        for extras, expected in (([], []), ((), []), (["12345", "12345", 0], [12345]), (None, [removed])):
+            with self.subTest(check="common-authority", extras=extras):
+                self.assertEqual(common.task_extra_local_ports(dict(task, extra_local_ports=extras), profiles={"image": snapshot}), expected)
+        with self.subTest(check="legacy-missing-key"):
+            self.assertEqual(common.task_extra_local_ports({k: v for k, v in task.items() if k != "extra_local_ports"}), [removed])
+        with (
+            self.subTest(check="cleanup-empty"),
+            mock.patch.object(tg_bot, "KA_DIR", tmp),
+            mock.patch.object(tg_bot, "read_slot_task", return_value=task),
+            mock.patch.object(tg_bot, "_safe_load_accounts", return_value={}),
+            mock.patch.object(tg_bot, "_clean_unused_slot_port") as clean,
+        ):
+            tg_bot.cleanup_slot_all_ports("pro-slot-01", profile={})
+            self.assertEqual(clean.call_args_list, [mock.call("pro-slot-01", port, {}, {})])
+        source = pathlib.Path(_REPO_ROOT, "keepalive.sh").read_text(encoding="utf-8")
+        fns = "resolve_slot_tunnel_target(){" + source.split("resolve_slot_tunnel_target(){", 1)[1].split("\nprobe_exec(){", 1)[0]
+        (state / "tunnel-fails").write_text("1\n", encoding="utf-8")
+        script = fns + '\n_slot_swap_active(){ return 1; }; _clear_stale_swap_markers(){ :; }; log(){ :; }; trigger_slot_tunnel_self_heal(){ echo heal; }; KA="$1"; M=pro-slot-01; M_STATE="$KA/state/$M"; check_slot_tunnel_watchdog\n'
+        r = sp.run(["bash", "-c", script, "watchdog", tmp], env=dict(os.environ, MCP_PY=sys.executable, KA_BIN_DIR=os.path.join(_REPO_ROOT, "bin"), KESTREL_TUNNEL_FAIL_THRESHOLD="2"), capture_output=True, text=True, timeout=10)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with self.subTest(check="watchdog-no-removed-probe"):
+            self.assertEqual(r.stdout.strip(), "")
+            self.assertFalse((state / "tunnel-fails").exists())
+        source = pathlib.Path(_REPO_ROOT, "scripts", "snipe.sh").read_text(encoding="utf-8")
+        alloc = re.search(r"allocate_or_confirm_deploy_port\(\).*?<<'PY'\n(.*?)\nPY", source, re.S).group(1)
+        update = re.search(r"update_task_json\(\).*?<<'PY'.*?\n(.*?)\nPY", source, re.S).group(1)
+        for extras in ([], [18093]):
+            live = {"deploy_script": "noop.py", "extra_local_ports": extras}
+            pathlib.Path(tmp, "profiles.json").write_text(json.dumps({"port_pool": [18090, 18092], "profiles": {"image": live}}), encoding="utf-8")
+            # Explicit-empty sibling must not claim the primary via its obsolete snapshot.
+            (tasks / "pro-slot-02.json").write_text(json.dumps({"status": "online", "local_port": 18094,
+                "extra_local_ports": [], "profile_snapshot": {"extra_local_ports": [18090]}}), encoding="utf-8")
+            for action in ("allocate", "update"):
+                old = dict(task, local_port=18090, profile_snapshot={"extra_local_ports": [18091, 18093]})
+                task_path.write_text(json.dumps(old), encoding="utf-8")
+                csv = ",".join(map(str, extras))
+                argv = [tmp, "pro-slot-01", "18090", "", "image", "primary_pro", "Pro", "l4", "L4", "VARIANT_GPU", "L4", "SHAPE_STANDARD", "deploy", "", "test.log", "1", "noop.py", csv]
+                if action == "update":
+                    argv = [tmp, "pro-slot-01", "online", "runtime", "", "image", "primary_pro", "Pro", "l4", "L4", "VARIANT_GPU", "L4", "SHAPE_STANDARD", "deploy", "18090", "", "", "test.log", "pro-slot-01", "1", "noop.py", csv]
+                for present in (True, False):
+                    with self.subTest(action=action, extras=extras, live_present=present):
+                        if not present:
+                            pathlib.Path(tmp, "profiles.json").unlink()
+                        r = sp.run([sys.executable, "-c", alloc if action == "allocate" else update, *argv], capture_output=True, text=True, timeout=10)
+                        self.assertEqual(r.returncode, 0, r.stderr)
+                        actual = json.loads(task_path.read_text(encoding="utf-8"))
+                        with self.subTest(check="snapshot-refresh"):
+                            self.assertEqual(actual["profile_snapshot"], live if present else old["profile_snapshot"])
+                        self.assertEqual(actual["extra_local_ports"], extras)
+                        self.assertEqual(actual["local_port"], 18090)
+                    task_path.write_text(json.dumps(old), encoding="utf-8")
+                pathlib.Path(tmp, "profiles.json").write_text(json.dumps({"profiles": {"image": live}}), encoding="utf-8")
+
+    def test_v044_r2_host_and_swap_probe_path_precedence(self) -> None:
+        import subprocess as sp
+        import hot_swap
+        import kestrel_common as common
+        source = pathlib.Path(_REPO_ROOT, "keepalive.sh").read_text(encoding="utf-8")
+        resolver = "resolve_slot_tunnel_probe_path(){" + source.split("resolve_slot_tunnel_probe_path(){", 1)[1].split("\n}\n", 1)[0] + "\n}\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            p_path = _write_two_account_fixture(os.path.join(tmp, "profiles.json"))
+            raw = json.loads(pathlib.Path(p_path).read_text(encoding="utf-8"))
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("COLAB_", "KESTREL_"))}
+            env.update(KESTREL_HOME=tmp, KA_DIR=tmp, VENV_PY=sys.executable, MCP_PY=sys.executable)
+            base = dict(raw["profiles"]["hooked-l4"], deploy_script="examples/post_boot_hook.py")
+            for changes, expected, swap_expected in (
+                ({"llama_swap": {"health_path": "/swap-ready"}}, "/health", "/swap-ready"),
+                ({"deploy_script": "examples/llama_swap_hook.py", "llama_swap": {"health_path": "/swap-ready"}}, "/swap-ready", "/swap-ready"),
+                ({"llama_server": {}, "krea2": {"check_endpoint": "/readyz"}, "llama_swap": {"health_path": "/stale"}}, "/readyz", "/readyz"),
+                ({"llama_server": {}, "krea2": {}, "llama_swap": {"health_path": "/stale"}}, "/health", "/health"),
+                ({"health_path": "top", "llama_server": {"health_path": "llama"}, "krea2": {"check_endpoint": "image"}}, "/top", "/top"),
+                ({"llama_server": {"check_endpoint": "llama"}, "krea2": {"health_path": "image"}}, "/llama", "/llama"),
+                ({"deploy_script": "examples/llama_swap_hook.py", "llama_swap": {"model_id": "model"}}, "/health", "/upstream/model/health"),
+                ({"deploy_script": "phase_hook.py", "llama_swap": {"model_id": "custom-model"}}, "/health", "/upstream/custom-model/health"),
+            ):
+                prof = dict(base)
+                prof.update(changes)
+                raw["profiles"]["hooked-l4"] = prof
+                pathlib.Path(p_path).write_text(json.dumps(raw), encoding="utf-8")
+                for name, resolve in (("common", common._profile_health_path), ("telegram", tg_bot._resolve_profile_health_path), ("hot-swap", hot_swap._resolve_health_probe_path)):
+                    with self.subTest(probe=name, changes=changes):
+                        self.assertEqual(resolve(prof) or "/health", swap_expected if name == "hot-swap" else expected)
+                with self.subTest(probe="sniper", changes=changes):
+                    r = sp.run(["bash", os.path.join(_REPO_ROOT, "scripts/snipe.sh"), "--profile", "hooked-l4", "--slot", "pro-slot-01", "--print-config"], env=env, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    cfg = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+                    self.assertEqual(cfg["HEALTH_PATH"], expected)
+                with self.subTest(probe="keepalive", changes=changes):
+                    r = sp.run(["bash", "-c", resolver + '\nKA="$1"; M=pro-slot-01; resolve_slot_tunnel_probe_path hooked-l4', "resolver", tmp], env=env, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(r.stdout.strip(), expected)
+
     def test_v044_m1_combo_fixed_extras_rejected_but_race_allowed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             p_path = _write_two_account_fixture(os.path.join(tmp, "profiles.json"))
@@ -12555,18 +12681,51 @@ class V043HardeningRegressionTest(unittest.TestCase):
                 mock.patch.object(image, "extract_krea2_spec", return_value={"env": {}, "model_id": "model", "work_dir": "/content/image"}),
                 mock.patch.object(image._llama, "resolve_account_credentials", return_value=("unused", "", "Pro")),
                 mock.patch.object(image._llama, "_load_colab_mcp_client"),
-                mock.patch.object(image._llama, "ensure_hook_session", return_value="session"),
+                mock.patch.object(image._llama, "ensure_hook_session", return_value="session") as ensure,
+                mock.patch.object(image._llama, "run_remote_prepull") as prepull,
                 mock.patch.object(image._llama, "_host_hf_token", return_value=""),
                 mock.patch.object(image._llama, "_emit_log") as log,
                 mock.patch.object(image._llama, "_safe_cleanup_hook_mcp") as cleanup,
                 mock.patch.object(image, "_upload_server_code") as upload,
                 mock.patch.object(image._llama, "_mcp_exec_checked", return_value="ready") as execute,
             ):
-                self.assertEqual(image.main(["runtime", "--phase", "cutover", "--account", "primary_pro"]), 2)
-                upload.assert_not_called()
-                execute.assert_not_called()
-                cleanup.assert_called_once()
-                self.assertIn("krea2 requires KREA2_MCP_TOKEN", str(log.call_args_list))
+                for phase in ("cutover", "full"):
+                    for action in (ensure, prepull, execute, cleanup):
+                        action.reset_mock()
+                    with self.subTest(phase=phase):
+                        self.assertEqual(image.main(["runtime", "--phase", phase, "--account", "primary_pro"]), 2)
+                        prepull.assert_not_called()
+                        ensure.assert_not_called()
+                        upload.assert_not_called()
+                        execute.assert_not_called()
+                        cleanup.assert_not_called()  # No client/session was opened.
+                        self.assertIn("krea2 requires KREA2_MCP_TOKEN", str(log.call_args_list))
+                for phase in ("prepull", "rollback"):
+                    for action in (ensure, prepull, execute, cleanup):
+                        action.reset_mock()
+                    with self.subTest(phase=phase):
+                        self.assertEqual(image.main(["runtime", "--phase", phase, "--account", "primary_pro"]), 0)
+                        self.assertEqual(ensure.call_count, 1)
+                        self.assertEqual(prepull.call_count, int(phase == "prepull"))
+                        self.assertEqual(execute.call_count, int(phase == "rollback"))
+                        upload.assert_not_called()
+                        cleanup.assert_called_once()
+                        for action in (ensure, prepull, execute, cleanup):
+                            action.reset_mock()
+            for raw, expected in (
+                ("sec#ret", "sec#ret"), ("sec#ret # note", "sec#ret"),
+                ('"sec#ret" # comment', "sec#ret"), ('"file tok"', "file tok"),
+                ("'sq tok'", "sq tok"), ("0#1", "0#1"), ("$(id)", "$(id)"),
+                ("good;rm", ""), ("# comment", ""), ("", ""),
+            ):
+                for prefix in ("", "export ", "export\t"):
+                    with self.subTest(raw=raw, prefix=prefix), mock.patch.dict(os.environ, {}, clear=True):
+                        pathlib.Path(tmp, ".env").write_text(prefix + "KREA2_MCP_TOKEN=" + raw + "\n", encoding="utf-8")
+                        captured = io.StringIO()
+                        with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
+                            value = image._host_env_value("KREA2_MCP_TOKEN")
+                        self.assertEqual(value, expected)
+                        self.assertEqual(captured.getvalue(), "")
             for host, dotenv, profile_env, expected in (
                 ({"KREA2_MCP_TOKEN": "host-test-value"}, "", {}, {"KREA2_MCP_TOKEN": "host-test-value"}),
                 ({}, 'export KREA2_MCP_TOKEN="file-test-value"\n', {}, {"KREA2_MCP_TOKEN": "file-test-value"}),
@@ -12642,7 +12801,7 @@ class V043HardeningRegressionTest(unittest.TestCase):
                 pass
             def do_GET(self):
                 state["paths"].append(self.path)
-                body = json.dumps(state["body"]).encode()
+                body = state["body"].encode() if isinstance(state["body"], str) else json.dumps(state["body"]).encode()
                 self.send_response(state["code"])
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -12671,11 +12830,22 @@ class V043HardeningRegressionTest(unittest.TestCase):
                 (503, {"loaded": False, "load_error": "failed"}, False, "B"),
                 (200, {"loaded": True, "load_error": "failed"}, False, "B"),
                 (503, {"loaded": False}, False, "L"),
+                (200, {"loaded": False}, False, "L"),
                 (200, {"loaded": None}, False, "L"),
                 (200, {"loaded": True}, True, "H"),
+                (200, {"status": "ready"}, True, "H"),
+                (200, {"loaded": True, "load_error": " "}, True, "H"),
+                (200, "ready", True, "H"),
+                (200, "", True, "H"),
             ):
                 with self.subTest(code=code, body=body):
                     state.update(code=code, body=body, paths=[])
+                    with self.subTest(check="telegram-readiness"):
+                        ok, info = tg_bot.check_health(port, timeout=1, path="/ready")
+                        self.assertEqual(ok, ready, info)
+                        if code == 200 and not ready:
+                            self.assertTrue(info.startswith("load_error:" if body.get("load_error") else "loading:"), info)
+                    state["paths"].clear()
                     with self.subTest(check="common-readiness"):
                         self.assertEqual(kestrel_common._http_probe_ready(port, "/ready", 1), ready)
                     (state_dir / "tunnel-fails").write_text("1\n", encoding="utf-8")

@@ -1410,11 +1410,7 @@ def run_cmd(cmd: list[str], env: dict[str, str] | None = None, timeout: int = 30
 
 
 def _resolve_profile_health_path(profile: dict | None) -> str:
-    ls = profile.get("llama_server") if isinstance(profile, dict) else None
-    hp = str(ls.get("health_path") or "").strip() if isinstance(ls, dict) else ""
-    ce = str(ls.get("check_endpoint") or "").strip() if isinstance(ls, dict) else ""
-    path = hp or ce or "/health"
-    return path if path.startswith("/") else f"/{path}"
+    return kestrel_common._profile_health_path(profile) or "/health"
 
 
 def _resolve_slot_health_path(slot: str, profile: dict) -> str:
@@ -1437,6 +1433,16 @@ def check_health(port: int, timeout: float = 3.0, path: str = "/health") -> tupl
     try:
         body = r.text.strip()
         if r.status_code == 200:
+            try:
+                parsed = json.loads(body) if body else None
+            except ValueError:
+                parsed = None
+            if isinstance(parsed, dict):
+                err = str(parsed.get("load_error") or "").strip()
+                if err:
+                    return False, f"load_error: {err[:120]}"
+                if "loaded" in parsed and parsed.get("loaded") is not True:
+                    return False, f"loading: {body[:120]}"
             return True, body
         return False, f"HTTP {r.status_code}: {body[:120]}"
     finally:
@@ -2545,9 +2551,11 @@ def _task_extra_local_ports(td: dict | None, profiles: dict | None = None) -> li
     """
     if not isinstance(td, dict):
         return []
-    ports = kestrel_common.normalize_port_list(td.get("extra_local_ports"))
-    if ports:
-        return ports
+    raw_ports = td.get("extra_local_ports")
+    if isinstance(raw_ports, (list, tuple)):
+        return kestrel_common.normalize_port_list(raw_ports)
+    if "extra_local_ports" in td and raw_ports is not None:
+        return []
     nested_ports: list[int] = []
     for sub_key in ("llama_server", "krea2"):
         sub = td.get(sub_key)

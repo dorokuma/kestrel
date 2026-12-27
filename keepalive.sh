@@ -889,6 +889,8 @@ trigger_slot_tunnel_self_heal(){
   ( exec 9>&-; KESTREL_TUNNEL_SELF_HEAL=1 "$MCP_PY" "$hs_py" --slot "$M" --profile "$_tw_prof" --ka-dir "$KA" --force --notify-tg </dev/null >/dev/null 2>&1 & )
 }
 
+# Host swap health_path requires llama_swap_hook.py; unlike hot_swap, these
+# probes never synthesize /upstream/<model>/health.
 resolve_slot_tunnel_probe_path(){
   "${MCP_PY:-python3}" - "$KA/profiles.json" "$KA/state/tasks/$M.json" "$1" <<'PY' 2>/dev/null
 import json, os, pathlib, sys

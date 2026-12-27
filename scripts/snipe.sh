@@ -461,7 +461,8 @@ if _deferred:
             except (TypeError, ValueError):
                 continue
     deferred_health_wait_sec = int(max(1200, base))
-# Same path precedence as kestrel_common / hot_swap / keepalive.
+# Host precedence matches kestrel_common / keepalive / tg_bot. Swap health_path
+# requires llama_swap_hook.py; hosts never synthesize hot_swap's /upstream path.
 def _hp_norm(v):
     s = str(v or "").strip()
     if not s:
@@ -705,6 +706,16 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
         })
     if dmode == "keepalive_only":
         data["profile_snapshot"] = None
+    elif dmode == "deploy":
+        try:
+            with open(os.path.join(ka, "profiles.json"), encoding="utf-8") as pf:
+                cfg = json.load(pf)
+        except (OSError, ValueError):
+            cfg = {}
+        profiles = cfg.get("profiles") if isinstance(cfg, dict) else None
+        live_prof = profiles.get(pid) if isinstance(profiles, dict) else None
+        if isinstance(live_prof, dict) and live_prof:
+            data["profile_snapshot"] = dict(live_prof)
     data["status"] = t_status
     data["updated_at"] = time.time()
     if t_rt:
@@ -967,8 +978,9 @@ def _task_extras(td):
                 continue
             if 1 <= ep <= 65535 and ep not in out:
                 out.append(ep)
-        if out:
-            return out
+        return out  # Explicit empty lists are authoritative too.
+    if "extra_local_ports" in td and raw_e is not None:
+        return []
     snap = td.get("profile_snapshot")
     if isinstance(snap, dict):
         ex = _profile_extras(snap)
@@ -1084,6 +1096,9 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
         "race_id": race_id, "race_peers": peers.split() if peers else [], "log_file": logf,
         "status": keep_st, "updated_at": time.time(),
     })
+    live_prof = _raw_profs.get(pid) if isinstance(_raw_profs, dict) else None
+    if dmode == "deploy" and isinstance(live_prof, dict) and live_prof:
+        my_td["profile_snapshot"] = dict(live_prof)
     fd, tmp = tempfile.mkstemp(prefix=f".{slot}.", dir=tasks_dir)
     try:
         os.fchmod(fd, 0o600)

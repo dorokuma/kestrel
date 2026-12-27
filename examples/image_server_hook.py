@@ -33,6 +33,7 @@ import base64
 import hashlib
 import json
 import os
+import re
 import shlex
 import sys
 
@@ -698,10 +699,18 @@ def _host_env_value(key: str) -> str:
     try:
         with open(os.path.join(_llama.KA_DIR, ".env"), encoding="utf-8") as source:
             for line in source:
-                name, sep, raw = line.strip().removeprefix("export ").partition("=")
+                name, sep, raw = re.sub(r"^export\s+", "", line.strip()).partition("=")
                 if sep and name.strip() == key:
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    quoted = raw.startswith(('"', "'"))
+                    if not quoted:
+                        raw = re.sub(r"\s+#.*$", "", raw).strip()
+                        if raw.startswith("#") or re.search(r"(?<!\\)(?:\\\\)*;", raw):
+                            continue
                     try:
-                        parts = shlex.split(raw, comments=True)
+                        parts = shlex.split(raw, comments=quoted)
                     except ValueError:
                         continue
                     if len(parts) == 1 and parts[0]:
@@ -734,6 +743,11 @@ def main(argv: list[str] | None = None) -> int:
     raw_ph = str(ns.phase or os.environ.get("KESTREL_DEPLOY_PHASE") or "full").strip().lower()
     phase = raw_ph if raw_ph in VALID_PHASES else "full"
     spec = extract_krea2_spec(active_pid, active_prof, local_port=int(ns.local_port), allow_empty_cmd=(phase == "rollback"))
+    if phase in ("full", "cutover"):
+        auth_ok, auth_error = resolve_krea2_auth_env(spec)
+        if not auth_ok:
+            _llama._emit_log(f"ERROR: {auth_error}", ns.log_file)
+            return 2
     eff_acct = str(ns.account or "").strip() or _llama._resolve_default_account()
     token_file, quota_project, tier = _llama.resolve_account_credentials(eff_acct)
     mcp = _llama._load_colab_mcp_client(token_file, quota_project)
@@ -760,10 +774,6 @@ def main(argv: list[str] | None = None) -> int:
             hf = _llama._host_hf_token()
             if hf:
                 spec["env"]["HF_TOKEN"] = hf
-        auth_ok, auth_error = resolve_krea2_auth_env(spec)
-        if not auth_ok:
-            _llama._emit_log(f"ERROR: {auth_error}", ns.log_file)
-            return 2
         _upload_server_code(mcp, session, spec["work_dir"])
         _llama._emit_log(f"STAGE=start_krea2_server phase={phase} profile={active_pid} model={spec['model_id']}", ns.log_file)
         out = _llama._mcp_exec_checked(mcp, session, _build_cutover_code(spec, force=bool(ns.force)))
