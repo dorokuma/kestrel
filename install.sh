@@ -95,10 +95,12 @@ if [ "$UPGRADE_MODE" -eq 1 ]; then
     VERSION CHANGELOG.md README.md README.zh-CN.md AGENTS.md Makefile requirements.txt
     .env.example profiles.example.json LICENSE
     keepalive.sh install.sh
-    bin/colab_keyring.py bin/colab_mcp.py bin/colab_token.py
+    bin/colab_keyring.py bin/colab_mcp.py bin/colab_token.py bin/snipe_probe_round.py
     bin/mcp_lib.sh bin/mcp_acct.sh bin/tg_notify.sh bin/kestrel-login
     scripts/snipe.sh scripts/tg_bot.py scripts/hot_swap.py scripts/check_docs.py scripts/release-check.sh
+    scripts/bootstrap_qwen4_g4_basalt_dual.py scripts/prepull/krea2-nsfw-l4.sh
     examples/post_boot_hook.py examples/llama_server_hook.py examples/llama_swap_hook.py
+    examples/image_server_hook.py examples/remote/krea2_server.py
     deploy/systemd/kestrel-keepalive.service deploy/systemd/kestrel-bot.service deploy/systemd/kestrel-sniper@.service
     .github/workflows/ci.yml
     assets/hero-dark.svg assets/hero-light.svg assets/logo-dark.svg assets/logo-light.svg
@@ -560,7 +562,7 @@ fi
 
 mkdir -p "$KA/accounts" "$KA/logs" "$KA/state/tasks" "$KA/state/races" "$KA/want" "$KA/bound" "$KA/dead"
 chmod 700 "$KA/accounts" "$KA/state"
-for _exec_rel in keepalive.sh bin/kestrel-login bin/mcp_acct.sh bin/tg_notify.sh scripts/snipe.sh scripts/tg_bot.py scripts/hot_swap.py scripts/release-check.sh examples/post_boot_hook.py examples/llama_server_hook.py examples/llama_swap_hook.py; do
+for _exec_rel in install.sh keepalive.sh bin/kestrel-login bin/mcp_acct.sh bin/tg_notify.sh bin/snipe_probe_round.py scripts/snipe.sh scripts/tg_bot.py scripts/hot_swap.py scripts/release-check.sh scripts/bootstrap_qwen4_g4_basalt_dual.py scripts/prepull/krea2-nsfw-l4.sh examples/post_boot_hook.py examples/llama_server_hook.py examples/llama_swap_hook.py examples/image_server_hook.py examples/remote/krea2_server.py; do
   if [ -f "$KA/$_exec_rel" ]; then
     chmod 755 "$KA/$_exec_rel"
   fi

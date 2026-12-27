@@ -3585,6 +3585,7 @@ class KestrelOpenSourceReleaseContractTest(unittest.TestCase):
         import socketserver
         import subprocess as sp
         import threading
+        import threading
         import time
         import hot_swap
 
@@ -10559,12 +10560,14 @@ class GateFixRegressionTest(unittest.TestCase):
 
         # -- full cutover body: M1=200 healthy, M2=503 -> --force cutover rebuilds --
         srv_py = (
-            "import http.server, pathlib, sys\n"
+            "import http.server, os, pathlib, sys\n"
             "port, flag = int(sys.argv[1]), sys.argv[2]\n"
             "class H(http.server.BaseHTTPRequestHandler):\n"
             "    def log_message(self, *a): pass\n"
             "    def do_GET(self):\n"
-            "        if pathlib.Path(flag).exists():\n"
+            "        fp = pathlib.Path(flag)\n"
+            "        fault = fp.exists() and (fp.read_text(encoding='utf-8').strip() in ('503', str(os.getppid())))\n"
+            "        if fault:\n"
             "            code, b = 503, b''\n"
             "        else:\n"
             "            b = b'{\"loaded\": true}'; code = 200\n"
@@ -10624,7 +10627,7 @@ class GateFixRegressionTest(unittest.TestCase):
 
             # M2 flips to 503 while M1 stays 200: a --force cutover must NOT reuse
             # via same_server_spec (old single-port probe would have kept it).
-            pathlib.Path(flag2).write_text("503", encoding="utf-8")
+            pathlib.Path(flag2).write_text(str(spid1), encoding="utf-8")
             spid2 = int(_run_cutover(True))
             fixture_targets.append(spid2)
             self.assertNotEqual(spid2, spid1, "M2=503 must force a rebuild instead of same-spec reuse")
@@ -14051,6 +14054,348 @@ class V043HardeningRegressionTest(unittest.TestCase):
             r_s3b = sp.run(["bash", "-c", script_s3], capture_output=True, text=True, timeout=30)
             self.assertIn("IDLE_EXEMPT_NO", r_s3b.stdout, r_s3b.stderr)
 
+
+class Stage3AuditHardeningRegressionTest(unittest.TestCase):
+    """Regression coverage for Stage 3 audit fixes (#4, #5, #6, #7, #8)."""
+
+    def test_issue4_install_upgrade_managed_files_cover_release_check_and_chmod(self) -> None:
+        install_txt = pathlib.Path(_REPO_ROOT, "install.sh").read_text(encoding="utf-8")
+        rel_txt = pathlib.Path(_REPO_ROOT, "scripts/release-check.sh").read_text(encoding="utf-8")
+
+        m_req = re.search(r"REQ_FILES=\((.*?)\)", rel_txt, re.S)
+        m_exec = re.search(r"EXEC_FILES=\((.*?)\)", rel_txt, re.S)
+        m_up = re.search(r"UPGRADE_MANAGED_FILES=\((.*?)\)", install_txt, re.S)
+        m_ch = re.search(r"for _exec_rel in ([^;]+); do", install_txt)
+        self.assertIsNotNone(m_req)
+        self.assertIsNotNone(m_exec)
+        self.assertIsNotNone(m_up)
+        self.assertIsNotNone(m_ch)
+
+        req_files = set(m_req.group(1).split())
+        exec_files = set(m_exec.group(1).split())
+        managed_files = set(m_up.group(1).split())
+        chmod_files = set(m_ch.group(1).split())
+
+        missing_req = req_files - managed_files
+        self.assertEqual(missing_req, set(), f"UPGRADE_MANAGED_FILES missing REQ_FILES: {missing_req}")
+        missing_exec = exec_files - chmod_files
+        self.assertEqual(missing_exec, set(), f"install.sh chmod 755 loop missing EXEC_FILES: {missing_exec}")
+
+        expected_new = {
+            "bin/snipe_probe_round.py",
+            "examples/image_server_hook.py",
+            "examples/remote/krea2_server.py",
+            "scripts/bootstrap_qwen4_g4_basalt_dual.py",
+            "scripts/prepull/krea2-nsfw-l4.sh",
+        }
+        self.assertTrue(expected_new.issubset(managed_files), f"missing in UPGRADE_MANAGED_FILES: {expected_new - managed_files}")
+        self.assertTrue(expected_new.issubset(chmod_files), f"missing in chmod loop: {expected_new - chmod_files}")
+        for rel in expected_new:
+            self.assertTrue(pathlib.Path(_REPO_ROOT, rel).is_file(), f"managed file missing on disk: {rel}")
+
+    def test_issue5_hot_swap_image_server_cross_hook_and_remote_krea2_cleanup(self) -> None:
+        from types import SimpleNamespace
+        import hot_swap
+        # 1) _REMOTE_KEEPALIVE_CLEANUP_CODE cleans /content/krea2 and matches uvicorn + krea2/server.py
+        cleanup_src = hot_swap._REMOTE_KEEPALIVE_CLEANUP_CODE
+        self.assertIn("/content/krea2", cleanup_src)
+        ns: dict = {}
+        # Extract _matches_rollback_target from _REMOTE_KEEPALIVE_CLEANUP_CODE
+        fn_start = cleanup_src.index("def _matches_rollback_target")
+        fn_end = cleanup_src.index("for entry in", fn_start)
+        exec("import os\n" + cleanup_src[fn_start:fn_end], ns)
+        matcher = ns["_matches_rollback_target"]
+        self.assertTrue(matcher(b"/content/krea2/.venv/bin/uvicorn\x00server:app\x00--port\x0018080"))
+        self.assertTrue(matcher(b"/content/krea2/.venv/bin/python\x00-m\x00uvicorn\x00server:app"))
+        self.assertTrue(matcher(b"/content/krea2/.venv/bin/python\x00/content/krea2/server.py\x00--port\x0018080"))
+        self.assertFalse(matcher(b"/usr/bin/python3\x00/tmp/unrelated.py"))
+
+        # 2) Cross-hook transition from image_server_hook.py -> llama_server_hook.py triggers rollback cleanup
+        plan = SimpleNamespace(ka_dir="/tmp/fake", slot="pro-slot-01")
+        krea_prof = {"deploy_script": "examples/image_server_hook.py", "krea2": {"listen_port": 18080}}
+        llm_prof = {"deploy_script": "examples/llama_server_hook.py", "llama_server": {"listen_port": 18080}}
+        with (
+            mock.patch.object(hot_swap, "_cleanup_remote_keepalive_rollback") as m_rb,
+            mock.patch.object(hot_swap, "_cleanup_host_relay_port") as m_port,
+        ):
+            hot_swap._cleanup_cross_hook_transition(
+                plan, krea_prof, "examples/image_server_hook.py", 18095,
+                llm_prof, "examples/llama_server_hook.py", 18090,
+            )
+            self.assertEqual(m_rb.call_count, 1)
+            m_port.assert_called_once_with("/tmp/fake", "pro-slot-01", 18095)
+
+        # Transition from llama_server -> image_server also triggers remote cleanup
+        with (
+            mock.patch.object(hot_swap, "_cleanup_remote_keepalive_rollback") as m_rb,
+            mock.patch.object(hot_swap, "_cleanup_host_relay_port"),
+        ):
+            hot_swap._cleanup_cross_hook_transition(
+                plan, llm_prof, "examples/llama_server_hook.py", 18090,
+                krea_prof, "examples/image_server_hook.py", 18095,
+            )
+            self.assertEqual(m_rb.call_count, 1)
+
+        # Same image_server -> image_server does NOT wipe remote via keepalive rollback
+        with (
+            mock.patch.object(hot_swap, "_cleanup_remote_keepalive_rollback") as m_rb,
+            mock.patch.object(hot_swap, "_cleanup_host_relay_port"),
+        ):
+            hot_swap._cleanup_cross_hook_transition(
+                plan, krea_prof, "examples/image_server_hook.py", 18095,
+                krea_prof, "examples/image_server_hook.py", 18095,
+            )
+            self.assertEqual(m_rb.call_count, 0)
+
+    def test_issue6_extra_local_ports_persisted_claimed_protected_and_cleaned(self) -> None:
+        import subprocess as sp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for sub in ("want", "bound", "dead", "logs", "state/tasks", "state/races"):
+                os.makedirs(os.path.join(tmp, sub), exist_ok=True)
+            dual_prof = {
+                "id": "dual-g4",
+                "name": "Dual G4",
+                "deploy_script": "examples/llama_server_hook.py",
+                "local_port": 18090,
+                "extra_local_ports": [18091],
+                "llama_server": {"listen_port": 18080, "extra_listen_ports": [18081], "extra_local_ports": [18091]},
+            }
+            scfg = {"short_label": "G4", "variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD"}
+
+            with mock.patch.object(tg_bot, "KA_DIR", tmp):
+                # 1) Cold-start task payload persists extra_local_ports
+                payload = tg_bot._build_sniping_task_payload(
+                    "pro-slot-01", dual_prof, "pro", "Pro", "g4", scfg, True, "deploy", 18090, "examples/llama_server_hook.py", "", []
+                )
+                self.assertEqual(payload["local_port"], 18090)
+                self.assertEqual(payload["extra_local_ports"], [18091])
+
+                # Persist slot-01 task as active and slot-02 task stopped
+                pathlib.Path(tmp, "want", "pro-slot-01").write_text("1\n", encoding="utf-8")
+                pathlib.Path(tmp, "bound", "pro-slot-01").write_text("runtimes/rt-1\n", encoding="utf-8")
+                payload["status"] = "online"
+                pathlib.Path(tmp, "state", "tasks", "pro-slot-01.json").write_text(json.dumps(payload), encoding="utf-8")
+
+                # 2) _collect_claimed_ports includes both primary and extra_local_ports
+                claimed = tg_bot._collect_claimed_ports()
+                self.assertIn(18090, claimed)
+                self.assertIn(18091, claimed)
+
+                # 3) _clean_unused_slot_port protects active extra_local_ports from being killed by another slot
+                all_accts = {
+                    "pro": {"id": "pro", "tier": "Pro", "slot_prefix": "pro-slot", "slot": "pro-slot-01", "token_file": "", "quota_project": ""},
+                    "other": {"id": "other", "tier": "Pro", "slot_prefix": "other-slot", "slot": "other-slot-01", "token_file": "", "quota_project": ""},
+                }
+                with mock.patch.object(tg_bot, "cleanup_relay_port") as m_clean, mock.patch.object(tg_bot, "check_health", return_value=(True, 200)):
+                    tg_bot._clean_unused_slot_port("other-slot-01", 18091, dual_prof, all_accts)
+                    m_clean.assert_not_called()
+
+                # 4) _collect_owned_ports_for_accounts collects both primary & extra_local_ports and respects foreign extra_local_ports
+                owned_pro = tg_bot._collect_owned_ports_for_accounts(["pro"], {"pro": ["pro-slot-01"]}, dual_prof, all_accts)
+                self.assertEqual(set(owned_pro), {18090, 18091})
+                owned_other = tg_bot._collect_owned_ports_for_accounts(["other"], {"other": ["other-slot-01"]}, dual_prof, all_accts)
+                self.assertNotIn(18091, owned_other)
+
+                # 5) _finalize_bound_slot_down calls cleanup_slot_all_ports (cleaning both 18090 and 18091)
+                with (
+                    mock.patch.object(tg_bot, "collect_protected_runtimes", return_value=(True, set())),
+                    mock.patch.object(tg_bot, "_release_bound_slot_runtime", return_value=(["rt-1"], [])),
+                    mock.patch.object(tg_bot, "cleanup_relay_port") as m_clean,
+                ):
+                    pathlib.Path(tmp, "want", "pro-slot-01").unlink()
+                    tg_bot._finalize_bound_slot_down("pro", "pro-slot-01", "runtimes/rt-1", 18090, dual_prof, all_accts, "/bin/true", "", "")
+                    cleaned_ports = {call.args[0] for call in m_clean.call_args_list}
+                    self.assertEqual(cleaned_ports, {18090, 18091})
+
+            # 6) snipe.sh --print-config extracts EXTRA_LOCAL_PORTS and allocate_or_confirm_deploy_port avoids claimed extra ports
+            prof_cfg = {
+                "active_profile": "dual-g4",
+                "active_account": "pro",
+                "accounts": {"pro": {"tier": "Pro", "slot": "pro-slot-01"}},
+                "profiles": {"dual-g4": dual_prof},
+            }
+            pathlib.Path(tmp, "profiles.json").write_text(json.dumps(prof_cfg), encoding="utf-8")
+            env = dict(os.environ, KESTREL_HOME=tmp, KA_DIR=tmp, KESTREL_VENV_PY=sys.executable, KESTREL_BIN_DIR=os.path.join(_REPO_ROOT, "bin"))
+            res = sp.run(
+                ["bash", os.path.join(_REPO_ROOT, "scripts/snipe.sh"), "--slot", "pro-slot-01", "--print-config"],
+                capture_output=True, text=True, env=env, timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("EXTRA_LOCAL_PORTS=18091", res.stdout)
+
+            # 7) snipe.sh allocate_or_confirm_deploy_port skips another slot's extra_local_ports and persists own extra_local_ports
+            pathlib.Path(tmp, "want", "slot-a").write_text("1\n", encoding="utf-8")
+            pathlib.Path(tmp, "state", "tasks", "slot-a.json").write_text(
+                json.dumps({"slot": "slot-a", "status": "online", "local_port": 18090, "extra_local_ports": [18091]}),
+                encoding="utf-8",
+            )
+            snipe_src = pathlib.Path(_REPO_ROOT, "scripts/snipe.sh").read_text(encoding="utf-8")
+            m_alloc = re.search(r"allocate_or_confirm_deploy_port\(\) \{.*?\n\}", snipe_src, re.S)
+            self.assertIsNotNone(m_alloc)
+            alloc_script = (
+                f'KA="{tmp}"; VENV_PY="{sys.executable}"; DEPLOY_MODE="deploy"; SLOT="slot-b"; '
+                f'LOCAL_PORT=18091; RACE_ID=""; PROFILE_ID="dual-g4"; ACCT="pro"; TIER="Pro"; '
+                f'SPEC_ID="g4"; SPEC_LABEL="G4"; VARIANT="VARIANT_GPU"; GPU="G4"; SHAPE="SHAPE_STANDARD"; '
+                f'RACE_PEERS=""; LOG="{tmp}/logs/slot-b.log"; SUPPORTS_DEPLOY=1; '
+                f'DEPLOY_PY="examples/llama_server_hook.py"; EXTRA_LOCAL_PORTS="18095"; '
+                + m_alloc.group(0)
+                + '\nallocate_or_confirm_deploy_port\necho "CHOSEN=$LOCAL_PORT"\n'
+            )
+            res_alloc = sp.run(["bash", "-c", alloc_script], capture_output=True, text=True, timeout=15)
+            self.assertEqual(res_alloc.returncode, 0, res_alloc.stdout + res_alloc.stderr)
+            self.assertNotIn("CHOSEN=18090", res_alloc.stdout)
+            self.assertNotIn("CHOSEN=18091", res_alloc.stdout)
+            slot_b_td = json.loads(pathlib.Path(tmp, "state", "tasks", "slot-b.json").read_text(encoding="utf-8"))
+            self.assertEqual(slot_b_td.get("extra_local_ports"), [18095])
+
+    def test_issue7_llama_hook_and_snipe_reject_loaded_false_and_check_extra_ports(self) -> None:
+        import http.server
+        import socketserver
+        import subprocess as sp
+        import threading
+
+        # 1) llama_server_hook non-deferred loop uses probe_http_200 and iterates extra_listen_ports
+        hook_src = pathlib.Path(_REPO_ROOT, "examples/llama_server_hook.py").read_text(encoding="utf-8")
+        self.assertIn('check_ports = [listen_port] + [p for p in _norm_spec_listen_ports(spec.get("extra_listen_ports"))', hook_src)
+        self.assertNotIn("if int(resp.status) == 200:\n                        ready = True", hook_src)
+
+        # 2) snipe.sh probe_local_http_health rejects {"loaded": false}, checks extra port, and fail-fasts on 503 load_error (rc=42)
+        state = {"p1": (200, '{"loaded": false}'), "p2": (200, '{"loaded": true}')}
+
+        def make_handler(key: str):
+            class _H(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    code, body = state[key]
+                    data = body.encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                def log_message(self, *args):
+                    pass
+            return _H
+
+        class _ReuseTCPServer(socketserver.TCPServer):
+            allow_reuse_address = True
+
+        s1 = _ReuseTCPServer(("127.0.0.1", 0), make_handler("p1"))
+        s2 = _ReuseTCPServer(("127.0.0.1", 0), make_handler("p2"))
+        t1 = threading.Thread(target=s1.serve_forever, daemon=True)
+        t2 = threading.Thread(target=s2.serve_forever, daemon=True)
+        t1.start(); t2.start()
+        try:
+            p1, p2 = s1.server_address[1], s2.server_address[1]
+            snipe_src = pathlib.Path(_REPO_ROOT, "scripts/snipe.sh").read_text(encoding="utf-8")
+            m_fn = re.search(r"probe_local_http_health\(\) \{.*?\n\}", snipe_src, re.S)
+            self.assertIsNotNone(m_fn)
+            fn_code = m_fn.group(0)
+
+            def run_probe(extra_arg: str) -> sp.CompletedProcess:
+                script = f'VENV_PY="{sys.executable}"\n{fn_code}\nprobe_local_http_health "{p1}" 3 "/health" "{extra_arg}"\n'
+                return sp.run(["bash", "-c", script], capture_output=True, text=True, timeout=15)
+
+            # Primary loaded:false -> rejected (rc != 0)
+            self.assertNotEqual(run_probe(str(p2)).returncode, 0)
+            # Primary loaded:true, extra loaded:false -> rejected
+            state["p1"] = (200, '{"loaded": true}')
+            state["p2"] = (200, '{"loaded": false}')
+            self.assertNotEqual(run_probe(str(p2)).returncode, 0)
+            # Both loaded:true -> rc == 0
+            state["p2"] = (200, '{"loaded": true}')
+            self.assertEqual(run_probe(str(p2)).returncode, 0)
+            # 503 with load_error -> fail-fast rc == 42
+            state["p1"] = (503, '{"loaded": false, "load_error": "CUDA OOM while loading weights"}')
+            r_fatal = run_probe("")
+            self.assertEqual(r_fatal.returncode, 42, r_fatal.stdout + r_fatal.stderr)
+            self.assertIn("CUDA OOM", r_fatal.stderr)
+        finally:
+            s1.shutdown(); s2.shutdown()
+            s1.server_close(); s2.server_close()
+
+    def test_issue8_image_hook_fail_fast_deferred_health_and_krea2_job_eviction(self) -> None:
+        import hot_swap
+        import http.server
+        import importlib.util
+        import socketserver
+        import threading
+        import time
+
+        # 1) image_server_hook spec defaults deferred_health=True, honors explicit False, and _probe_krea2_health detects 503 load_error
+        img_mod_spec = importlib.util.spec_from_file_location("kestrel_image_server_hook", os.path.join(_REPO_ROOT, "examples/image_server_hook.py"))
+        img_mod = importlib.util.module_from_spec(img_mod_spec)
+        img_mod_spec.loader.exec_module(img_mod)
+        k2_prof = {"krea2": {"cmd": "python server.py", "listen_port": 18080}}
+        spec_def = img_mod.extract_krea2_spec("krea2-l4", k2_prof)
+        self.assertTrue(spec_def["deferred_health"])
+        spec_sync = img_mod.extract_krea2_spec("krea2-l4", {"krea2": {"cmd": "python server.py", "deferred_health": False}})
+        self.assertFalse(spec_sync["deferred_health"])
+        self.assertTrue(hot_swap._profile_defers_health(k2_prof))
+        self.assertFalse(hot_swap._profile_defers_health({"krea2": {"deferred_health": False}}))
+
+        # Test _probe_krea2_health inside _REMOTE_CUTOVER_BODY against a real local 503 load_error HTTP server
+        body_src = img_mod._REMOTE_CUTOVER_BODY
+        fn_start = body_src.index("def _probe_krea2_health")
+        fn_end = body_src.index("if same_server:", fn_start)
+        pns: dict = {}
+        exec("import json, urllib.error, urllib.request\n" + body_src[fn_start:fn_end], pns)
+        probe_fn = pns["_probe_krea2_health"]
+
+        class _ErrH(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                data = b'{"loaded": false, "load_error": "missing safetensors weight"}'
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+            def log_message(self, *args):
+                pass
+
+        class _ReuseTCPServer(socketserver.TCPServer):
+            allow_reuse_address = True
+
+        srv = _ReuseTCPServer(("127.0.0.1", 0), _ErrH)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/health"
+            ok, err = probe_fn(url, timeout=2.0)
+            self.assertFalse(ok)
+            self.assertIn("missing safetensors weight", err)
+            # hot_swap._wait_local_health also fail-fasts immediately without waiting full timeout
+            t0 = time.monotonic()
+            res_wait = hot_swap._wait_local_health(
+                srv.server_address[1], {"krea2": {"deferred_health": True, "startup_timeout_sec": 1200}}
+            )
+            self.assertFalse(res_wait)
+            self.assertLess(time.monotonic() - t0, 3.0)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 2) krea2_server.py clears _params in _run_job finally and enforces bounded MAX_JOB_HISTORY eviction
+        krea_src = pathlib.Path(_REPO_ROOT, "examples/remote/krea2_server.py").read_text(encoding="utf-8")
+        self.assertIn('record.pop("_params", None)', krea_src)
+        self.assertIn("MAX_JOB_HISTORY = 200", krea_src)
+        # Execute _prune_jobs_locked logic directly (krea2_server imports optional torch/fastapi at top level)
+        p_start = krea_src.index("MAX_JOB_HISTORY = 200")
+        p_end = krea_src.index("_job_queue:", p_start)
+        kns: dict = {}
+        exec("import threading\nfrom typing import Any\n" + krea_src[p_start:p_end], kns)
+        jobs = kns["_jobs"]
+        prune = kns["_prune_jobs_locked"]
+        for i in range(215):
+            jobs[f"done-{i}"] = {"job_id": f"done-{i}", "status": "done"}
+        jobs["active-1"] = {"job_id": "active-1", "status": "running"}
+        jobs["active-2"] = {"job_id": "active-2", "status": "queued"}
+        prune()
+        self.assertEqual(len(jobs), 200)
+        self.assertIn("active-1", jobs)
+        self.assertIn("active-2", jobs)
+        self.assertNotIn("done-0", jobs)
+        self.assertIn("done-214", jobs)
 
 if __name__ == "__main__":
     unittest.main()

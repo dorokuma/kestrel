@@ -2511,6 +2511,31 @@ def _load_profiles_for_task_fallback() -> dict:
         return {}
 
 
+def _extract_extra_local_ports(mapping: dict | None, exclude_port: int = 0) -> list[int]:
+    if not isinstance(mapping, dict):
+        return []
+    blocks: list[dict] = [mapping]
+    for sub_key in ("llama_server", "krea2", "profile_snapshot"):
+        sub = mapping.get(sub_key)
+        if isinstance(sub, dict):
+            blocks.append(sub)
+            for nested_key in ("llama_server", "krea2"):
+                nested = sub.get(nested_key)
+                if isinstance(nested, dict):
+                    blocks.append(nested)
+    out: list[int] = []
+    for blk in blocks:
+        raw = blk.get("extra_local_ports")
+        if not isinstance(raw, (list, tuple)):
+            continue
+        for item in raw:
+            with contextlib.suppress(TypeError, ValueError):
+                p = int(item)
+                if 1 <= p <= 65535 and p != exclude_port and p not in out:
+                    out.append(p)
+    return out
+
+
 def _task_extra_local_ports(td: dict | None, profiles: dict | None = None) -> list[int]:
     """A task's extra_local_ports, falling back to its profile for v0.4.2 tasks.
 
@@ -2523,6 +2548,15 @@ def _task_extra_local_ports(td: dict | None, profiles: dict | None = None) -> li
     ports = kestrel_common.normalize_port_list(td.get("extra_local_ports"))
     if ports:
         return ports
+    nested_ports: list[int] = []
+    for sub_key in ("llama_server", "krea2"):
+        sub = td.get(sub_key)
+        if isinstance(sub, dict):
+            for ep in kestrel_common.normalize_port_list(sub.get("extra_local_ports")):
+                if ep not in nested_ports:
+                    nested_ports.append(ep)
+    if nested_ports:
+        return nested_ports
     ports = kestrel_common.profile_extra_local_ports(td.get("profile_snapshot"))
     if ports:
         return ports
@@ -2531,6 +2565,23 @@ def _task_extra_local_ports(td: dict | None, profiles: dict | None = None) -> li
         return []
     profs = profiles if isinstance(profiles, dict) else _load_profiles_for_task_fallback()
     return kestrel_common.profile_extra_local_ports(profs.get(pid))
+
+
+def _collect_task_all_ports(td: dict | None, primary_fallback: int = 0) -> list[int]:
+    if not isinstance(td, dict):
+        return [primary_fallback] if primary_fallback > 0 else []
+    ports: list[int] = []
+    primary = _resolve_explicit_port(td, primary_fallback) if ("local_port" in td and td["local_port"] is not None) else int(primary_fallback or 0)
+    if primary > 0:
+        ports.append(primary)
+    extras = _extract_extra_local_ports(td, exclude_port=primary)
+    for ep in _task_extra_local_ports(td):
+        if ep != primary and ep not in extras:
+            extras.append(ep)
+    for ep in extras:
+        if ep not in ports:
+            ports.append(ep)
+    return ports
 
 
 def _collect_claimed_ports(exclude_slots: set[str] | None = None) -> set[int]:
@@ -2549,6 +2600,8 @@ def _collect_claimed_ports(exclude_slots: set[str] | None = None) -> set[int]:
         st = str(td.get("status") or "")
         if st in ("sniping", "deploying", "online", "deploy_failed") and is_slot_occupied(slot):
             claimed |= kestrel_common.slot_port_set(td.get("local_port"), _task_extra_local_ports(td))
+            for pt in _collect_task_all_ports(td, 0):
+                claimed.add(pt)
     return claimed
 
 
@@ -3981,6 +4034,7 @@ def _build_discovered_slot_record(
         "spec_short": spec_short,
         "deploy_mode": dep_mode,
         "local_port": port,
+        "extra_local_ports": _extract_extra_local_ports(td, exclude_port=port) if dep_mode == "deploy" else [],
         "runtime": bound_rt or str(td.get("runtime_name", "")),
         "health_ok": health_ok,
         "race_id": str(td.get("race_id", "")),
@@ -5358,7 +5412,15 @@ def _collect_owned_ports_for_accounts(
         x for x in discover_slot_states(prof, all_accts)
         if x["account"] not in sweep_accts and x["state"] in ("online", "deploying", "sniping", "deploy_failed", "tunnel_down")
     ]
-    foreign_ports = {int(x["local_port"]) for x in live_foreign if int(x.get("local_port") or 0) > 0}
+    foreign_ports: set[int] = set()
+    for x in live_foreign:
+        fp = int(x.get("local_port") or 0)
+        if fp > 0:
+            foreign_ports.add(fp)
+        for ep in _extract_extra_local_ports(x, exclude_port=fp):
+            foreign_ports.add(ep)
+        for ep in _collect_task_all_ports(read_slot_task(str(x.get("slot") or "")), 0):
+            foreign_ports.add(ep)
     owned: list[int] = []
     t_dir = f"{KA_DIR}/state/tasks"
     any_tasks = os.path.isdir(t_dir) and any(fn.endswith(".json") and not fn.startswith(".") for fn in os.listdir(t_dir))
@@ -5369,19 +5431,23 @@ def _collect_owned_ports_for_accounts(
             if not td:
                 continue
             has_acct_task = True
-            pt = _resolve_explicit_port(td, 0)
             active_m = (
                 td.get("status") in ("sniping", "deploying", "online", "deploy_failed", "tunnel_down")
                 or os.path.isfile(f"{KA_DIR}/want/{s}")
                 or _has_fresh_create_inflight(s)
             )
-            if pt > 0 and pt not in foreign_ports and active_m and pt not in owned:
-                owned.append(pt)
+            if active_m:
+                for pt in _collect_task_all_ports(td, 0):
+                    if pt > 0 and pt not in foreign_ports and pt not in owned:
+                        owned.append(pt)
         if not has_acct_task:
             prim_s = str((all_accts.get(a) or {}).get("slot") or prof.get("slot") or "default-slot-01")
             def_pt = _resolve_explicit_port(prof, 18090)
-            if def_pt > 0 and def_pt not in foreign_ports and (os.path.isfile(f"{KA_DIR}/want/{prim_s}") or (not any_tasks and not live_foreign)) and def_pt not in owned:
-                owned.append(def_pt)
+            if os.path.isfile(f"{KA_DIR}/want/{prim_s}") or (not any_tasks and not live_foreign):
+                cand_ports = ([def_pt] if def_pt > 0 else []) + _extract_extra_local_ports(prof, exclude_port=def_pt)
+                for pt in cand_ports:
+                    if pt > 0 and pt not in foreign_ports and pt not in owned:
+                        owned.append(pt)
     return owned
 
 
@@ -5502,13 +5568,19 @@ def build_account_handover_markup(target_acct: str, target_tier: str = "") -> di
 
 
 def _reset_switched_from_slots(acct_slots: list[str], owned_ports: set[int], cur_profile: dict, all_accts: dict[str, dict]) -> None:
+    cleaned: set[int] = set()
     for s in acct_slots:
+        td_before = read_slot_task(s)
+        slot_ports = _collect_task_all_ports(td_before, _resolve_down_slot_port(s, td_before, cur_profile))
         for sub in ("want", "bound", "dead"):
             remove_file_if_exists(f"{KA_DIR}/{sub}/{s}")
         _clear_slot_transient_state(s, include_inflight=True)
         mark_slot_task_stopped(s)
+        cleanup_slot_all_ports(s, profile=cur_profile, extra_ports=slot_ports)
+        cleaned.update(slot_ports)
     for pt in owned_ports:
-        _clean_unused_slot_port("", pt, cur_profile, all_accts)
+        if pt not in cleaned:
+            _clean_unused_slot_port("", pt, cur_profile, all_accts)
 
 
 def _perform_idle_account_switch(
@@ -5629,6 +5701,7 @@ def _build_sniping_task_payload(
             "supports_deploy": False,
             "deploy_mode": dmode,
             "local_port": 0,
+            "extra_local_ports": [],
             "race_id": race_id,
             "race_peers": [x for x in (race_peers or []) if x != slot],
             "deploy_script": "",
@@ -5649,7 +5722,7 @@ def _build_sniping_task_payload(
         "supports_deploy": sup_dep,
         "deploy_mode": dmode,
         "local_port": int(port),
-        "extra_local_ports": kestrel_common.profile_extra_local_ports(prof) if int(port) > 0 else [],
+        "extra_local_ports": _extract_extra_local_ports(prof, exclude_port=int(port)) if int(port) > 0 else [],
         "race_id": race_id,
         "race_peers": [x for x in (race_peers or []) if x != slot],
         "deploy_script": d_script,
@@ -6438,7 +6511,13 @@ def _clean_unused_slot_port(slot: str, port: int, prof: dict, all_accts: dict[st
         other_slot = str(x.get("slot") or "")
         td_other = read_slot_task(other_slot)
         owned = kestrel_common.slot_port_set(x.get("local_port"), _task_extra_local_ports(td_other))
-        if port in owned:
+        used_ports: set[int] = set(owned)
+        lp = int(x.get("local_port") or 0)
+        if lp > 0:
+            used_ports.add(lp)
+        used_ports.update(_extract_extra_local_ports(x, exclude_port=0))
+        used_ports.update(_collect_task_all_ports(td_other, 0))
+        if port in used_ports:
             return
     cleanup_relay_port(port)
 
@@ -6626,7 +6705,7 @@ def _finalize_bound_slot_down(
             remove_file_if_exists(f"{KA_DIR}/{sub}/{s}")
         _clear_slot_transient_state(s, include_inflight=True)
         mark_slot_task_stopped(s)
-        _clean_unused_slot_port(s, port, prof, all_accts)
+        cleanup_slot_all_ports(s, profile=prof, extra_ports=[port] if port > 0 else None)
     return deleted, failed
 
 
@@ -6635,7 +6714,7 @@ def _finalize_unbound_slot_down(
 ) -> tuple[bool, list[str], list[str], list[str]]:
     remove_file_if_exists(f"{KA_DIR}/dead/{s}")
     mark_slot_task_stopped(s)
-    _clean_unused_slot_port(s, port, prof, all_accts)
+    cleanup_slot_all_ports(s, profile=prof, extra_ports=[port] if port > 0 else None)
     if not inflight_before:
         _clear_slot_transient_state(s, include_inflight=True)
         return True, [], [], []
@@ -6864,7 +6943,8 @@ def _cleanup_all_down_ports(
     full_global_sweep: bool, owned_ports: set[int], prof: dict, all_accts: dict[str, dict]
 ) -> None:
     if full_global_sweep:
-        for pt in load_pool_settings()[1]:
+        sweep_ports = list(dict.fromkeys(list(load_pool_settings()[1]) + list(owned_ports)))
+        for pt in sweep_ports:
             cleanup_relay_port(pt)
         return
     for pt in owned_ports:
@@ -8171,17 +8251,29 @@ def resolve_idle_warning_card(
     return True
 
 
-def cleanup_slot_all_ports(slot: str, profile: dict | None = None) -> None:
+def cleanup_slot_all_ports(
+    slot: str,
+    profile: dict | None = None,
+    extra_ports: list[int] | None = None,
+) -> None:
     s = str(slot or "").strip()
     if not SAFE_ID_RE.match(s):
         return
     prof = profile if profile is not None else get_active_profile()[1]
     all_accts = _safe_load_accounts(prof)
     td = read_slot_task(s)
-    ports = [_resolve_down_slot_port(s, td, prof)]
+    ports: list[int] = []
+    primary = _resolve_down_slot_port(s, td, prof)
+    if primary > 0:
+        ports.append(primary)
     for ep in _task_extra_local_ports(td):
-        if ep not in ports:
+        if ep > 0 and ep not in ports:
             ports.append(ep)
+    for ep in (extra_ports or []):
+        with contextlib.suppress(TypeError, ValueError):
+            pi = int(ep)
+            if pi > 0 and pi not in ports:
+                ports.append(pi)
     for pt in ports:
         if pt > 0:
             _clean_unused_slot_port(s, pt, prof, all_accts)

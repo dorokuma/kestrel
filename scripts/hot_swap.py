@@ -78,7 +78,7 @@ def _is_live_pid(pid, expected_st=""):
 
 
 tracked = []
-for root_d in ("/content/kestrel-swap", "/content/kestrel-direct"):
+for root_d in ("/content/kestrel-swap", "/content/kestrel-direct", "/content/krea2"):
     for fn in ("llama-swap.pid", "server.pid", "tunnel.pid", "tunnel.spec"):
         fp = os.path.join(root_d, fn)
         if fn.endswith(".pid") and os.path.isfile(fp):
@@ -122,10 +122,12 @@ def _matches_rollback_target(cmd_bytes):
     if not argv:
         return False
     arg0 = os.path.basename(argv[0])
-    if arg0 in (b"llama-swap", b"llama-server", b"flyx", b"flyx-server", b"run_flyx.sh", b"run_flyx_server.sh", b"vllm", b"sglang", b"basalt"):
+    if arg0 in (b"llama-swap", b"llama-server", b"flyx", b"flyx-server", b"run_flyx.sh", b"run_flyx_server.sh", b"vllm", b"sglang", b"basalt", b"uvicorn"):
+        return True
+    if any(b"krea2/server.py" in a for a in argv):
         return True
     if arg0.startswith(b"python") or arg0 in (b"sh", b"bash", b"dash"):
-        if any(os.path.basename(a) in (b"llama-swap", b"llama-server", b"kestrel_model_runner.py", b"run_llama_server.sh", b"flyx", b"flyx-server", b"run_flyx.sh", b"run_flyx_server.sh", b"vllm", b"sglang", b"basalt") for a in argv[1:4]):
+        if any(os.path.basename(a) in (b"llama-swap", b"llama-server", b"kestrel_model_runner.py", b"run_llama_server.sh", b"flyx", b"flyx-server", b"run_flyx.sh", b"run_flyx_server.sh", b"vllm", b"sglang", b"basalt", b"uvicorn") for a in argv[1:5]):
             return True
     if arg0.startswith(b"python") and len(argv) >= 3 and argv[1] == b"-c":
         if b"KESTREL_PREPULL_WORKER" in argv[2] or b"KESTREL_TUNNEL_SUPERVISOR" in argv[2]:
@@ -490,6 +492,11 @@ def _is_llama_swap_profile(prof: dict, raw_script: str) -> bool:
     if _is_llama_server_profile(prof, raw_script):
         return False
     return isinstance(prof.get("llama_swap"), dict) or os.path.basename(str(raw_script or "").strip()) == "llama_swap_hook.py"
+
+
+def _is_image_server_profile(prof: dict, raw_script: str = "") -> bool:
+    eff_sc = str(raw_script or prof.get("deploy_script") or "").strip()
+    return isinstance(prof.get("krea2"), dict) or os.path.basename(eff_sc) == "image_server_hook.py"
 
 
 def _is_managed_llm_hook_profile(prof: dict, raw_script: str) -> bool:
@@ -1011,6 +1018,13 @@ def _resolve_health_probe_path(prof: dict) -> str:
         return explicit
     if _is_llama_server_profile(prof):
         return _resolve_llama_server_probe_path(prof)
+    if _is_image_server_profile(prof):
+        k2 = prof.get("krea2")
+        if isinstance(k2, dict):
+            k2_hp = _normalize_probe_path(k2.get("health_path")) or _normalize_probe_path(k2.get("check_endpoint"))
+            if k2_hp:
+                return k2_hp
+        return "/health"
     sw = prof.get("llama_swap")
     if not isinstance(sw, dict):
         return "/health"
@@ -1024,9 +1038,10 @@ def _resolve_health_probe_path(prof: dict) -> str:
 def _profile_extra_local_ports(prof: dict) -> list[int]:
     """Optional extra host-side tunnel ports (e.g. dual-model M2) to health-probe."""
     blocks = [prof]
-    ls = prof.get("llama_server")
-    if isinstance(ls, dict):
-        blocks.append(ls)
+    for sub_key in ("llama_server", "krea2"):
+        sub = prof.get(sub_key)
+        if isinstance(sub, dict):
+            blocks.append(sub)
     out: list[int] = []
     for blk in blocks:
         raw = blk.get("extra_local_ports")
@@ -1043,10 +1058,15 @@ def _profile_extra_local_ports(prof: dict) -> list[int]:
 
 
 def _profile_defers_health(prof: dict) -> bool:
-    if bool(prof.get("deferred_health")):
-        return True
+    if "deferred_health" in prof and prof.get("deferred_health") is not None:
+        return bool(prof.get("deferred_health"))
     ls = prof.get("llama_server")
-    return isinstance(ls, dict) and bool(ls.get("deferred_health"))
+    if isinstance(ls, dict) and "deferred_health" in ls and ls.get("deferred_health") is not None:
+        return bool(ls.get("deferred_health"))
+    k2 = prof.get("krea2")
+    if isinstance(k2, dict):
+        return bool(k2.get("deferred_health", True))
+    return False
 
 
 def _resolve_swap_health_timeout(prof: dict) -> float:
@@ -1066,9 +1086,10 @@ def _resolve_swap_health_timeout(prof: dict) -> float:
             pass
     if _profile_defers_health(prof):
         blocks = [prof]
-        ls = prof.get("llama_server")
-        if isinstance(ls, dict):
-            blocks.append(ls)
+        for sub_key in ("llama_server", "krea2"):
+            sub = prof.get(sub_key)
+            if isinstance(sub, dict):
+                blocks.append(sub)
         base = 0.0
         for blk in blocks:
             for key in ("health_timeout_sec", "startup_timeout_sec"):
@@ -1080,28 +1101,45 @@ def _resolve_swap_health_timeout(prof: dict) -> float:
     return 15.0
 
 
-def _probe_local_health_once(url: str) -> bool:
+def _probe_local_health_state(url: str) -> tuple[bool, str]:
     try:
         req = urllib.request.Request(url, method="GET")
         with urllib.request.urlopen(req, timeout=2.0) as resp:
             if int(resp.status) != 200:
-                return False
-            body = resp.read(4096)
+                return False, ""
+            body = resp.read(8192)
     except urllib.error.HTTPError as exc:
+        fatal = ""
+        if int(exc.code) == 503:
+            try:
+                err_parsed = json.loads(exc.read(8192).decode("utf-8", errors="replace"))
+                if isinstance(err_parsed, dict):
+                    fatal = str(err_parsed.get("load_error") or "").strip()
+            except Exception:
+                fatal = ""
         exc.close()
-        return False
+        return False, fatal
     except (urllib.error.URLError, OSError, ValueError):
-        return False
+        return False, ""
     text = body.decode("utf-8", errors="replace").strip()
     if not text:
-        return True
+        return True, ""
     try:
         parsed = json.loads(text)
     except ValueError:
-        return True
-    if isinstance(parsed, dict) and "loaded" in parsed:
-        return parsed["loaded"] is True
-    return True
+        return True, ""
+    if isinstance(parsed, dict):
+        fatal = str(parsed.get("load_error") or "").strip()
+        if fatal:
+            return False, fatal
+        if "loaded" in parsed:
+            return (parsed["loaded"] is True), ""
+    return True, ""
+
+
+def _probe_local_health_once(url: str) -> bool:
+    ok, _ = _probe_local_health_state(url)
+    return ok
 
 
 def _wait_local_health(port: int, prof: dict) -> bool:
@@ -1113,7 +1151,15 @@ def _wait_local_health(port: int, prof: dict) -> bool:
     ports = [port] + [p for p in _profile_extra_local_ports(prof) if p != port]
     urls = [f"http://127.0.0.1:{p}{probe_path}" for p in ports]
     while True:
-        if all(_probe_local_health_once(u) for u in urls):
+        all_ok = True
+        for u in urls:
+            ok, fatal = _probe_local_health_state(u)
+            if fatal:
+                return False
+            if not ok:
+                all_ok = False
+                break
+        if all_ok:
             return True
         if time.monotonic() >= deadline:
             return False
@@ -1294,10 +1340,18 @@ def _cleanup_cross_hook_transition(
     to_raw_script: str,
     to_port: int,
 ) -> None:
-    if _is_managed_llm_hook_profile(from_prof, from_raw_script) and not _is_managed_llm_hook_profile(to_prof, to_raw_script):
+    from_is_llm = _is_managed_llm_hook_profile(from_prof, from_raw_script)
+    to_is_llm = _is_managed_llm_hook_profile(to_prof, to_raw_script)
+    from_is_img = _is_image_server_profile(from_prof, from_raw_script)
+    to_is_img = _is_image_server_profile(to_prof, to_raw_script)
+    cross_hook = (from_is_llm != to_is_llm) or (from_is_img != to_is_img)
+    if (from_is_llm and not to_is_llm) or (from_is_img and not to_is_img):
         _cleanup_remote_keepalive_rollback(plan)
-    if from_port > 0 and from_port != to_port:
-        _cleanup_host_relay_port(plan.ka_dir, plan.slot, from_port)
+    to_ports = {p for p in ([to_port] + _profile_extra_local_ports(to_prof)) if p > 0}
+    from_ports = [p for p in ([from_port] + _profile_extra_local_ports(from_prof)) if p > 0]
+    for fp in dict.fromkeys(from_ports):
+        if fp not in to_ports and (fp == from_port or cross_hook):
+            _cleanup_host_relay_port(plan.ka_dir, plan.slot, fp)
 
 
 def _is_local_tunnel_responsive(port: int, timeout: float = 1.5) -> bool:

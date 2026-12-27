@@ -4,10 +4,7 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
-## [0.4.3] - 2026-12-26
-
-### Changed
-- Productized user-facing copy across the Telegram panel, `/model`, `/spec`, `/up`, `/down`, `/switch` and the hardware/logs views, and removed internal port numbers and slot codes from every user surface (`scripts/tg_bot.py`, `scripts/snipe.sh`, `scripts/hot_swap.py`, `keepalive.sh`, `README.md`, `README.zh-CN.md`): slots are rendered through a per-account display map (`_build_slot_display_map` / `_format_slot_user_label`) with a neutral fallback label instead of raw slot ids, while technical detail stays in logs and the 「📊 硬件与日志 → 技术详情」 view.
+## [0.4.4] - 2026-12-27
 
 ### Security
 - `keepalive.sh` no longer lets MCP children inherit the daemon mutex: `listed_runtimes`, `do_stop_machine` (`KA_STOP_CMD` and `mcp_stop_this_vm` pipelines, preserving `PIPESTATUS[0]` return codes) and the `mcp_ensure_session` / `mcp_exec` probe path now run under `exec 9>&-`, so an orphaned `colab_mcp.py` can no longer hold `keepalive.lock` for up to 700s after an OOM/SIGKILL. A failing `flock -n 9` now logs a timestamped `keepalive lock busy; skipping overlapping tick` line before exiting 0.
@@ -30,6 +27,19 @@ All notable changes to Kestrel are documented in this file.
 ### Added
 - `scripts/release-check.sh` now requires `examples/image_server_hook.py`, `examples/remote/krea2_server.py`, `scripts/bootstrap_qwen4_g4_basalt_dual.py` and `scripts/prepull/krea2-nsfw-l4.sh` in `REQ_FILES`, and `examples/image_server_hook.py` in `EXEC_FILES`.
 - Expanded `tests/test_kestrel.py` with `V043HardeningRegressionTest` (11 tests) covering fd 9 non-inheritance and the lock-busy log, stale `deploying` self-heal for the idle guard, the panel and `/switch`, the strict local `/health` readiness probe (`200` + `loaded: true` on the primary and every `extra_local_ports` port; `200 {"loaded": false}` and an extra `503` stay `deploy_failed`), `systemd_unit_busy` across the `user`/`system`/`auto` scopes, dual-mode `extra_local_ports` claiming and cleanup protection plus the v0.4.2 legacy task fallback (no `extra_local_ports` key, secondary tunnel listening) — including a legacy `profile_id`-only dual-mode task whose secondary `200 {"loaded": false}` keeps the stale-deploy verdict at `deploy_failed` and a legacy sibling whose `18091` is still claimed by `hot_swap._collect_claimed_task_ports` — hook phase timeouts plus longest-prefix account matching, `krea2_server` fail-closed constant-time auth, `create-inflight` `pre=`/`rt=` protection in the reapers, the reconciler's default alert-only pass, its auto-reap gates (sibling defer, legacy records, missing `rt=`, exact `rt=` targeting, delete failure) and the marker CAS against a concurrently rewritten round, and the `keepalive.sh` reconcile timeout plus stale-task-eval fail-safe.
+
+## [0.4.3] - 2026-12-26
+
+### Changed
+- Productized user-facing Telegram bot copy and documentation (`scripts/tg_bot.py`, `keepalive.sh`, `scripts/snipe.sh`, `scripts/hot_swap.py`, `README.md`, `README.zh-CN.md`), hiding raw internal port numbers and slot identifiers from user messages.
+
+### Fixed
+- `install.sh`: added `bin/snipe_probe_round.py`, `examples/image_server_hook.py`, `examples/remote/krea2_server.py`, `scripts/bootstrap_qwen4_g4_basalt_dual.py`, and `scripts/prepull/krea2-nsfw-l4.sh` to `UPGRADE_MANAGED_FILES` and ensured executable permissions (`0755`) are applied across all managed scripts during upgrades.
+- `scripts/hot_swap.py`: included `image_server_hook.py` in bidirectional cross-hook transition cleanup (including extra local ports) and added `/content/krea2` plus `uvicorn`/`krea2/server.py` cleanup to remote rollback.
+- `scripts/tg_bot.py` & `scripts/snipe.sh`: persisted, claimed, protected, and cleaned up `extra_local_ports` consistently across cold-start sniping, port allocation, slot shutdown, and fallback cleanup.
+- `examples/llama_server_hook.py` & `scripts/snipe.sh`: hardened startup health probes to reject `loaded: false`, cover all extra ports, and fail fast (exit code `42`) on `503` `load_error` responses.
+- `examples/image_server_hook.py` & `examples/remote/krea2_server.py`: enabled `deferred_health` (default `True`) and fail-fast on `503` `load_error`, released `_params` in `_run_job`'s `finally` block, and bounded in-memory `_jobs` history to 200 entries (`MAX_JOB_HISTORY`).
+- Expanded `tests/test_kestrel.py` with `Stage3AuditHardeningRegressionTest` covering upgrade manifests, cross-hook cleanup, multi-port persistence/release, health probe fail-fast, and Krea2 job pruning.
 
 ## [0.4.2] - 2026-12-23
 

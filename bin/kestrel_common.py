@@ -235,13 +235,18 @@ def normalize_port_list(raw: object) -> list[int]:
 
 
 def profile_extra_local_ports(profile: object) -> list[int]:
-    """Union of a profile's extra_local_ports (root block + llama_server block)."""
+    """Union of a profile's extra_local_ports (root, llama_server, krea2, snapshot blocks)."""
     if not isinstance(profile, dict):
         return []
     blocks = [profile]
-    ls = profile.get("llama_server")
-    if isinstance(ls, dict):
-        blocks.append(ls)
+    for sub_key in ("llama_server", "krea2", "profile_snapshot"):
+        sub = profile.get(sub_key)
+        if isinstance(sub, dict):
+            blocks.append(sub)
+            for nested_key in ("llama_server", "krea2"):
+                nested = sub.get(nested_key)
+                if isinstance(nested, dict):
+                    blocks.append(nested)
     out: list[int] = []
     for blk in blocks:
         for port in normalize_port_list(blk.get("extra_local_ports")):
