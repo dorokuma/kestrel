@@ -432,20 +432,56 @@ _krea2_cfg = prof.get("krea2") if isinstance(prof.get("krea2"), dict) else {}
 _ps = task.get("profile_snapshot") if isinstance(task.get("profile_snapshot"), dict) else {}
 _ps_llama = _ps.get("llama_server") if isinstance(_ps.get("llama_server"), dict) else {}
 _ps_krea2 = _ps.get("krea2") if isinstance(_ps.get("krea2"), dict) else {}
-_k2_def = (
-    bool(_krea2_cfg.get("deferred_health"))
-    if "deferred_health" in _krea2_cfg and _krea2_cfg.get("deferred_health") is not None
-    else (
-        bool(_ps_krea2.get("deferred_health"))
-        if "deferred_health" in _ps_krea2 and _ps_krea2.get("deferred_health") is not None
-        else bool(_krea2_cfg or _ps_krea2)
-    )
-)
-_exp_def = prof.get("deferred_health") if "deferred_health" in prof and prof.get("deferred_health") is not None else None
-deferred_health = "1" if ((_exp_def if _exp_def is not None else (_llama_cfg.get("deferred_health") or _ps_llama.get("deferred_health") or _k2_def))) else "0"
-hp = str(prof.get("health_path") or _llama_cfg.get("health_path") or _krea2_cfg.get("health_path") or "").strip()
-ce = str(_llama_cfg.get("check_endpoint") or _krea2_cfg.get("check_endpoint") or "").strip()
-health_path = hp or ce or "/health"
+def _defers(p_obj):
+    if p_obj.get("deferred_health") is not None:
+        return bool(p_obj.get("deferred_health"))
+    ls = p_obj.get("llama_server")
+    if isinstance(ls, dict) and ls.get("deferred_health") is not None:
+        return bool(ls.get("deferred_health"))
+    k2 = p_obj.get("krea2")
+    if isinstance(k2, dict):
+        return bool(k2.get("deferred_health", True))
+    return False
+
+_health_prof = prof if prof else _ps
+_deferred = _defers(_health_prof)
+deferred_health = "1" if _deferred else "0"
+deferred_health_wait_sec = 20
+if _deferred:
+    blocks = [_health_prof]
+    for sub_key in ("llama_server", "krea2"):
+        sub = _health_prof.get(sub_key)
+        if isinstance(sub, dict):
+            blocks.append(sub)
+    base = 0.0
+    for blk in blocks:
+        for key in ("health_timeout_sec", "startup_timeout_sec"):
+            try:
+                base = max(base, float(blk.get(key) or 0.0))
+            except (TypeError, ValueError):
+                continue
+    deferred_health_wait_sec = int(max(1200, base))
+# Same path precedence as kestrel_common / hot_swap / keepalive.
+def _hp_norm(v):
+    s = str(v or "").strip()
+    if not s:
+        return ""
+    return s if s.startswith("/") else "/" + s
+hp = _hp_norm(_health_prof.get("health_path"))
+if not hp:
+    _ls = _health_prof.get("llama_server")
+    if isinstance(_ls, dict):
+        hp = _hp_norm(_ls.get("health_path")) or _hp_norm(_ls.get("check_endpoint"))
+if not hp:
+    _k2 = _health_prof.get("krea2")
+    if isinstance(_k2, dict):
+        hp = _hp_norm(_k2.get("health_path")) or _hp_norm(_k2.get("check_endpoint"))
+if not hp:
+    _sw = _health_prof.get("llama_swap")
+    _dep = str(_health_prof.get("deploy_script") or "").strip()
+    if isinstance(_sw, dict) and os.path.basename(_dep) == "llama_swap_hook.py":
+        hp = _hp_norm(_sw.get("health_path"))
+health_path = hp or "/health"
 if not health_path.startswith("/"):
     health_path = "/" + health_path
 if any(c in health_path for c in "\n\r\0"):
@@ -453,7 +489,8 @@ if any(c in health_path for c in "\n\r\0"):
 
 extra_ports_list = []
 if dep_mode == "deploy":
-    for blk in (task, prof, _llama_cfg, _krea2_cfg, _ps, _ps_llama, _ps_krea2):
+    extra_blocks = (prof, _llama_cfg, _krea2_cfg) if prof else (task, _ps, _ps_llama, _ps_krea2)
+    for blk in extra_blocks:
         raw_ep = blk.get("extra_local_ports") if isinstance(blk, dict) else None
         if not isinstance(raw_ep, (list, tuple)):
             continue
@@ -466,7 +503,7 @@ if dep_mode == "deploy":
                 extra_ports_list.append(ep_i)
 extra_local_ports = ",".join(str(p) for p in extra_ports_list)
 
-for x in (pid, acct, tier, slot, spec_id, spec_label, variant, gpu, shape, "1" if sup_dep else "0", dep_mode, str(port), race_id, " ".join(peers), deploy_py, log_f, acct_tf, deferred_health, health_path, extra_local_ports):
+for x in (pid, acct, tier, slot, spec_id, spec_label, variant, gpu, shape, "1" if sup_dep else "0", dep_mode, str(port), race_id, " ".join(peers), deploy_py, log_f, acct_tf, deferred_health, health_path, extra_local_ports, str(deferred_health_wait_sec)):
     print(x)
 PY
 )
@@ -500,8 +537,10 @@ LOG="${_CFG[15]}"
 ACCT_TOKEN_FILE="${_CFG[16]:-$KA/accounts/$ACCT/.config/colab-cli/token.json}"
 HEALTH_PATH="${_CFG[18]:-/health}"
 EXTRA_LOCAL_PORTS="${_CFG[19]:-}"
+DEFERRED_HEALTH_WAIT_SEC="${_CFG[20]:-20}"
 
 if [ "$PRINT_CONFIG" -eq 1 ]; then
+  printf 'DEFERRED_HEALTH=%s\nDEFERRED_HEALTH_WAIT_SEC=%s\n' "$DEFERRED_HEALTH" "$DEFERRED_HEALTH_WAIT_SEC"
   printf 'HEALTH_PATH=%s\n' "$HEALTH_PATH"
   printf 'EXTRA_LOCAL_PORTS=%s\n' "$EXTRA_LOCAL_PORTS"
   printf "PROFILE_ID=%s\nACCT=%s\nTIER=%s\nSLOT=%s\nSPEC_ID=%s\nSPEC_LABEL=%s\nVARIANT=%s\nGPU=%s\nSHAPE=%s\nSUPPORTS_DEPLOY=%s\nDEPLOY_MODE=%s\nLOCAL_PORT=%s\nRACE_ID=%s\nRACE_PEERS=%s\nDEPLOY_PY=%s\nLOG=%s\nSYSTEMD_SCOPE=%s\n" \
@@ -1035,15 +1074,7 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
     if not isinstance(my_td, dict) or not my_td:
         my_td = {"slot": slot, "created_at": time.time()}
     keep_st = my_st if (own_bound and my_st == "online") else "sniping"
-    ep_list = []
-    for tok in (extra_ports_csv or "").replace(",", " ").split():
-        try:
-            pi = int(tok)
-        except ValueError:
-            continue
-        if 1 <= pi <= 65535 and pi != chosen and pi not in ep_list:
-            ep_list.append(pi)
-    persisted_extras = ep_list if ep_list else (list(prof_extras) if chosen > 0 else [])
+    persisted_extras = list(target_extras) if chosen > 0 else []
     my_td.update({
         "slot": slot, "profile_id": pid, "account": acct, "tier": tier,
         "spec_id": sid, "spec_label": slbl, "variant": var, "accelerator": gpu,
@@ -2202,7 +2233,7 @@ if [ "$DEPLOY_RC" -eq 0 ] && [ "${LOCAL_PORT:-0}" -gt 0 ] 2>/dev/null && [ "${KE
   if [ -n "${KESTREL_SNIPE_HEALTH_WAIT_SEC:-}" ]; then
     _hw_sec="$KESTREL_SNIPE_HEALTH_WAIT_SEC"
   elif [ "$DEFERRED_HEALTH" = "1" ]; then
-    _hw_sec=2400
+    _hw_sec="$DEFERRED_HEALTH_WAIT_SEC"
   else
     _hw_sec=20
   fi

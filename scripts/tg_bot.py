@@ -2606,19 +2606,22 @@ def _collect_claimed_ports(exclude_slots: set[str] | None = None) -> set[int]:
 
 
 def _profile_extra_ports_busy(
-    profile: dict | None, exclude_slots: set[str] | None = None, own_ports: set[int] | None = None
+    profile: dict | None, exclude_slots: set[str] | None = None, own_ports: set[int] | None = None,
+    reserved_ports: set[int] | None = None,
 ) -> bool:
-    """True when a profile's extra_local_ports collide with another live slot or a local listener.
-
-    Ports in `own_ports` (the slot's existing local_port / extra_local_ports) are
-    its own and never a conflict.
-    """
+    """Check claims unconditionally; exempt own ports only from listener probes."""
+    extras = kestrel_common.profile_extra_local_ports(profile)
+    if not extras:
+        return False
+    claimed = _collect_claimed_ports(exclude_slots=exclude_slots) | (reserved_ports or set())
+    if any(p in claimed for p in extras):
+        return True
     own = own_ports or set()
-    cand = [p for p in kestrel_common.profile_extra_local_ports(profile) if p not in own]
+    cand = [p for p in extras if p not in own]
     if not cand:
         return False
-    busy = _collect_claimed_ports(exclude_slots=exclude_slots) | _get_listening_ports()
-    return any(p in busy or check_health(p, timeout=1.0)[0] for p in cand)
+    listen = _get_listening_ports()
+    return any(p in listen or check_health(p, timeout=1.0)[0] for p in cand)
 
 
 def _is_candidate_port_free(port: int, exclude_slots: set[str] | None = None) -> bool:
@@ -2637,7 +2640,9 @@ def allocate_local_port(
 ) -> int | None:
     if deploy_mode == "keepalive_only" or _profile_uses_no_tunnel(profile):
         return 0
-    if _profile_extra_ports_busy(profile, exclude_slots=exclude_slots, own_ports=own_ports):
+    if _profile_extra_ports_busy(
+        profile, exclude_slots=exclude_slots, own_ports=own_ports, reserved_ports=reserved_ports
+    ):
         return None
     _, pool = load_pool_settings()
     busy = (
@@ -5659,7 +5664,10 @@ def _resolve_launch_port_locked(
     # M3: a v0.4.2 task has no `extra_local_ports` key; fall back to its profile
     # snapshot so the slot's own listening secondary tunnel is not a conflict.
     td_own = read_slot_task(slot)
-    own_ports = kestrel_common.slot_port_set(td_own.get("local_port"), _task_extra_local_ports(td_own))
+    own_ports = (
+        kestrel_common.slot_port_set(td_own.get("local_port"), _task_extra_local_ports(td_own))
+        if is_slot_occupied(slot) else set()
+    )
     if forced_port is None:
         return allocate_local_port(dmode, exclude_slots=excl, profile=prof, own_ports=own_ports)
     if forced_port in kestrel_common.profile_extra_local_ports(prof):
@@ -6146,6 +6154,12 @@ def start_dual_l4_combo(profile: dict | None = None, token: str = "", chat_id: s
         res_1 = launch_slot_task(acct=accts_list[0], spec_id=sid, deploy_mode=dmode, profile=prof, token=token, chat_id=chat_id)
         return {"ok": bool(res_1.get("ok")), "msg": str(res_1["msg"]), "toast": str(res_1["toast"])}
 
+    if dmode == "deploy" and kestrel_common.profile_extra_local_ports(prof):
+        return {
+            "ok": False,
+            "msg": "⚠️ 该配置档使用固定副端口，仅支持单实例部署，无法多号同时启动；请改用单实例或竞速启动。",
+            "toast": "⚠️ 固定副端口配置档仅支持单实例部署",
+        }
     n_cnt = len(accts_list)
     n_word = "双号" if n_cnt == 2 else f"{n_cnt} 号"
     with _TasksFileLock():
@@ -8266,7 +8280,10 @@ def cleanup_slot_all_ports(
     primary = _resolve_down_slot_port(s, td, prof)
     if primary > 0:
         ports.append(primary)
-    for ep in _task_extra_local_ports(td):
+    task_extras = _task_extra_local_ports(td)
+    if str(td.get("status") or "").strip() == "deploying":
+        task_extras = list(dict.fromkeys(task_extras + _extract_extra_local_ports(td, exclude_port=0)))
+    for ep in task_extras:
         if ep > 0 and ep not in ports:
             ports.append(ep)
     for ep in (extra_ports or []):

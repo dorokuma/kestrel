@@ -1344,13 +1344,12 @@ def _cleanup_cross_hook_transition(
     to_is_llm = _is_managed_llm_hook_profile(to_prof, to_raw_script)
     from_is_img = _is_image_server_profile(from_prof, from_raw_script)
     to_is_img = _is_image_server_profile(to_prof, to_raw_script)
-    cross_hook = (from_is_llm != to_is_llm) or (from_is_img != to_is_img)
     if (from_is_llm and not to_is_llm) or (from_is_img and not to_is_img):
         _cleanup_remote_keepalive_rollback(plan)
     to_ports = {p for p in ([to_port] + _profile_extra_local_ports(to_prof)) if p > 0}
     from_ports = [p for p in ([from_port] + _profile_extra_local_ports(from_prof)) if p > 0]
     for fp in dict.fromkeys(from_ports):
-        if fp not in to_ports and (fp == from_port or cross_hook):
+        if fp not in to_ports:
             _cleanup_host_relay_port(plan.ka_dir, plan.slot, fp)
 
 

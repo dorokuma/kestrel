@@ -12418,6 +12418,341 @@ class IdleRuntimeGuardTest(unittest.TestCase):
 class V043HardeningRegressionTest(unittest.TestCase):
     """v0.4.3 安全 / 计费 / 并发加固回归（fd 9 不泄露、陈旧部署自愈、双模端口、hook 超时、最长前缀、鉴权、预存实例保护与对账）。"""
 
+    def test_v044_m1_combo_fixed_extras_rejected_but_race_allowed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p_path = _write_two_account_fixture(os.path.join(tmp, "profiles.json"))
+            raw = json.loads(pathlib.Path(p_path).read_text(encoding="utf-8"))
+            prof = dict(raw["profiles"]["hooked-l4"], id="hooked-l4", extra_local_ports=[18091])
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmp),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "_get_listening_ports", return_value=set()),
+                mock.patch.object(tg_bot, "launch_slot_task", return_value={"ok": True}) as launch,
+                mock.patch.object(tg_bot, "append_profile_log"),
+            ):
+                res = tg_bot.start_dual_l4_combo(profile=prof, spec_id="l4")
+                self.assertFalse(res["ok"], res)
+                launch.assert_not_called()
+                self.assertIn("固定副端口", res["msg"])
+                self.assertIn("竞速", res["msg"])
+                self.assertIsNone(tg_bot.allocate_local_port("deploy", reserved_ports={18091}, profile=prof))
+                res = tg_bot.start_race_task(spec_id="l4", profile=prof)
+                self.assertEqual(res["status"], "ok", res)
+                self.assertEqual(launch.call_count, 2)
+                tasks = [tg_bot.read_slot_task(slot) for slot in res["slots"]]
+                self.assertEqual([t["local_port"] for t in tasks], [res["port"]] * 2)
+                self.assertEqual([t["extra_local_ports"] for t in tasks], [[18091]] * 2)
+                self.assertEqual(len({t["race_id"] for t in tasks}), 1)
+
+    def test_v044_m2_stopped_own_ports_do_not_exempt_sibling_or_listener(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            p_path = _write_two_account_fixture(os.path.join(tmp, "profiles.json"))
+            tasks = pathlib.Path(tmp, "state", "tasks")
+            tasks.mkdir(parents=True)
+            own = {"slot": "pro-slot-01", "status": "stopped", "local_port": 18090,
+                   "extra_local_ports": [18091]}
+            sibling = dict(own, slot="pro-slot-02", status="online", local_port=18092, extra_local_ports=[18091])
+            for td in (own, sibling):
+                (tasks / (td["slot"] + ".json")).write_text(json.dumps(td), encoding="utf-8")
+            pathlib.Path(tmp, "want").mkdir()
+            (pathlib.Path(tmp, "want") / "pro-slot-02").write_text("", encoding="utf-8")
+            prof = {"extra_local_ports": [18091]}
+            with (
+                mock.patch.object(tg_bot, "KA_DIR", tmp),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+                mock.patch.object(tg_bot, "check_health", return_value=(False, "down")),
+                mock.patch.object(tg_bot, "_get_listening_ports", return_value={18091}),
+            ):
+                self.assertTrue(tg_bot._profile_extra_ports_busy(
+                    prof, exclude_slots={"pro-slot-01"}, own_ports={18090, 18091}))
+                self.assertIsNone(tg_bot._resolve_launch_port_locked(
+                    slot="pro-slot-01", dmode="deploy", prof=prof, forced_port=18090,
+                    race_id="", race_peers=None))
+                (tasks / "pro-slot-02.json").unlink()
+                # A stopped slot cannot exempt even a foreign listener on its historical port.
+                self.assertIsNone(tg_bot._resolve_launch_port_locked(
+                    slot="pro-slot-01", dmode="deploy", prof=prof, forced_port=None,
+                    race_id="", race_peers=None))
+                pathlib.Path(tmp, "bound").mkdir()
+                pathlib.Path(tmp, "bound", "pro-slot-01").write_text("runtimes/owned", encoding="utf-8")
+                pathlib.Path(tmp, "want", "pro-slot-01").write_text("", encoding="utf-8")
+                self.assertEqual(tg_bot._resolve_launch_port_locked(
+                    slot="pro-slot-01", dmode="deploy", prof=prof, forced_port=18090,
+                    race_id="", race_peers=None), 18090)
+                self.assertIsNone(tg_bot._resolve_launch_port_locked(
+                    slot="pro-slot-01", dmode="deploy", prof=prof, forced_port=18091,
+                    race_id="", race_peers=None))
+
+    def test_v044_m3_s3_s5_live_config_authority_and_health_budget(self) -> None:
+        import subprocess as sp
+        source = pathlib.Path(_REPO_ROOT, "scripts", "snipe.sh").read_text(encoding="utf-8")
+        config_py = re.search(r"CFG_OUT=.*?<<'PY'\n(.*?)\nPY", source, re.S).group(1)
+        alloc = re.search(r"allocate_or_confirm_deploy_port\(\).*?<<'PY'\n(.*?)\nPY", source, re.S).group(1)
+        with tempfile.TemporaryDirectory() as tmp:
+            p_path = _write_two_account_fixture(os.path.join(tmp, "profiles.json"))
+            raw = json.loads(pathlib.Path(p_path).read_text(encoding="utf-8"))
+            tasks = pathlib.Path(tmp, "state", "tasks")
+            tasks.mkdir(parents=True)
+            task_path = tasks / "pro-slot-01.json"
+            task = {"slot": "pro-slot-01", "profile_id": "hooked-l4", "account": "primary_pro",
+                    "status": "stopped", "local_port": 18090, "extra_local_ports": [18091],
+                    "profile_snapshot": {"extra_local_ports": [18091], "krea2": {"deferred_health": True}}}
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("COLAB_", "KESTREL_"))}
+            env.update(KESTREL_HOME=tmp, KA_DIR=tmp, VENV_PY=sys.executable)
+            for ls, expected_defer, expected_wait in (
+                ({"deferred_health": False}, "0", "20"),
+                ({"deferred_health": True}, "1", "1200"),
+                ({"deferred_health": True, "health_timeout_sec": 1300, "startup_timeout_sec": 1500}, "1", "1500"),
+            ):
+                with self.subTest(llama_server=ls):
+                    raw["profiles"]["hooked-l4"]["llama_server"] = ls
+                    pathlib.Path(p_path).write_text(json.dumps(raw), encoding="utf-8")
+                    task_path.write_text(json.dumps(task), encoding="utf-8")
+                    r = sp.run(["bash", os.path.join(_REPO_ROOT, "scripts", "snipe.sh"), "--slot", "pro-slot-01", "--print-config"],
+                               env=env, capture_output=True, text=True, timeout=10)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    cfg = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+                    with self.subTest(check="extra-authority"):
+                        self.assertEqual(cfg["EXTRA_LOCAL_PORTS"], "")
+                    resolved = sp.run([sys.executable, "-c", config_py, tmp, "pro-slot-01", _REPO_ROOT],
+                                      env=dict(env, KESTREL_BIN_DIR=os.path.join(_REPO_ROOT, "bin")),
+                                      capture_output=True, text=True, timeout=10)
+                    self.assertEqual(resolved.returncode, 0, resolved.stderr)
+                    with self.subTest(check="deferred-authority"):
+                        self.assertEqual(resolved.stdout.splitlines()[17], expected_defer)
+                    with self.subTest(check="health-budget"):
+                        self.assertEqual(cfg.get("DEFERRED_HEALTH_WAIT_SEC"), expected_wait)
+                    self.assertEqual(json.loads(task_path.read_text(encoding="utf-8")), task)
+            # Real allocation heredoc: legacy 17 args shrink old extras; explicit input wins.
+            argv = [tmp, "pro-slot-01", "18090", "", "hooked-l4", "primary_pro", "Pro", "l4", "L4",
+                    "VARIANT_GPU", "L4", "SHAPE_STANDARD", "deploy", "", "test.log", "1", "noop.py"]
+            for extra, expected in (([], []), (["18095"], [18095])):
+                with self.subTest(extra=extra):
+                    r = sp.run([sys.executable, "-c", alloc, *argv, *extra], capture_output=True, text=True, timeout=10)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    self.assertEqual(json.loads(task_path.read_text(encoding="utf-8"))["extra_local_ports"], expected)
+            wait_block = source.split('if [ -n "${KESTREL_SNIPE_HEALTH_WAIT_SEC:-}" ]; then', 1)[1].split("  _hw_dead_ms=", 1)[0]
+            for override, expected in (("", "1500"), ("7", "7")):
+                r = sp.run(["bash", "-c", 'if [ -n "${KESTREL_SNIPE_HEALTH_WAIT_SEC:-}" ]; then' + wait_block + '\nprintf "%s" "$_hw_sec"'],
+                           env=dict(env, DEFERRED_HEALTH="1", DEFERRED_HEALTH_WAIT_SEC="1500", KESTREL_SNIPE_HEALTH_WAIT_SEC=override),
+                           capture_output=True, text=True, timeout=10)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout, expected)
+
+    def test_v044_m4_krea2_auth_resolution_and_fail_fast(self) -> None:
+        import contextlib
+        import io
+        import image_server_hook as image
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(image._llama, "KA_DIR", tmp):
+            # main must fail before upload/start, emitting only a configuration error.
+            with (
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch.object(image._llama, "_resolve_active_profile", return_value=("image", {})),
+                mock.patch.object(image._llama, "_validate_cli_inputs", return_value=""),
+                mock.patch.object(image, "extract_krea2_spec", return_value={"env": {}, "model_id": "model", "work_dir": "/content/image"}),
+                mock.patch.object(image._llama, "resolve_account_credentials", return_value=("unused", "", "Pro")),
+                mock.patch.object(image._llama, "_load_colab_mcp_client"),
+                mock.patch.object(image._llama, "ensure_hook_session", return_value="session"),
+                mock.patch.object(image._llama, "_host_hf_token", return_value=""),
+                mock.patch.object(image._llama, "_emit_log") as log,
+                mock.patch.object(image._llama, "_safe_cleanup_hook_mcp") as cleanup,
+                mock.patch.object(image, "_upload_server_code") as upload,
+                mock.patch.object(image._llama, "_mcp_exec_checked", return_value="ready") as execute,
+            ):
+                self.assertEqual(image.main(["runtime", "--phase", "cutover", "--account", "primary_pro"]), 2)
+                upload.assert_not_called()
+                execute.assert_not_called()
+                cleanup.assert_called_once()
+                self.assertIn("krea2 requires KREA2_MCP_TOKEN", str(log.call_args_list))
+            for host, dotenv, profile_env, expected in (
+                ({"KREA2_MCP_TOKEN": "host-test-value"}, "", {}, {"KREA2_MCP_TOKEN": "host-test-value"}),
+                ({}, 'export KREA2_MCP_TOKEN="file-test-value"\n', {}, {"KREA2_MCP_TOKEN": "file-test-value"}),
+                ({"KREA2_ALLOW_NO_AUTH": "1"}, "", {}, {"KREA2_ALLOW_NO_AUTH": "1"}),
+                ({}, "KREA2_ALLOW_NO_AUTH=1\n", {}, {"KREA2_ALLOW_NO_AUTH": "1"}),
+                ({"KREA2_MCP_TOKEN": "host-test-value"}, "", {"KREA2_MCP_TOKEN": "profile-test-value"}, {"KREA2_MCP_TOKEN": "profile-test-value"}),
+                ({}, "", {}, {}),
+                ({}, "", {"KREA2_ALLOW_NO_AUTH": "true"}, {"KREA2_ALLOW_NO_AUTH": "true"}),
+            ):
+                with self.subTest(host_keys=list(host), profile_keys=list(profile_env)), mock.patch.dict(os.environ, host, clear=True):
+                    pathlib.Path(tmp, ".env").write_text(dotenv, encoding="utf-8")
+                    spec = {"env": dict(profile_env)}
+                    captured = io.StringIO()
+                    with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(captured):
+                        ok, err = image.resolve_krea2_auth_env(spec)
+                    self.assertEqual(spec["env"], expected)
+                    self.assertEqual(ok, bool(expected.get("KREA2_MCP_TOKEN") or expected.get("KREA2_ALLOW_NO_AUTH") == "1"))
+                    self.assertEqual(bool(err), not ok)
+                    self.assertEqual(captured.getvalue(), "")
+
+    def test_v044_s1_same_hook_cleanup_and_deploying_port_union(self) -> None:
+        from types import SimpleNamespace
+        import hot_swap
+        with tempfile.TemporaryDirectory() as tmp:
+            plan = SimpleNamespace(ka_dir=tmp, slot="pro-slot-01")
+            dual = {"llama_server": {}, "extra_local_ports": [18091]}
+            single = {"llama_server": {}}
+            with mock.patch.object(hot_swap, "_cleanup_host_relay_port") as clean:
+                hot_swap._cleanup_cross_hook_transition(plan, dual, "examples/llama_server_hook.py", 18090,
+                                                        single, "examples/llama_server_hook.py", 18090)
+                with self.subTest(check="same-hook"):
+                    self.assertEqual(clean.call_args_list, [mock.call(tmp, "pro-slot-01", 18091)])
+            task = {"local_port": 18090, "extra_local_ports": [18093], "profile_snapshot": dual}
+            for status, ports in (("deploying", [18090, 18093, 18091]), ("online", [18090, 18093])):
+                with (
+                    self.subTest(status=status),
+                    mock.patch.object(tg_bot, "read_slot_task", return_value=dict(task, status=status)),
+                    mock.patch.object(tg_bot, "_safe_load_accounts", return_value={}),
+                    mock.patch.object(tg_bot, "_clean_unused_slot_port") as clean,
+                ):
+                    tg_bot.cleanup_slot_all_ports("pro-slot-01", profile=single)
+                    self.assertEqual([call.args[1] for call in clean.call_args_list], ports)
+
+    def test_v044_s2_docs_reject_release_badge_version_drift(self) -> None:
+        import check_docs
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(check_docs, "REPO_ROOT", pathlib.Path(tmp)):
+            pathlib.Path(tmp, "VERSION").write_text("0.4.4\n", encoding="utf-8")
+            for filename in ("README.md", "README.zh-CN.md"):
+                text = pathlib.Path(_REPO_ROOT, filename).read_text(encoding="utf-8")
+                text = text.replace("Release: v0.4.3", "Release: v0.4.4").replace("Release-v0.4.3-", "Release-v0.4.4-")
+                for bad in (None, "alt", "src"):
+                    with self.subTest(filename=filename, bad=bad):
+                        changed = text
+                        if bad == "alt":
+                            changed = changed.replace("Release: v0.4.4", "Release: v0.4.3")
+                        elif bad == "src":
+                            changed = changed.replace("Release-v0.4.4-", "Release-v0.4.3-")
+                        pathlib.Path(tmp, filename).write_text(changed, encoding="utf-8")
+                        errors = []
+                        check_docs.check_readme(filename, is_zh=(filename == "README.zh-CN.md"), errors=errors)
+                        self.assertEqual(bool(errors), bad is not None, errors)
+                        if bad:
+                            self.assertTrue(any("Release badge" in err for err in errors), errors)
+
+    def test_v044_s4_load_error_is_hard_failure_and_krea2_probe_path(self) -> None:
+        import http.server
+        import subprocess as sp
+        import threading
+        import kestrel_common
+        state = {"code": 200, "body": {"loaded": True}, "paths": []}
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+            def do_GET(self):
+                state["paths"].append(self.path)
+                body = json.dumps(state["body"]).encode()
+                self.send_response(state["code"])
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(thread.join, 5)
+        self.addCleanup(server.shutdown)
+        port = server.server_address[1]
+        source = pathlib.Path(_REPO_ROOT, "keepalive.sh").read_text(encoding="utf-8")
+        fns = "resolve_slot_tunnel_target(){" + source.split("resolve_slot_tunnel_target(){", 1)[1].split("\nprobe_exec(){", 1)[0]
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = pathlib.Path(tmp, "state", "pro-slot-01")
+            state_dir.mkdir(parents=True)
+            pathlib.Path(tmp, "state", "tasks").mkdir()
+            prof = {"krea2": {"check_endpoint": "ready"}}
+            pathlib.Path(tmp, "profiles.json").write_text(json.dumps({"profiles": {"image": prof}}), encoding="utf-8")
+            pathlib.Path(tmp, "state/tasks/pro-slot-01.json").write_text(json.dumps({
+                "profile_id": "image", "status": "online", "deploy_mode": "deploy", "local_port": port}), encoding="utf-8")
+            with self.subTest(check="krea2-path"):
+                self.assertEqual(kestrel_common._profile_health_path(prof), "/ready")
+            script = fns + '\n_slot_swap_active(){ return 1; }; _clear_stale_swap_markers(){ :; }; log(){ :; }; trigger_slot_tunnel_self_heal(){ echo heal; }; KA="$1"; M=pro-slot-01; M_STATE="$KA/state/$M"; check_slot_tunnel_watchdog\n'
+            for code, body, ready, verdict in (
+                (503, {"loaded": False, "load_error": "failed"}, False, "B"),
+                (200, {"loaded": True, "load_error": "failed"}, False, "B"),
+                (503, {"loaded": False}, False, "L"),
+                (200, {"loaded": None}, False, "L"),
+                (200, {"loaded": True}, True, "H"),
+            ):
+                with self.subTest(code=code, body=body):
+                    state.update(code=code, body=body, paths=[])
+                    with self.subTest(check="common-readiness"):
+                        self.assertEqual(kestrel_common._http_probe_ready(port, "/ready", 1), ready)
+                    (state_dir / "tunnel-fails").write_text("1\n", encoding="utf-8")
+                    (state_dir / "tunnel-loading-since").unlink(missing_ok=True)
+                    r = sp.run(["bash", "-c", script, "watchdog", tmp], capture_output=True, text=True, timeout=10,
+                               env=dict(os.environ, MCP_PY=sys.executable, KESTREL_TUNNEL_LOADING_GRACE_SEC="600", KESTREL_TUNNEL_FAIL_THRESHOLD="2"))
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    with self.subTest(check="watchdog-verdict"):
+                        self.assertEqual(r.stdout.strip(), "heal" if verdict == "B" else "")
+                    with self.subTest(check="watchdog-path"):
+                        self.assertEqual(state["paths"], ["/ready", "/ready"])
+                    with self.subTest(check="watchdog-grace"):
+                        self.assertEqual((state_dir / "tunnel-loading-since").exists(), verdict == "L")
+                    fails = state_dir / "tunnel-fails"
+                    self.assertEqual(fails.read_text().strip() if fails.exists() else "", {"B": "2", "L": "1", "H": ""}[verdict])
+
+    def test_v044_concurrent_stale_task_and_inflight_cas(self) -> None:
+        import concurrent.futures
+        import threading
+        import kestrel_common as common
+        with tempfile.TemporaryDirectory() as tmp:
+            task_dir = pathlib.Path(tmp, "state", "tasks")
+            task_dir.mkdir(parents=True)
+            state_dir = pathlib.Path(tmp, "state", "pro-slot-01")
+            state_dir.mkdir()
+            task_path = task_dir / "pro-slot-01.json"
+            marker = state_dir / "create-inflight"
+            item = {"path": str(marker), "raw": "old-round", "slot": "pro-slot-01"}
+            for round_no in range(3):
+                with self.subTest(round=round_no), concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
+                    task_path.write_text(json.dumps({"status": "sniping", "updated_at": 1}), encoding="utf-8")
+                    barrier = threading.Barrier(8, timeout=10)
+                    def evaluate(*args):
+                        barrier.wait()
+                        return {"kind": "stale", "new_status": "stopped"}
+                    with mock.patch.object(common, "evaluate_stale_slot_task", side_effect=evaluate), mock.patch.object(common, "atomic_write_text", wraps=common.atomic_write_text) as write:
+                        results = list(pool.map(lambda _: common.advance_stale_slot_task(tmp, "pro-slot-01", now=1000), range(8)))
+                        self.assertEqual(write.call_count, 1)
+                        self.assertEqual(sum(r["new_status"] == "stopped" for r in results), 1)
+                        self.assertEqual(json.loads(task_path.read_text())["status"], "stopped")
+                    marker.write_text("old-round", encoding="utf-8")
+                    barrier = threading.Barrier(8, timeout=10)
+                    def sniper_alive(*args):
+                        barrier.wait()
+                        return False
+                    with mock.patch.object(common, "slot_sniper_alive", side_effect=sniper_alive), mock.patch.object(common, "_mark_slot_task_stopped") as stop:
+                        consumed = list(pool.map(lambda _: common._consume_inflight_marker(tmp, item, 1000), range(8)))
+                        self.assertEqual(sum(consumed), 1)
+                        stop.assert_called_once_with(tmp, "pro-slot-01", 1000)
+                        self.assertFalse(marker.exists())
+            # Refresh during the unlocked probe must defeat both stale CAS operations.
+            with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                for target in ("task", "marker"):
+                    with self.subTest(refresh=target):
+                        task_path.write_text(json.dumps({"status": "sniping", "updated_at": 1}), encoding="utf-8")
+                        marker.write_text("old-round", encoding="utf-8")
+                        entered, release = threading.Event(), threading.Event()
+                        def probe(*args):
+                            entered.set()
+                            if not release.wait(10):
+                                raise AssertionError("refresh fixture timed out")
+                            return {"kind": "stale", "new_status": "stopped"} if target == "task" else False
+                        fn = "evaluate_stale_slot_task" if target == "task" else "slot_sniper_alive"
+                        with mock.patch.object(common, fn, side_effect=probe), mock.patch.object(common, "_mark_slot_task_stopped") as stop:
+                            future = pool.submit(common.advance_stale_slot_task, tmp, "pro-slot-01", 1000) if target == "task" else pool.submit(common._consume_inflight_marker, tmp, item, 1000)
+                            try:
+                                self.assertTrue(entered.wait(10))
+                                task_path.write_text(json.dumps({"status": "online", "updated_at": 2000}), encoding="utf-8")
+                                marker.write_text("new-round", encoding="utf-8")
+                            finally:
+                                release.set()
+                            result = future.result(timeout=10)
+                            self.assertEqual(result["kind"] if target == "task" else result, "busy" if target == "task" else False)
+                            stop.assert_not_called()
+                            self.assertEqual(marker.read_text(), "new-round")
+                            self.assertEqual(json.loads(task_path.read_text()), {"status": "online", "updated_at": 2000})
+
     def test_keepalive_fd9_closed_for_mcp_children_and_lock_busy_log(self) -> None:
         import fcntl
         import subprocess as sp
@@ -12764,7 +13099,13 @@ class V043HardeningRegressionTest(unittest.TestCase):
                 failed_hook.assert_called_once_with(
                     plan_failed, "noop_hook.py", "hooked-l4", prof, "rollback", 18090, force_hook=True
                 )
-                clean_relay.assert_called_once_with(tmp, "pro-slot-01", 18090)
+                clean_relay.assert_has_calls(
+                    [mock.call(tmp, "pro-slot-01", 18093), mock.call(tmp, "pro-slot-01", 18090)],
+                    any_order=False,
+                )
+                self.assertEqual(
+                    [call.args[2] for call in clean_relay.call_args_list], [18093, 18090]
+                )
                 self.assertEqual(rb_rc, hot_swap.EXIT_CUTOVER_FAILED)
                 failed_task = json.loads(r6_task_path.read_text(encoding="utf-8"))
                 self.assertEqual(failed_task["status"], "deploy_failed")

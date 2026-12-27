@@ -559,6 +559,13 @@ def _profile_health_path(prof: object) -> str:
         )
         if ls_hp:
             return ls_hp
+    k2 = prof.get("krea2")
+    if isinstance(k2, dict):
+        k2_hp = _normalize_health_path(k2.get("health_path")) or _normalize_health_path(
+            k2.get("check_endpoint")
+        )
+        if k2_hp:
+            return k2_hp
     sw = prof.get("llama_swap")
     if isinstance(sw, dict):
         sw_hp = _normalize_health_path(sw.get("health_path"))
@@ -611,6 +618,8 @@ def _http_probe_ready(port: int, path: str, timeout: float) -> bool:
         parsed = json.loads(text)
     except ValueError:
         return True
+    if isinstance(parsed, dict) and str(parsed.get("load_error") or "").strip():
+        return False
     if isinstance(parsed, dict) and "loaded" in parsed:
         return parsed["loaded"] is True
     return True
@@ -991,18 +1000,25 @@ def _consume_inflight_marker(ka_dir: str, item: dict, now: float) -> bool:
     already rewrote the marker, nothing is touched.
     """
     path = item["path"]
-    try:
-        cur = pathlib.Path(path).read_text(encoding="utf-8").strip()
-    except OSError:
-        return False
-    if not cur or cur != item["raw"]:
-        return False
+    # Keep the slow liveness probe outside the lock, then re-read the marker.
     if slot_sniper_alive(ka_dir, item["slot"]):
         return False
-    try:
-        os.unlink(path)
-    except OSError:
-        pass
+
+    def _consume() -> bool:
+        try:
+            cur = pathlib.Path(path).read_text(encoding="utf-8").strip()
+        except OSError:
+            return False
+        if not cur or cur != item["raw"]:
+            return False
+        try:
+            os.unlink(path)
+        except OSError:
+            return False
+        return True
+
+    if not _with_tasks_lock(ka_dir, _consume):
+        return False
     _mark_slot_task_stopped(ka_dir, item["slot"], now)
     return True
 

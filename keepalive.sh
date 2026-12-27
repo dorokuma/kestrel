@@ -891,7 +891,7 @@ trigger_slot_tunnel_self_heal(){
 
 resolve_slot_tunnel_probe_path(){
   "${MCP_PY:-python3}" - "$KA/profiles.json" "$KA/state/tasks/$M.json" "$1" <<'PY' 2>/dev/null
-import json, pathlib, sys
+import json, os, pathlib, sys
 config_path, task_path, profile_id = sys.argv[1:]
 
 def _load_dict(p):
@@ -901,16 +901,34 @@ def _load_dict(p):
         return {}
     return d if isinstance(d, dict) else {}
 
+def _norm(v):
+    s = str(v or "").strip()
+    if not s:
+        return ""
+    return s if s.startswith("/") else "/" + s
+
 config = _load_dict(config_path) if pathlib.Path(config_path).is_file() else {}
 profiles = config.get("profiles") if isinstance(config.get("profiles"), dict) else {}
 prof = profiles.get(profile_id)
 if not isinstance(prof, dict):
     prof = _load_dict(task_path).get("profile_snapshot") or {}
-ls = prof.get("llama_server") if isinstance(prof, dict) else None
-hp = str(ls.get("health_path") or "").strip() if isinstance(ls, dict) else ""
-ce = str(ls.get("check_endpoint") or "").strip() if isinstance(ls, dict) else ""
-path = hp or ce or "/health"
-print(path if path.startswith("/") else "/" + path)
+hp = ""
+if isinstance(prof, dict):
+    hp = _norm(prof.get("health_path"))
+    if not hp:
+        ls = prof.get("llama_server")
+        if isinstance(ls, dict):
+            hp = _norm(ls.get("health_path")) or _norm(ls.get("check_endpoint"))
+    if not hp:
+        k2 = prof.get("krea2")
+        if isinstance(k2, dict):
+            hp = _norm(k2.get("health_path")) or _norm(k2.get("check_endpoint"))
+    if not hp:
+        sw = prof.get("llama_swap")
+        dep = str(prof.get("deploy_script") or "").strip()
+        if isinstance(sw, dict) and os.path.basename(dep) == "llama_swap_hook.py":
+            hp = _norm(sw.get("health_path"))
+print(hp or "/health")
 PY
 }
 
@@ -957,13 +975,27 @@ for p in ports:
                     parsed = json.loads(resp.read(65536).decode("utf-8", errors="replace"))
                 except Exception:
                     parsed = None
-                verdict = "L" if isinstance(parsed, dict) and parsed.get("loaded") is False else "H"
+                verdict = "L" if isinstance(parsed, dict) and "loaded" in parsed and parsed.get("loaded") is not True else "H"
+                if isinstance(parsed, dict) and str(parsed.get("load_error") or "").strip():
+                    verdict = "B"
             elif code == 503:
-                verdict = "L"
+                try:
+                    parsed = json.loads(resp.read(8192).decode("utf-8", errors="replace"))
+                except Exception:
+                    parsed = None
+                verdict = "B" if isinstance(parsed, dict) and str(parsed.get("load_error") or "").strip() else "L"
             else:
                 verdict = "B"
     except urllib.error.HTTPError as he:
-        verdict = "L" if he.code == 503 else "B"
+        verdict = "B"
+        if he.code == 503:
+            verdict = "L"
+            try:
+                parsed = json.loads(he.read(8192).decode("utf-8", errors="replace"))
+                if isinstance(parsed, dict) and str(parsed.get("load_error") or "").strip():
+                    verdict = "B"
+            except Exception:
+                pass
         he.close()
     except Exception:
         verdict = "0"

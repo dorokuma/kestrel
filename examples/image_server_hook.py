@@ -33,6 +33,7 @@ import base64
 import hashlib
 import json
 import os
+import shlex
 import sys
 
 KESTREL_SUPPORTS_DEPLOY_PHASES = 1
@@ -689,6 +690,40 @@ def build_cli_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _host_env_value(key: str) -> str:
+    """Read a host setting without logging it or executing dotenv contents."""
+    value = str(os.environ.get(key) or "").strip()
+    if value:
+        return value
+    try:
+        with open(os.path.join(_llama.KA_DIR, ".env"), encoding="utf-8") as source:
+            for line in source:
+                name, sep, raw = line.strip().removeprefix("export ").partition("=")
+                if sep and name.strip() == key:
+                    try:
+                        parts = shlex.split(raw, comments=True)
+                    except ValueError:
+                        continue
+                    if len(parts) == 1 and parts[0]:
+                        return parts[0]
+    except OSError:
+        pass
+    return ""
+
+
+def resolve_krea2_auth_env(spec: dict) -> tuple[bool, str]:
+    """Preserve profile auth, fill missing host settings, and fail closed."""
+    env = spec.setdefault("env", {})
+    for key in ("KREA2_MCP_TOKEN", "KREA2_ALLOW_NO_AUTH"):
+        if not str(env.get(key) or "").strip():
+            value = _host_env_value(key)
+            if value:
+                env[key] = value
+    if not str(env.get("KREA2_MCP_TOKEN") or "").strip() and str(env.get("KREA2_ALLOW_NO_AUTH") or "").strip() != "1":
+        return False, "krea2 requires KREA2_MCP_TOKEN (in profile krea2.env, host env, or .env) or explicit KREA2_ALLOW_NO_AUTH=1"
+    return True, ""
+
+
 def main(argv: list[str] | None = None) -> int:
     ns = build_cli_parser().parse_args(argv)
     active_pid, active_prof = _llama._resolve_active_profile(ns.profile)
@@ -725,6 +760,10 @@ def main(argv: list[str] | None = None) -> int:
             hf = _llama._host_hf_token()
             if hf:
                 spec["env"]["HF_TOKEN"] = hf
+        auth_ok, auth_error = resolve_krea2_auth_env(spec)
+        if not auth_ok:
+            _llama._emit_log(f"ERROR: {auth_error}", ns.log_file)
+            return 2
         _upload_server_code(mcp, session, spec["work_dir"])
         _llama._emit_log(f"STAGE=start_krea2_server phase={phase} profile={active_pid} model={spec['model_id']}", ns.log_file)
         out = _llama._mcp_exec_checked(mcp, session, _build_cutover_code(spec, force=bool(ns.force)))

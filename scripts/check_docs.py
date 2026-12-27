@@ -186,6 +186,22 @@ def _check_readme_prose_lines(filename: str, prose_lines: list[tuple[int, str]],
             errors.append(f"{filename}:{lineno}: missing space between CJK and Latin/digit: {line.strip()!r}")
 
 
+def check_release_badge(filename: str, text: str, errors: list[str]) -> None:
+    version_path = REPO_ROOT / "VERSION"
+    if not version_path.is_file():
+        errors.append("missing VERSION")
+        return
+    version = version_path.read_text(encoding="utf-8").strip()
+    if not version:
+        errors.append("empty VERSION")
+        return
+    expected = (
+        f'alt="Release: v{version}" src="https://img.shields.io/badge/Release-v{version}-10b981'
+    )
+    if text.count(expected) != 1:
+        errors.append(f"{filename}: Release badge version must match VERSION v{version} (alt and badge URL)")
+
+
 def check_readme(filename: str, is_zh: bool, errors: list[str]) -> None:
     p = REPO_ROOT / filename
     if not p.is_file():
@@ -204,6 +220,7 @@ def check_readme(filename: str, is_zh: bool, errors: list[str]) -> None:
     if "#gh-dark-mode-only" in text or "#gh-light-mode-only" in text:
         errors.append(f"{filename}: deprecated #gh-*-mode-only suffix found; use <picture> instead")
 
+    check_release_badge(filename, text, errors)
     _check_readme_required_tokens(filename, text, is_zh, errors)
     prose_lines = _strip_fenced_blocks(lines)
     prose_joined = "\n".join(line for _, line in prose_lines)
