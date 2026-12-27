@@ -59,10 +59,14 @@ REQ_FILES=(
   scripts/hot_swap.py
   scripts/check_docs.py
   scripts/release-check.sh
+  scripts/bootstrap_qwen4_g4_basalt_dual.py
+  scripts/prepull/krea2-nsfw-l4.sh
   examples/post_boot_hook.py
   examples/llama_server_hook.py
   examples/llama_swap_hook.py
   examples/_hook_common.py
+  examples/image_server_hook.py
+  examples/remote/krea2_server.py
   deploy/systemd/kestrel-keepalive.service
   deploy/systemd/kestrel-bot.service
   deploy/systemd/kestrel-sniper@.service
@@ -94,6 +98,7 @@ EXEC_FILES=(
   examples/post_boot_hook.py
   examples/llama_server_hook.py
   examples/llama_swap_hook.py
+  examples/image_server_hook.py
 )
 
 for f in "${EXEC_FILES[@]}"; do

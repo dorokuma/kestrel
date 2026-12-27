@@ -432,20 +432,57 @@ _krea2_cfg = prof.get("krea2") if isinstance(prof.get("krea2"), dict) else {}
 _ps = task.get("profile_snapshot") if isinstance(task.get("profile_snapshot"), dict) else {}
 _ps_llama = _ps.get("llama_server") if isinstance(_ps.get("llama_server"), dict) else {}
 _ps_krea2 = _ps.get("krea2") if isinstance(_ps.get("krea2"), dict) else {}
-_k2_def = (
-    bool(_krea2_cfg.get("deferred_health"))
-    if "deferred_health" in _krea2_cfg and _krea2_cfg.get("deferred_health") is not None
-    else (
-        bool(_ps_krea2.get("deferred_health"))
-        if "deferred_health" in _ps_krea2 and _ps_krea2.get("deferred_health") is not None
-        else bool(_krea2_cfg or _ps_krea2)
-    )
-)
-_exp_def = prof.get("deferred_health") if "deferred_health" in prof and prof.get("deferred_health") is not None else None
-deferred_health = "1" if ((_exp_def if _exp_def is not None else (_llama_cfg.get("deferred_health") or _ps_llama.get("deferred_health") or _k2_def))) else "0"
-hp = str(prof.get("health_path") or _llama_cfg.get("health_path") or _krea2_cfg.get("health_path") or "").strip()
-ce = str(_llama_cfg.get("check_endpoint") or _krea2_cfg.get("check_endpoint") or "").strip()
-health_path = hp or ce or "/health"
+def _defers(p_obj):
+    if p_obj.get("deferred_health") is not None:
+        return bool(p_obj.get("deferred_health"))
+    ls = p_obj.get("llama_server")
+    if isinstance(ls, dict) and ls.get("deferred_health") is not None:
+        return bool(ls.get("deferred_health"))
+    k2 = p_obj.get("krea2")
+    if isinstance(k2, dict):
+        return bool(k2.get("deferred_health", True))
+    return False
+
+_health_prof = prof if prof else _ps
+_deferred = _defers(_health_prof)
+deferred_health = "1" if _deferred else "0"
+deferred_health_wait_sec = 20
+if _deferred:
+    blocks = [_health_prof]
+    for sub_key in ("llama_server", "krea2"):
+        sub = _health_prof.get(sub_key)
+        if isinstance(sub, dict):
+            blocks.append(sub)
+    base = 0.0
+    for blk in blocks:
+        for key in ("health_timeout_sec", "startup_timeout_sec"):
+            try:
+                base = max(base, float(blk.get(key) or 0.0))
+            except (TypeError, ValueError):
+                continue
+    deferred_health_wait_sec = int(max(1200, base))
+# Host precedence matches kestrel_common / keepalive / tg_bot. Swap health_path
+# requires llama_swap_hook.py; hosts never synthesize hot_swap's /upstream path.
+def _hp_norm(v):
+    s = str(v or "").strip()
+    if not s:
+        return ""
+    return s if s.startswith("/") else "/" + s
+hp = _hp_norm(_health_prof.get("health_path"))
+if not hp:
+    _ls = _health_prof.get("llama_server")
+    if isinstance(_ls, dict):
+        hp = _hp_norm(_ls.get("health_path")) or _hp_norm(_ls.get("check_endpoint"))
+if not hp:
+    _k2 = _health_prof.get("krea2")
+    if isinstance(_k2, dict):
+        hp = _hp_norm(_k2.get("health_path")) or _hp_norm(_k2.get("check_endpoint"))
+if not hp:
+    _sw = _health_prof.get("llama_swap")
+    _dep = str(_health_prof.get("deploy_script") or "").strip()
+    if isinstance(_sw, dict) and os.path.basename(_dep) == "llama_swap_hook.py":
+        hp = _hp_norm(_sw.get("health_path"))
+health_path = hp or "/health"
 if not health_path.startswith("/"):
     health_path = "/" + health_path
 if any(c in health_path for c in "\n\r\0"):
@@ -453,7 +490,8 @@ if any(c in health_path for c in "\n\r\0"):
 
 extra_ports_list = []
 if dep_mode == "deploy":
-    for blk in (task, prof, _llama_cfg, _krea2_cfg, _ps, _ps_llama, _ps_krea2):
+    extra_blocks = (prof, _llama_cfg, _krea2_cfg) if prof else (task, _ps, _ps_llama, _ps_krea2)
+    for blk in extra_blocks:
         raw_ep = blk.get("extra_local_ports") if isinstance(blk, dict) else None
         if not isinstance(raw_ep, (list, tuple)):
             continue
@@ -466,7 +504,7 @@ if dep_mode == "deploy":
                 extra_ports_list.append(ep_i)
 extra_local_ports = ",".join(str(p) for p in extra_ports_list)
 
-for x in (pid, acct, tier, slot, spec_id, spec_label, variant, gpu, shape, "1" if sup_dep else "0", dep_mode, str(port), race_id, " ".join(peers), deploy_py, log_f, acct_tf, deferred_health, health_path, extra_local_ports):
+for x in (pid, acct, tier, slot, spec_id, spec_label, variant, gpu, shape, "1" if sup_dep else "0", dep_mode, str(port), race_id, " ".join(peers), deploy_py, log_f, acct_tf, deferred_health, health_path, extra_local_ports, str(deferred_health_wait_sec)):
     print(x)
 PY
 )
@@ -500,8 +538,10 @@ LOG="${_CFG[15]}"
 ACCT_TOKEN_FILE="${_CFG[16]:-$KA/accounts/$ACCT/.config/colab-cli/token.json}"
 HEALTH_PATH="${_CFG[18]:-/health}"
 EXTRA_LOCAL_PORTS="${_CFG[19]:-}"
+DEFERRED_HEALTH_WAIT_SEC="${_CFG[20]:-20}"
 
 if [ "$PRINT_CONFIG" -eq 1 ]; then
+  printf 'DEFERRED_HEALTH=%s\nDEFERRED_HEALTH_WAIT_SEC=%s\n' "$DEFERRED_HEALTH" "$DEFERRED_HEALTH_WAIT_SEC"
   printf 'HEALTH_PATH=%s\n' "$HEALTH_PATH"
   printf 'EXTRA_LOCAL_PORTS=%s\n' "$EXTRA_LOCAL_PORTS"
   printf "PROFILE_ID=%s\nACCT=%s\nTIER=%s\nSLOT=%s\nSPEC_ID=%s\nSPEC_LABEL=%s\nVARIANT=%s\nGPU=%s\nSHAPE=%s\nSUPPORTS_DEPLOY=%s\nDEPLOY_MODE=%s\nLOCAL_PORT=%s\nRACE_ID=%s\nRACE_PEERS=%s\nDEPLOY_PY=%s\nLOG=%s\nSYSTEMD_SCOPE=%s\n" \
@@ -510,7 +550,10 @@ if [ "$PRINT_CONFIG" -eq 1 ]; then
 fi
 
 mkdir -p "$KA/logs" "$KA/bound" "$KA/want" "$KA/state/$SLOT" "$KA/state/tasks" "$KA/state/races"
-printf "%s\n" "$ACCT" > "$KA/state/$SLOT/account"
+ACCT_TMP="$KA/state/$SLOT/.account.$$"
+printf "%s\n" "$ACCT" > "$ACCT_TMP"
+chmod 600 "$ACCT_TMP" 2>/dev/null || true
+mv -f "$ACCT_TMP" "$KA/state/$SLOT/account"
 # opt-4: mirror the CU-guard condition below to decide whether the round's
 # helper call also runs `colab usage` in-process (same expression, same order).
 _low_tier_probe=$(printf '%s' "$TIER" | tr '[:upper:]' '[:lower:]')
@@ -663,6 +706,16 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
         })
     if dmode == "keepalive_only":
         data["profile_snapshot"] = None
+    elif dmode == "deploy":
+        try:
+            with open(os.path.join(ka, "profiles.json"), encoding="utf-8") as pf:
+                cfg = json.load(pf)
+        except (OSError, ValueError):
+            cfg = {}
+        profiles = cfg.get("profiles") if isinstance(cfg, dict) else None
+        live_prof = profiles.get(pid) if isinstance(profiles, dict) else None
+        if isinstance(live_prof, dict) and live_prof:
+            data["profile_snapshot"] = dict(live_prof)
     data["status"] = t_status
     data["updated_at"] = time.time()
     if t_rt:
@@ -753,6 +806,25 @@ _on_term() {
 trap '_on_exit' EXIT
 trap '_on_term' SIGTERM SIGINT
 
+append_inflight_field() {
+  # M2: atomically append one `key=value` token to create-inflight (same-dir
+  # temp + mv -f), preserving the existing record verbatim. No-op when the file
+  # is absent or already carries the field.
+  local field="${1:-}" val="${2:-}" rec
+  [ -n "$field" ] && [ -n "$val" ] || return 0
+  [ -f "$INFLIGHT_FILE" ] || return 0
+  rec=$(tr -d '\r' < "$INFLIGHT_FILE" | head -n1 | sed -E 's/^[[:space:]]+//;s/[[:space:]]+$//')
+  [ -n "$rec" ] || return 0
+  case " $rec " in
+    *" ${field}="*) return 0 ;;
+  esac
+  INFLIGHT_TMP="${INFLIGHT_FILE}.tmp.$$"
+  printf '%s %s=%s\n' "$rec" "$field" "$val" > "$INFLIGHT_TMP"
+  chmod 640 "$INFLIGHT_TMP"
+  mv -f "$INFLIGHT_TMP" "$INFLIGHT_FILE"
+  INFLIGHT_TMP=""
+}
+
 interruptible_sleep() {
   local dur="$1"
   sleep "$dur" &
@@ -783,6 +855,41 @@ ka, my_slot, want_p, my_race = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.a
 t_dir = os.path.join(ka, "state", "tasks")
 if not os.path.isdir(t_dir):
     sys.exit(1)
+_bin = os.environ.get("KESTREL_BIN_DIR") or os.path.join(ka, "bin")
+if _bin and os.path.isfile(os.path.join(_bin, "kestrel_common.py")):
+    sys.path.insert(0, _bin)
+try:
+    from kestrel_common import task_extra_local_ports
+except ImportError:
+    task_extra_local_ports = None
+profs = {}
+try:
+    with open(os.path.join(ka, "profiles.json"), "r", encoding="utf-8") as pf:
+        _cfg = json.load(pf)
+    if isinstance(_cfg, dict) and isinstance(_cfg.get("profiles"), dict):
+        profs = _cfg["profiles"]
+except Exception:
+    profs = {}
+
+def slot_ports(td):
+    ports = set()
+    try:
+        lp = int(td.get("local_port") or 0)
+    except (TypeError, ValueError):
+        lp = 0
+    if 1 <= lp <= 65535:
+        ports.add(lp)
+    extras = task_extra_local_ports(td, ka_dir=ka, profiles=profs) if task_extra_local_ports else td.get("extra_local_ports")
+    if isinstance(extras, list):
+        for item in extras:
+            try:
+                ep = int(item)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= ep <= 65535:
+                ports.add(ep)
+    return ports
+
 for fn in os.listdir(t_dir):
     if not fn.endswith(".json") or fn.startswith(".") or fn == f"{my_slot}.json":
         continue
@@ -792,22 +899,7 @@ for fn in os.listdir(t_dir):
             td = json.load(rf) or {}
     except Exception:
         continue
-    if not isinstance(td, dict):
-        continue
-    other_ports = set()
-    lp = int(td.get("local_port") or 0)
-    if lp > 0:
-        other_ports.add(lp)
-    raw_ex = td.get("extra_local_ports")
-    if isinstance(raw_ex, list):
-        for item in raw_ex:
-            try:
-                pi = int(item)
-                if pi > 0:
-                    other_ports.add(pi)
-            except (TypeError, ValueError):
-                pass
-    if want_p not in other_ports:
+    if not isinstance(td, dict) or want_p not in slot_ports(td):
         continue
     if my_race and str(td.get("race_id") or "").strip() == my_race:
         continue
@@ -830,7 +922,8 @@ allocate_or_confirm_deploy_port() {
   local alloc_out
   alloc_out=$("$VENV_PY" - "$KA" "$SLOT" "$LOCAL_PORT" "$RACE_ID" "$PROFILE_ID" "$ACCT" "$TIER" "$SPEC_ID" "$SPEC_LABEL" "$VARIANT" "$GPU" "$SHAPE" "$DEPLOY_MODE" "$RACE_PEERS" "$LOG" "$SUPPORTS_DEPLOY" "$DEPLOY_PY" "$EXTRA_LOCAL_PORTS" <<'PY'
 import fcntl, json, os, pathlib, re, subprocess, sys, tempfile, time
-(ka, slot, cur_p_s, race_id, pid, acct, tier, sid, slbl, var, gpu, shp, dmode, peers, logf, sup_dep, dpy, extra_ports_csv) = sys.argv[1:19]
+(ka, slot, cur_p_s, race_id, pid, acct, tier, sid, slbl, var, gpu, shp, dmode, peers, logf, sup_dep, dpy) = sys.argv[1:18]
+extra_ports_csv = sys.argv[18] if len(sys.argv) > 18 else ""
 cur_p = int(cur_p_s or 0)
 p_path = os.path.join(ka, "profiles.json")
 raw = json.loads(pathlib.Path(p_path).read_text(encoding="utf-8")) if os.path.isfile(p_path) else {}
@@ -838,6 +931,65 @@ raw_pool = raw.get("port_pool") if isinstance(raw, dict) else None
 pool = [int(x) for x in raw_pool if 1024 <= int(x) <= 65535 and int(x) not in (22, 1022)] if isinstance(raw_pool, list) and raw_pool else []
 if not pool:
     pool = list(range(18090, 18106))
+
+
+def _profile_extras(prof_obj):
+    blocks = [prof_obj] if isinstance(prof_obj, dict) else []
+    for sub_key in ("llama_server", "krea2"):
+        sub = prof_obj.get(sub_key) if isinstance(prof_obj, dict) else None
+        if isinstance(sub, dict):
+            blocks.append(sub)
+    out = []
+    for blk in blocks:
+        raw_e = blk.get("extra_local_ports")
+        if not isinstance(raw_e, (list, tuple)):
+            continue
+        for item in raw_e:
+            try:
+                ep = int(item)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= ep <= 65535 and ep not in out:
+                out.append(ep)
+    return out
+
+
+_raw_profs = raw.get("profiles") if isinstance(raw, dict) else None
+prof_extras = _profile_extras(_raw_profs.get(pid) if isinstance(_raw_profs, dict) else None)
+
+
+def _task_extras(td):
+    """Task's extra_local_ports, falling back to its profile for v0.4.2 tasks.
+
+    M3: a task written by v0.4.2 carries no `extra_local_ports` key while its
+    dual-mode secondary tunnel is already listening; fall back to
+    `profile_snapshot` and then to `profiles[profile_id]` so those ports stay
+    recognised as owned instead of being reported as a conflict.
+    """
+    if not isinstance(td, dict):
+        return []
+    raw_e = td.get("extra_local_ports")
+    if isinstance(raw_e, (list, tuple)):
+        out = []
+        for item in raw_e:
+            try:
+                ep = int(item)
+            except (TypeError, ValueError):
+                continue
+            if 1 <= ep <= 65535 and ep not in out:
+                out.append(ep)
+        return out  # Explicit empty lists are authoritative too.
+    if "extra_local_ports" in td and raw_e is not None:
+        return []
+    snap = td.get("profile_snapshot")
+    if isinstance(snap, dict):
+        ex = _profile_extras(snap)
+        if ex:
+            return ex
+    pid0 = str(td.get("profile_id") or "").strip()
+    if pid0 and isinstance(_raw_profs, dict):
+        return _profile_extras(_raw_profs.get(pid0))
+    return []
 
 def listening_ports():
     ports = set()
@@ -876,32 +1028,54 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
             continue
         if not isinstance(otd, dict):
             continue
+        o_ports = set()
+        try:
+            olp = int(otd.get("local_port") or 0)
+        except (TypeError, ValueError):
+            olp = 0
+        if 1 <= olp <= 65535:
+            o_ports.add(olp)
+        for oep in _task_extras(otd):
+            o_ports.add(oep)
+        if not o_ports:
+            continue
         if race_id and str(otd.get("race_id") or "").strip() == race_id:
             continue
         ost = str(otd.get("status") or "").strip()
-        if not (ost in ("sniping", "deploying", "online") or os.path.isfile(os.path.join(ka, "want", other)) or os.path.isfile(os.path.join(ka, "bound", other))):
-            continue
-        op = int(otd.get("local_port") or 0)
-        if op > 0:
-            claimed.add(op)
-        raw_ex = otd.get("extra_local_ports")
-        if isinstance(raw_ex, list):
-            for item in raw_ex:
-                try:
-                    pi = int(item)
-                    if pi > 0:
-                        claimed.add(pi)
-                except (TypeError, ValueError):
-                    pass
+        if ost in ("sniping", "deploying", "online") or os.path.isfile(os.path.join(ka, "want", other)) or os.path.isfile(os.path.join(ka, "bound", other)):
+            claimed |= o_ports
 
     listen = listening_ports()
     pre_port = int(my_td.get("local_port") or 0) if isinstance(my_td, dict) else 0
     my_st = str(my_td.get("status") or "").strip() if isinstance(my_td, dict) else ""
+    # M3: this slot's own existing extras (falling back to its profile for a
+    # v0.4.2 task) are exempt while it is still bound, so a redeploy in place
+    # never conflicts with its own listening secondary tunnel.
+    my_extras_prev = _task_extras(my_td) if own_bound else []
+    target_extras = []
+    for tok in (extra_ports_csv or "").replace(",", " ").split():
+        try:
+            pi = int(tok)
+        except ValueError:
+            continue
+        if 1 <= pi <= 65535 and pi not in target_extras:
+            target_extras.append(pi)
+    if not target_extras:
+        target_extras = list(prof_extras)
+    # S4: a profile's secondary tunnel ports are as exclusive as its primary one.
+    for ep in target_extras:
+        if ep in claimed:
+            sys.stderr.write(f"extra_local_ports conflict: port {ep} is claimed by another active slot\n")
+            sys.exit(3)
+        if ep in listen and not (own_bound and ep in my_extras_prev):
+            sys.stderr.write(f"extra_local_ports conflict: port {ep} is already in local use\n")
+            sys.exit(3)
+    forbidden = set(prof_extras) | set(target_extras)
     chosen = 0
-    if pre_port > 0 and my_st in ("sniping", "deploying", "online", "deploy_failed") and pre_port not in claimed and (own_bound or pre_port not in listen or bool(race_id)):
+    if pre_port > 0 and pre_port not in forbidden and my_st in ("sniping", "deploying", "online", "deploy_failed") and pre_port not in claimed and (own_bound or pre_port not in listen or bool(race_id)):
         chosen = pre_port
     else:
-        cands = ([cur_p] if cur_p > 0 else []) + [p for p in pool if p != cur_p]
+        cands = ([cur_p] if cur_p > 0 and cur_p not in forbidden else []) + [p for p in pool if p != cur_p and p not in forbidden]
         for cand in cands:
             if cand not in claimed and (own_bound and cand == cur_p or cand not in listen):
                 chosen = cand
@@ -912,23 +1086,19 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
     if not isinstance(my_td, dict) or not my_td:
         my_td = {"slot": slot, "created_at": time.time()}
     keep_st = my_st if (own_bound and my_st == "online") else "sniping"
-    ep_list = []
-    for tok in (extra_ports_csv or "").replace(",", " ").split():
-        try:
-            pi = int(tok)
-        except ValueError:
-            continue
-        if 1 <= pi <= 65535 and pi != chosen and pi not in ep_list:
-            ep_list.append(pi)
+    persisted_extras = list(target_extras) if chosen > 0 else []
     my_td.update({
         "slot": slot, "profile_id": pid, "account": acct, "tier": tier,
         "spec_id": sid, "spec_label": slbl, "variant": var, "accelerator": gpu,
         "shape": shp, "supports_deploy": (sup_dep == "1"),
         "deploy_mode": dmode, "deploy_script": dpy, "local_port": chosen,
-        "extra_local_ports": ep_list,
+        "extra_local_ports": persisted_extras,
         "race_id": race_id, "race_peers": peers.split() if peers else [], "log_file": logf,
         "status": keep_st, "updated_at": time.time(),
     })
+    live_prof = _raw_profs.get(pid) if isinstance(_raw_profs, dict) else None
+    if dmode == "deploy" and isinstance(live_prof, dict) and live_prof:
+        my_td["profile_snapshot"] = dict(live_prof)
     fd, tmp = tempfile.mkstemp(prefix=f".{slot}.", dir=tasks_dir)
     try:
         os.fchmod(fd, 0o600)
@@ -944,7 +1114,12 @@ with open(lock_p, "a+", encoding="utf-8") as lf:
     print(chosen)
 PY
   ) || {
-    echo "ERROR: local tunnel port pool exhausted for slot ${SLOT}" >&2
+    _alloc_rc=$?
+    if [ "$_alloc_rc" -eq 3 ]; then
+      echo "ERROR: target profile extra_local_ports conflict for slot ${SLOT}" >&2
+    else
+      echo "ERROR: local tunnel port pool exhausted for slot ${SLOT}" >&2
+    fi
     exit 2
   }
   if [ -n "$alloc_out" ]; then
@@ -1202,6 +1377,40 @@ p_acct = read_peer_acct()
 if not p_acct:
     sys.exit(0)
 
+# P1-4: never delete a runtime that already existed before this create round
+# (pre=...) and skip entries whose runtimeSpec clearly contradicts the target.
+_inf_parts = exp_inf.split()
+_pre_rts = set()
+_rt_name = ""
+for _tok in _inf_parts[5:]:
+    if _tok.startswith("pre="):
+        _pv = _tok[4:].strip()
+        if _pv and _pv != "-":
+            _pre_rts = {x for x in _pv.split(",") if x}
+    elif _tok.startswith("rt="):
+        _rt_name = _tok[3:].strip()
+_t_var = _inf_parts[3] if len(_inf_parts) >= 4 else ""
+_t_gpu = _inf_parts[4] if len(_inf_parts) >= 5 else ""
+
+def _spec_ok(rt):
+    spec = rt.get("runtimeSpec") or {}
+    var = str(spec.get("variant") or "").strip()
+    acc = str(spec.get("accelerator") or "").strip()
+    if not var and not acc:
+        return True
+    if _t_var == "VARIANT_CPU":
+        cpu_accs = ("", "NONE", "ACCELERATOR_NONE") if _t_gpu in ("NONE", "ACCELERATOR_NONE", "") else ("", _t_gpu)
+        if var and var != "VARIANT_CPU":
+            return False
+        return (not acc) or acc in cpu_accs
+    if _t_var and var and var != _t_var:
+        return False
+    if _t_gpu and acc:
+        if _t_gpu in ("NONE", "ACCELERATOR_NONE"):
+            return acc in ("NONE", "ACCELERATOR_NONE")
+        return acc == _t_gpu
+    return True
+
 def snapshot_guard():
     if os.path.isfile(os.path.join(ka, "want", peer)):
         return "abort", set()
@@ -1214,7 +1423,7 @@ def snapshot_guard():
         return "abort", set()
     lock_p = os.path.join(ka, "state", "bound_claim.lock")
     os.makedirs(os.path.dirname(lock_p), exist_ok=True)
-    prot = set()
+    prot = set(_pre_rts)
     with open(lock_p, "a+", encoding="utf-8") as lf:
         fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
         b_dir = os.path.join(ka, "bound")
@@ -1293,7 +1502,21 @@ for d_str in delays_raw.split():
     if st2 == "abort": sys.exit(0)
     if st2 == "defer": continue
     protected = prot1 | prot2
-    cands = [str(r.get("name") or "").strip() for r in rts if r.get("name") and str(r.get("name")).strip() not in protected]
+    if _rt_name:
+        # M2: an exact rt= credential beats spec matching, so only the runtime
+        # this round created can ever be deleted.
+        cands = [
+            str(r.get("name") or "").strip()
+            for r in rts
+            if r.get("name") and str(r.get("name")).strip() == _rt_name
+            and _rt_name not in protected
+        ]
+    else:
+        cands = [
+            str(r.get("name") or "").strip()
+            for r in rts
+            if r.get("name") and str(r.get("name")).strip() not in protected and _spec_ok(r)
+        ]
     if cands:
         all_ok, deferred = True, False
         for rn in cands:
@@ -1636,6 +1859,11 @@ for rt in data.get("runtimes") or []:
         others.append(f"{name}({var}/{acc}/{shp})")
 print(f"MATCHED={matched}")
 print("OTHERS=" + ",".join(others))
+print("PRE=" + (",".join(
+    str(rt.get("name") or "").strip()
+    for rt in (data.get("runtimes") or [])
+    if isinstance(rt, dict) and str(rt.get("name") or "").strip()
+) or "-"))
 PY
 )
 
@@ -1647,6 +1875,10 @@ PY
 
   EXISTING_RT=$(printf "%s\n" "$PARSED_LIST" | sed -n "s/^MATCHED=//p" | head -n1)
   OTHER_RTS=$(printf "%s\n" "$PARSED_LIST" | sed -n "s/^OTHERS=//p" | head -n1)
+  # P1-4: runtimes that already existed for this account before this create round.
+  # They are user-owned (hand-started Colab); any later reaper must never delete them.
+  PRE_RTS=$(printf "%s\n" "$PARSED_LIST" | sed -n "s/^PRE=//p" | head -n1)
+  [ -n "$PRE_RTS" ] || PRE_RTS="-"
 
   if [ -n "$EXISTING_RT" ]; then
     if is_protected_by_other_slot "$EXISTING_RT"; then
@@ -1708,7 +1940,7 @@ PY
     CREATE_ARGS="{\"runtime\":{\"runtimeSpec\":{\"variant\":\"${VARIANT}\",\"accelerator\":\"${EFF_ACCEL}\",\"shape\":\"${SHAPE}\"}},\"requestId\":\"${REQ_ID}\"}"
 
     INFLIGHT_TMP="${INFLIGHT_FILE}.tmp.$$"
-    printf "%s %s %s %s %s\n" "$(date +%s)" "$ACCT" "$REQ_ID" "$VARIANT" "$GPU" > "$INFLIGHT_TMP"
+    printf "%s %s %s %s %s pre=%s\n" "$(date +%s)" "$ACCT" "$REQ_ID" "$VARIANT" "$GPU" "$PRE_RTS" > "$INFLIGHT_TMP"
     chmod 640 "$INFLIGHT_TMP"
     mv -f "$INFLIGHT_TMP" "$INFLIGHT_FILE"
     INFLIGHT_TMP=""
@@ -1745,6 +1977,10 @@ except Exception:
         RUNTIME_NAME="$NEW_RT"
         CREATED_BY_SELF=1
         PENDING_REQ_ID=""
+        # M2: bind the marker to the exact runtime this round created, before
+        # entering RACE_LOCK / arm_slot_keepalive, so a later auto-reap deletes
+        # only this runtime and never a same-spec manual instance.
+        append_inflight_field rt "$NEW_RT"
         log "attempt=${ATTEMPT} ACQUIRED ${SPEC_LABEL} runtime: ${RUNTIME_NAME} (requestId=${REQ_ID})"
       else
         PENDING_REQ_ID=""
@@ -1872,6 +2108,9 @@ except Exception:
             rm -f "$INFLIGHT_FILE" "$KA/want/$SLOT" "$KA/bound/$SLOT" "$SELF_DEL_FLAG"
           else
             rm -f "$KA/want/$SLOT" "$KA/bound/$SLOT" "$SELF_DEL_FLAG"
+            # M2: the kept marker must name the exact redundant runtime so the
+            # late reaper deletes only it.
+            append_inflight_field rt "$RUNTIME_NAME"
             SELF_INF=""
             if [ -f "$INFLIGHT_FILE" ]; then
               SELF_INF=$(tr -d '\r' < "$INFLIGHT_FILE" | head -n1 | sed -E 's/^[[:space:]]+//;s/[[:space:]]+$//')
@@ -2009,7 +2248,7 @@ if [ "$DEPLOY_RC" -eq 0 ] && [ "${LOCAL_PORT:-0}" -gt 0 ] 2>/dev/null && [ "${KE
   if [ -n "${KESTREL_SNIPE_HEALTH_WAIT_SEC:-}" ]; then
     _hw_sec="$KESTREL_SNIPE_HEALTH_WAIT_SEC"
   elif [ "$DEFERRED_HEALTH" = "1" ]; then
-    _hw_sec=2400
+    _hw_sec="$DEFERRED_HEALTH_WAIT_SEC"
   else
     _hw_sec=20
   fi
