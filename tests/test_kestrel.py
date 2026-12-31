@@ -10244,7 +10244,8 @@ class DualModelHardeningRegressionTest(unittest.TestCase):
             rec = json.loads(pathlib.Path(envdbg).read_text(encoding="utf-8"))
             self.assertEqual(rec["phase"], "cutover")
             self.assertEqual(rec["json_env"], "", "oversized compat JSON must not stay in the env (128 KiB cap)")
-            self.assertTrue(rec["file_env"].endswith("compat-profiles.json"))
+            self.assertTrue(os.path.basename(rec["file_env"]).startswith(".compat-profiles-"))
+            self.assertTrue(rec["file_env"].endswith(".json"))
             self.assertTrue(rec["file_exists"])
             self.assertEqual(rec["file_mode"], "0o600")
             self.assertTrue(rec["file_head"].startswith("{"))
@@ -10919,17 +10920,21 @@ class GateFixRegressionTest(unittest.TestCase):
                 prev_profile_id="keepalive-only",
                 target_profile_id="fat",
             )
-            compat_p = os.path.join(tmp, "state", "pro-slot-01", "compat-profiles.json")
             observed: dict = {}
 
             def _fake_popen(cmd, **kw):
-                observed["mode"] = oct(os.stat(compat_p).st_mode & 0o777)
-                observed["size"] = os.path.getsize(compat_p)
+                cf = kw["env"]["KESTREL_COMPATIBLE_PROFILES_FILE"]
+                observed["path"] = cf
+                observed["mode"] = oct(os.stat(cf).st_mode & 0o777)
+                observed["size"] = os.path.getsize(cf)
                 raise FileNotFoundError(2, "No such file or directory")
 
             with mock.patch.object(hot_swap.subprocess, "Popen", _fake_popen):
                 with self.assertRaises(FileNotFoundError):
                     hot_swap._invoke_hook_phase(plan, hook, "fat", {}, "cutover", 18090)
+            compat_p = observed.get("path", "")
+            self.assertTrue(os.path.basename(compat_p).startswith(".compat-profiles-"))
+            self.assertTrue(compat_p.endswith(".json"))
             self.assertEqual(observed.get("mode"), "0o600", "compat file must be 0600 from creation (no 0644 window)")
             self.assertGreater(observed.get("size", 0), 120000)
             self.assertFalse(os.path.exists(compat_p), "Popen failure must still unlink the secret-carrying spill file")
@@ -15124,7 +15129,10 @@ class RedteamHardeningRegressionTest(unittest.TestCase):
 
             # 2) Verified peer snipe.sh --slot peer-slot-01 process MUST be signaled and exit
             fake_snipe = os.path.join(tmp, "snipe.sh")
-            pathlib.Path(fake_snipe).write_text("#!/bin/bash\nsleep 30\n", encoding="utf-8")
+            pathlib.Path(fake_snipe).write_text(
+                "#!/bin/bash\ntrap 'kill \"$sp\" 2>/dev/null || true; exit 143' TERM\nsleep 30 &\nsp=$!\nwait \"$sp\"\n",
+                encoding="utf-8",
+            )
             os.chmod(fake_snipe, 0o755)
             verified_peer = sp.Popen(["bash", fake_snipe, "--slot", peer], start_new_session=True)
             self.addCleanup(_cleanup_pg, verified_peer)
@@ -15522,8 +15530,7 @@ class RedteamHardeningRegressionTest(unittest.TestCase):
 
             self.assertEqual(len(target_fds), 1)
             self.assertEqual(closed_counts.get(target_fds[0], 0), 1, "compat_fd must not be double-closed")
-            compat_file = os.path.join(tmp, "state", "pro-slot-01", "compat-profiles.json")
-            self.assertFalse(os.path.exists(compat_file))
+            self.assertEqual(list(pathlib.Path(tmp, "state", "pro-slot-01").glob("*compat-profiles*.json")), [])
 
             # 2) stderr tail read must seek to the tail window and pass a bounded size to read()
             plan.compat_profiles = []
@@ -15687,6 +15694,604 @@ class RedteamHardeningRegressionTest(unittest.TestCase):
             self.assertEqual(argv[argv.index("--data-urlencode") + 1], "text@-")
             self.assertEqual(rec["stdin"], body)
             self.assertIn("api.telegram.org/bot", rec["cfg"])
+
+    def _extract_snipe_race_stop_fixture(self) -> tuple[str, str]:
+        snipe_src = pathlib.Path(_REPO_ROOT, "scripts", "snipe.sh").read_text(encoding="utf-8")
+        helper_chunks: list[str] = []
+        for fn in ("_proc_pgid", "_is_verified_sniper_pid"):
+            m = re.search(rf"^{fn}\(\)\s*\{{.*?^\}}", snipe_src, re.MULTILINE | re.DOTALL)
+            self.assertIsNotNone(m, f"missing {fn} in scripts/snipe.sh")
+            helper_chunks.append(m.group(0))
+        m_stop = re.search(
+            r'if \[ -f "\$KA/state/\$PEER/sniper\.pid" \]; then.*?rm -f "\$KA/state/\$PEER/sniper\.pid"\s+fi',
+            snipe_src,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(m_stop, "missing RACE_WINNER sniper.pid stop block")
+        return "\n".join(helper_chunks), m_stop.group(0)
+
+    @staticmethod
+    def _proc_is_alive_non_zombie(pid: int) -> bool:
+        try:
+            raw = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+            st = raw[raw.rfind(")") + 2 :].split()[0]
+            return st not in ("Z", "X")
+        except OSError:
+            return False
+
+    def _cleanup_pg_proc(self, proc) -> None:
+        import signal as _signal
+
+        try:
+            if proc.poll() is None:
+                os.killpg(proc.pid, _signal.SIGKILL)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            pass
+
+    def _cleanup_pid_file_proc(self, pf: str) -> None:
+        import signal as _signal
+
+        try:
+            p = int(pathlib.Path(pf).read_text(encoding="utf-8").strip())
+            if self._proc_is_alive_non_zombie(p):
+                os.kill(p, _signal.SIGKILL)
+        except Exception:
+            pass
+
+    def test_r2_m1_race_winner_requires_pgid_leader_and_exact_slot(self) -> None:
+        import subprocess as sp
+        import time as _time
+
+        helpers_sh, stop_block = self._extract_snipe_race_stop_fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            peer = "peer-slot-01"
+            other_slot = "other-slot-02"
+            peer_dir = os.path.join(tmp, "state", peer)
+            os.makedirs(peer_dir, exist_ok=True)
+            pid_file = os.path.join(peer_dir, "sniper.pid")
+            fake_snipe = os.path.join(tmp, "snipe.sh")
+            pathlib.Path(fake_snipe).write_text(
+                "#!/bin/bash\ntrap 'kill \"$sp\" 2>/dev/null || true; exit 143' TERM\nsleep 30 &\nsp=$!\nwait \"$sp\"\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_snipe, 0o755)
+
+            # (a) Non-leader peer sharing PGID with an unrelated sibling (PGID != peer PID, PGID != killer PGID)
+            grp_info = os.path.join(tmp, "grp.txt")
+            grp = sp.Popen(
+                [
+                    "bash",
+                    "-c",
+                    f"sleep 30 &\nsib=$!\nbash {fake_snipe!r} --slot {peer!r} &\npeer=$!\n"
+                    f"printf '%s %s %s\\n' \"$$\" \"$sib\" \"$peer\" > {grp_info!r}\nwait\n",
+                ],
+                start_new_session=True,
+            )
+            self.addCleanup(self._cleanup_pg_proc, grp)
+            for _ in range(40):
+                if os.path.exists(grp_info):
+                    break
+                _time.sleep(0.05)
+            leader_pid, sib_pid, peer_pid = (int(x) for x in pathlib.Path(grp_info).read_text(encoding="utf-8").split())
+            self.assertNotEqual(peer_pid, leader_pid)
+            self.assertEqual(os.getpgid(peer_pid), leader_pid)
+            self.assertEqual(os.getpgid(sib_pid), leader_pid)
+            pathlib.Path(pid_file).write_text(f"{peer_pid}\n", encoding="utf-8")
+
+            r_nonleader = sp.run(
+                ["bash", "-c", f"KA={tmp!r}; PEER={peer!r}\n{helpers_sh}\n{stop_block}\n"],
+                start_new_session=True,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_nonleader.returncode, 0, r_nonleader.stderr)
+            _time.sleep(0.25)
+            self.assertFalse(self._proc_is_alive_non_zombie(peer_pid), "verified non-leader peer PID should be stopped")
+            self.assertTrue(
+                self._proc_is_alive_non_zombie(sib_pid),
+                "unrelated sibling in shared non-leader PGID must NOT be group-killed",
+            )
+            self.assertFalse(os.path.exists(pid_file))
+
+            # (b) Verified snipe.sh for a DIFFERENT slot written into $PEER/sniper.pid must NOT be killed
+            other_peer = sp.Popen(["bash", fake_snipe, "--slot", other_slot], start_new_session=True)
+            self.addCleanup(self._cleanup_pg_proc, other_peer)
+            _time.sleep(0.1)
+            pathlib.Path(pid_file).write_text(f"{other_peer.pid}\n", encoding="utf-8")
+            r_other = sp.run(
+                ["bash", "-c", f"KA={tmp!r}; PEER={peer!r}\n{helpers_sh}\n{stop_block}\n"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_other.returncode, 0, r_other.stderr)
+            _time.sleep(0.2)
+            self.assertIsNone(other_peer.poll(), "snipe.sh belonging to a different slot must NOT be killed")
+            self.assertFalse(os.path.exists(pid_file), "mismatched sniper.pid must be cleaned up")
+
+            # (c) Same-PGID peer (start_new_session=False inside wrapper PGID): only peer PID dies, wrapper+sibling survive
+            same_out = os.path.join(tmp, "same.txt")
+            same_wrap = sp.run(
+                [
+                    "bash",
+                    "-c",
+                    f"KA={tmp!r}; PEER={peer!r}\n{helpers_sh}\n"
+                    f"sleep 30 &\nsib=$!\nbash {fake_snipe!r} --slot {peer!r} &\npp=$!\n"
+                    f"sleep 0.1\nprintf '%s\\n' \"$pp\" > {pid_file!r}\n"
+                    f"{stop_block}\nsleep 0.25\n"
+                    "kill -0 \"$sib\" 2>/dev/null && s_ok=1 || s_ok=0\n"
+                    "kill -0 \"$pp\" 2>/dev/null && p_ok=1 || p_ok=0\n"
+                    "kill -KILL \"$sib\" 2>/dev/null || true; wait \"$sib\" \"$pp\" 2>/dev/null || true\n"
+                    f"printf 'sib=%s peer=%s\\n' \"$s_ok\" \"$p_ok\" > {same_out!r}\n",
+                ],
+                start_new_session=True,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(same_wrap.returncode, 0, same_wrap.stderr)
+            self.assertEqual(pathlib.Path(same_out).read_text(encoding="utf-8").strip(), "sib=1 peer=0")
+            self.assertFalse(os.path.exists(pid_file))
+
+    def test_r2_m2_mcp_exec_monitor_mode_and_sigterm_tree(self) -> None:
+        import signal as _signal
+        import subprocess as sp
+        import time as _time
+
+        mcp_lib = os.path.join(_REPO_ROOT, "bin", "mcp_lib.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Under bash set -m (monitor mode), _mcp_run_child must wait for child stdout and preserve exit code
+            stub_ok = os.path.join(tmp, "stub_ok.py")
+            pathlib.Path(stub_ok).write_text(
+                "import sys, time\n"
+                "time.sleep(0.3)\n"
+                "sys.stdout.write('MONITOR_MODE_OK\\n')\n"
+                "sys.stdout.flush()\n",
+                encoding="utf-8",
+            )
+            t0 = _time.monotonic()
+            r_ok = sp.run(
+                [
+                    "bash",
+                    "-c",
+                    f'set -m; D={tmp!r}; . {mcp_lib!r}; _mcp_run_child env {sys.executable!r} {stub_ok!r}',
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            elapsed = _time.monotonic() - t0
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            self.assertGreaterEqual(elapsed, 0.25, f"_mcp_run_child returned early under set -m ({elapsed:.3f}s)")
+            self.assertEqual(r_ok.stdout, "MONITOR_MODE_OK\n", f"expected stdout under set -m, got {r_ok.stdout!r}")
+
+            stub_fail = os.path.join(tmp, "stub_fail.py")
+            pathlib.Path(stub_fail).write_text("import sys\nsys.stderr.write('BOOM\\n')\nsys.exit(7)\n", encoding="utf-8")
+            r_fail = sp.run(
+                [
+                    "bash",
+                    "-c",
+                    f'set -m; D={tmp!r}; . {mcp_lib!r}; _mcp_run_child env {sys.executable!r} {stub_fail!r}',
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_fail.returncode, 7, f"expected rc=7 under set -m, got {r_fail.returncode}")
+
+            # 2) Under set -m, SIGTERM invokes _mcp_abort_on_sig and kills the setsid -w child AND its TERM-ignoring grandchild
+            c_pid_f = os.path.join(tmp, "child.pid")
+            gc_pid_f = os.path.join(tmp, "gc.pid")
+            ready_f = os.path.join(tmp, "ready")
+            stub_hang = os.path.join(tmp, "stub_hang.py")
+            pathlib.Path(stub_hang).write_text(
+                "import os, pathlib, signal, subprocess, sys, time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "gc = subprocess.Popen([sys.executable, '-c', 'import signal,time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)'],"
+                " stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                f"pathlib.Path({c_pid_f!r}).write_text(str(os.getpid()), encoding='utf-8')\n"
+                f"pathlib.Path({gc_pid_f!r}).write_text(str(gc.pid), encoding='utf-8')\n"
+                f"pathlib.Path({ready_f!r}).write_text('1', encoding='utf-8')\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            self.addCleanup(self._cleanup_pid_file_proc, gc_pid_f)
+            self.addCleanup(self._cleanup_pid_file_proc, c_pid_f)
+            p_sig = sp.Popen(
+                [
+                    "bash",
+                    "-c",
+                    f'set -m; D={tmp!r}; . {mcp_lib!r}\n'
+                    '_MCP_CHILD_PID=""\n'
+                    "trap '_mcp_abort_on_sig TERM 143' TERM\n"
+                    f'_mcp_run_child env {sys.executable!r} {stub_hang!r}\n',
+                ],
+                stdout=sp.PIPE,
+                stderr=sp.PIPE,
+                text=True,
+                env=dict(os.environ, MCP_ABORT_GRACE_SEC="1"),
+            )
+            assert p_sig.stdout is not None and p_sig.stderr is not None
+            self.addCleanup(p_sig.stdout.close)
+            self.addCleanup(p_sig.stderr.close)
+            deadline = _time.monotonic() + 5.0
+            while not os.path.exists(ready_f) and _time.monotonic() < deadline:
+                _time.sleep(0.05)
+            self.assertTrue(os.path.exists(ready_f), "hang stub did not start in set -m")
+            p_sig.send_signal(_signal.SIGTERM)
+            rc_sig = p_sig.wait(timeout=10)
+            self.assertEqual(rc_sig, 143)
+            _time.sleep(0.2)
+            c_pid = int(pathlib.Path(c_pid_f).read_text(encoding="utf-8").strip())
+            gc_pid = int(pathlib.Path(gc_pid_f).read_text(encoding="utf-8").strip())
+            self.assertFalse(self._proc_is_alive_non_zombie(c_pid), "setsid child leaked after SIGTERM under set -m")
+            self.assertFalse(self._proc_is_alive_non_zombie(gc_pid), "grandchild leaked after SIGTERM under set -m")
+
+    def test_r2_m3_non_numeric_kgrace_and_keepalive_terminate_tree(self) -> None:
+        import subprocess as sp
+        import time as _time
+
+        mcp_lib = os.path.join(_REPO_ROOT, "bin", "mcp_lib.sh")
+        snipe_src = pathlib.Path(_REPO_ROOT, "scripts", "snipe.sh").read_text(encoding="utf-8")
+        ka_src = pathlib.Path(_REPO_ROOT, "keepalive.sh").read_text(encoding="utf-8")
+
+        snipe_helpers = []
+        for fn in ("_proc_pgid", "_snipe_pid_alive", "_snipe_collect_desc", "_snipe_terminate_tree"):
+            m = re.search(rf"^{fn}\(\)\s*\{{.*?^\}}", snipe_src, re.MULTILINE | re.DOTALL)
+            self.assertIsNotNone(m, f"missing {fn} in scripts/snipe.sh")
+            snipe_helpers.append(m.group(0))
+        ka_helpers = []
+        for fn in ("_ka_collect_descendants", "_ka_pid_alive", "_ka_proc_pgid", "_ka_terminate_tree"):
+            m = re.search(rf"^{fn}\(\)\s*\{{.*?^\}}", ka_src, re.MULTILINE | re.DOTALL)
+            if m:
+                ka_helpers.append(m.group(0))
+        self.assertTrue(any("_ka_terminate_tree" in h for h in ka_helpers))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Non-numeric & leading-zero grace values must not crash under set -euo pipefail
+            for label, prelude, call in (
+                ("mcp_2s", f"D={tmp!r}; . {mcp_lib!r}", '_mcp_terminate_tree "$p" "2s"'),
+                ("mcp_05", f"D={tmp!r}; . {mcp_lib!r}", '_mcp_terminate_tree "$p" "0.5"'),
+                ("mcp_08", f"D={tmp!r}; . {mcp_lib!r}", '_mcp_terminate_tree "$p" "08"'),
+                ("snipe_2s", "\n".join(snipe_helpers), '_snipe_terminate_tree "$p" "2s"'),
+                ("ka_2s", "\n".join(ka_helpers), '_ka_terminate_tree "$p" "2s"'),
+            ):
+                r = sp.run(
+                    ["bash", "-euo", "pipefail", "-c", f"{prelude}\nsleep 30 &\np=$!\n{call}\nwait \"$p\" 2>/dev/null || true\n"],
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                self.assertEqual(r.returncode, 0, f"{label} crashed: rc={r.returncode} stderr={r.stderr}")
+                self.assertEqual(r.stderr.strip(), "", f"{label} emitted unexpected stderr: {r.stderr!r}")
+
+            # 2) keepalive _ka_terminate_tree catches delayed TERM-ignoring grandchild
+            gc_py = os.path.join(tmp, "gc_ka.py")
+            pathlib.Path(gc_py).write_text("import signal, time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\ntime.sleep(30)\n", encoding="utf-8")
+            gc_f = os.path.join(tmp, "gc_ka.pid")
+            ready_f = os.path.join(tmp, "ready_ka")
+            spawn_py = os.path.join(tmp, "spawn_ka.py")
+            pathlib.Path(spawn_py).write_text(
+                "import pathlib, signal, subprocess, sys, time\n"
+                f"gc_f, ready_f, gc_py = {gc_f!r}, {ready_f!r}, {gc_py!r}\n"
+                "def _on_term(_s, _f):\n"
+                "    p = subprocess.Popen([sys.executable, gc_py], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                "    pathlib.Path(gc_f).write_text(str(p.pid), encoding='utf-8')\n"
+                "    time.sleep(0.25)\n"
+                "    sys.exit(0)\n"
+                "signal.signal(signal.SIGTERM, _on_term)\n"
+                "pathlib.Path(ready_f).write_text('1', encoding='utf-8')\n"
+                "time.sleep(30)\n",
+                encoding="utf-8",
+            )
+            self.addCleanup(self._cleanup_pid_file_proc, gc_f)
+            r_ka = sp.run(
+                [
+                    "bash",
+                    "-c",
+                    "\n".join(ka_helpers)
+                    + f"\n{sys.executable!r} {spawn_py!r} &\nmid=$!\n"
+                    f"for _ in $(seq 1 40); do [ -f {ready_f!r} ] && break; sleep 0.05; done\n"
+                    '_ka_terminate_tree "$mid" 1\nwait "$mid" 2>/dev/null || true\n',
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(r_ka.returncode, 0, r_ka.stderr)
+            _time.sleep(0.15)
+            gc_pid = int(pathlib.Path(gc_f).read_text(encoding="utf-8").strip())
+            self.assertFalse(self._proc_is_alive_non_zombie(gc_pid), "_ka_terminate_tree leaked delayed TERM-ignoring grandchild")
+
+    def test_r2_m4_colab_keyring_per_dir_active_lock(self) -> None:
+        import colab_keyring
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tok_a = pathlib.Path(tmp) / "tokA.json"
+            tok_b = pathlib.Path(tmp) / "tokB.json"
+            tok_a.write_text('{"access_token":"TOK_A"}', encoding="utf-8")
+            tok_b.write_text('{"access_token":"TOK_B"}', encoding="utf-8")
+            acct_home = pathlib.Path(tmp) / "accounts" / "acct1"
+            stale = acct_home / ".cli-home-1000-stale-unlocked"
+            stale.mkdir(parents=True, mode=0o700)
+            (stale / "old.txt").write_text("stale", encoding="utf-8")
+
+            _env_a, ctx_a = colab_keyring.prepare_colab_cli_env(tmp, "acct1", token_file=str(tok_a))
+            try:
+                # Re-create unlocked stale dir while A is active to verify B still sweeps unlocked stale dirs
+                stale.mkdir(parents=True, mode=0o700, exist_ok=True)
+                _env_b, ctx_b = colab_keyring.prepare_colab_cli_env(tmp, "acct1", token_file=str(tok_b))
+                try:
+                    self.assertNotEqual(ctx_a.cli_home, ctx_b.cli_home)
+                    self.assertTrue(ctx_a.cli_home.is_dir(), "concurrent tokenB call deleted active tokenA cli_home")
+                    self.assertTrue(ctx_a.scratch_token.is_file(), "concurrent tokenB call deleted active tokenA scratch token")
+                    self.assertEqual(ctx_a.scratch_token.read_text(encoding="utf-8"), '{"access_token":"TOK_A"}')
+                    self.assertFalse(stale.exists(), "unlocked stale .cli-home-* dir must still be swept")
+                finally:
+                    colab_keyring.finalize_colab_cli_sync(ctx_b)
+                self.assertTrue(ctx_a.cli_home.is_dir(), "finalizing B must not affect active A")
+            finally:
+                colab_keyring.finalize_colab_cli_sync(ctx_a)
+            self.assertEqual(list(acct_home.glob(".cli-home-*")), [])
+
+    def test_r2_s1_colab_mcp_args_file_hardening(self) -> None:
+        import subprocess as sp
+
+        import colab_mcp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fifo_p = os.path.join(tmp, "args.fifo")
+            os.mkfifo(fifo_p)
+            valid_p = os.path.join(tmp, "valid.json")
+            pathlib.Path(valid_p).write_text('{"a": 1}', encoding="utf-8")
+            sym_p = os.path.join(tmp, "sym.json")
+            os.symlink(valid_p, sym_p)
+            nondict_p = os.path.join(tmp, "nondict.json")
+            pathlib.Path(nondict_p).write_text("123", encoding="utf-8")
+            big_p = os.path.join(tmp, "big.json")
+            pathlib.Path(big_p).write_text('{"pad": "' + ("x" * 128) + '"}', encoding="utf-8")
+
+            # Run /dev/zero and FIFO checks in bounded subprocess with RLIMIT_AS to avoid hanging/OOM on unpatched code
+            probe_code = (
+                "import resource, sys\n"
+                f"sys.path.insert(0, {os.path.join(_REPO_ROOT, 'bin')!r})\n"
+                "resource.setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))\n"
+                "import colab_mcp\n"
+                "sys.argv = ['colab_mcp.py', 'call', 't1', '--args-file', sys.argv[1]]\n"
+                "sys.exit(colab_mcp.main())\n"
+            )
+            for label, target in (("dev_zero", "/dev/zero"), ("fifo", fifo_p), ("symlink", sym_p), ("nondict", nondict_p)):
+                try:
+                    r = sp.run([sys.executable, "-c", probe_code, target], capture_output=True, text=True, timeout=3)
+                except sp.TimeoutExpired:
+                    self.fail(f"--args-file {label} hung instead of failing fast with rc=2")
+                self.assertEqual(r.returncode, 2, f"--args-file {label} expected rc=2, got {r.returncode} stderr={r.stderr}")
+
+            # Non-dict JSON via stdin and positional arg must raise ValueError (not TypeError traceback)
+            with self.assertRaisesRegex(ValueError, "JSON object"):
+                colab_mcp._parse_call_cli_args(["t1", "123"])
+            import io as _io
+
+            with mock.patch.object(sys, "stdin", _io.StringIO("123")):
+                with self.assertRaisesRegex(ValueError, "JSON object"):
+                    colab_mcp._parse_call_cli_args(["t1", "--args-stdin"])
+
+            # Size cap enforced
+            with mock.patch.object(colab_mcp, "_MAX_ARGS_FILE_BYTES", 64):
+                with self.assertRaisesRegex(ValueError, "maximum size"):
+                    colab_mcp._parse_call_cli_args(["t1", "--args-file", big_p])
+
+            # Extra arg error must not echo raw token payload
+            with self.assertRaises(ValueError) as ctx_extra:
+                colab_mcp._parse_call_cli_args(["t1", "{}", "FAKE_SECRET_EXTRA_TOK"])
+            self.assertNotIn("FAKE_SECRET_EXTRA_TOK", str(ctx_extra.exception))
+
+            # No redundant os.chmod after os.replace in _write_backoff_json_atomic
+            bf = os.path.join(tmp, "backoff.json")
+            with mock.patch.object(os, "chmod") as m_chmod:
+                colab_mcp._write_backoff_json_atomic(bf, {"until": 0, "hits": 0})
+            m_chmod.assert_not_called()
+
+    def test_r2_s2_mcp_exec_aborts_when_args_writer_fails(self) -> None:
+        import subprocess as sp
+
+        mcp_lib = os.path.join(_REPO_ROOT, "bin", "mcp_lib.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            called_marker = os.path.join(tmp, "mcp_bin_called")
+            fake_py = os.path.join(tmp, "fake_py.py")
+            pathlib.Path(fake_py).write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "if sys.argv[1:2] == ['-']:\n"
+                "    sys.exit(1)\n"
+                f"os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_py, 0o755)
+            fake_bin = os.path.join(tmp, "fake_bin.py")
+            pathlib.Path(fake_bin).write_text(
+                f"import pathlib\npathlib.Path({called_marker!r}).write_text('CALLED', encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            r = sp.run(
+                [
+                    "bash",
+                    "-c",
+                    f'D={tmp!r}; MCP_PY={fake_py!r}; MCP_BIN={fake_bin!r}; . {mcp_lib!r}; mcp_exec "runtimes/rt-1/sessions/s-1"',
+                ],
+                input="print(1)\n",
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(r.returncode, 0, "mcp_exec must fail when args_file writer exits non-zero")
+            self.assertFalse(os.path.exists(called_marker), "MCP_BIN must NOT be called when args_file serialization failed")
+
+    def test_r2_s3_snipe_verified_pid_accepts_colab_slot_env_and_norm(self) -> None:
+        import subprocess as sp
+        import time as _time
+
+        helpers_sh, stop_block = self._extract_snipe_race_stop_fixture()
+        with tempfile.TemporaryDirectory() as tmp:
+            peer = "peer-slot-01"
+            peer_dir = os.path.join(tmp, "state", peer)
+            os.makedirs(peer_dir, exist_ok=True)
+            pid_file = os.path.join(peer_dir, "sniper.pid")
+            fake_snipe = os.path.join(tmp, "snipe.sh")
+            pathlib.Path(fake_snipe).write_text(
+                "#!/bin/bash\ntrap 'kill \"$sp\" 2>/dev/null || true; exit 143' TERM\nsleep 30 &\nsp=$!\nwait \"$sp\"\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_snipe, 0o755)
+
+            # Launched via COLAB_SLOT env with mixed case & whitespace, no --slot arg
+            env_peer = sp.Popen(
+                ["bash", fake_snipe],
+                env=dict(os.environ, COLAB_SLOT="  PEER-SLOT-01  "),
+                start_new_session=True,
+            )
+            self.addCleanup(self._cleanup_pg_proc, env_peer)
+            _time.sleep(0.1)
+            pathlib.Path(pid_file).write_text(f"{env_peer.pid}\n", encoding="utf-8")
+            r_env = sp.run(
+                ["bash", "-c", f"KA={tmp!r}; PEER={peer!r}\n{helpers_sh}\n{stop_block}\n"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_env.returncode, 0, r_env.stderr)
+            try:
+                rc = env_peer.wait(timeout=3)
+            except sp.TimeoutExpired:
+                self.fail("peer started with COLAB_SLOT env was not recognized and terminated")
+            self.assertNotEqual(rc, 0)
+            self.assertFalse(os.path.exists(pid_file))
+
+            # Explicit CLI --slot other-slot overrides COLAB_SLOT env -> must NOT be killed
+            mismatch_peer = sp.Popen(
+                ["bash", fake_snipe, "--slot", "other-slot"],
+                env=dict(os.environ, COLAB_SLOT=peer),
+                start_new_session=True,
+            )
+            self.addCleanup(self._cleanup_pg_proc, mismatch_peer)
+            _time.sleep(0.1)
+            pathlib.Path(pid_file).write_text(f"{mismatch_peer.pid}\n", encoding="utf-8")
+            r_mm = sp.run(
+                ["bash", "-c", f"KA={tmp!r}; PEER={peer!r}\n{helpers_sh}\n{stop_block}\n"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_mm.returncode, 0, r_mm.stderr)
+            _time.sleep(0.2)
+            self.assertIsNone(mismatch_peer.poll(), "explicit --slot mismatch must not fall back to COLAB_SLOT env")
+
+    def test_r2_s4_hot_swap_compat_file_unique_nofollow_0600(self) -> None:
+        import hot_swap
+
+        with tempfile.TemporaryDirectory() as tmp:
+            slot_dir = os.path.join(tmp, "state", "pro-slot-01")
+            os.makedirs(slot_dir, exist_ok=True)
+            victim = os.path.join(tmp, "victim.txt")
+            pathlib.Path(victim).write_text("DO_NOT_OVERWRITE", encoding="utf-8")
+            os.chmod(victim, 0o644)
+            os.symlink(victim, os.path.join(slot_dir, "compat-profiles.json"))
+
+            rec_f = os.path.join(tmp, "hook_rec.json")
+            hook = os.path.join(tmp, "hook.py")
+            pathlib.Path(hook).write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, stat\n"
+                "cf = os.environ.get('KESTREL_COMPATIBLE_PROFILES_FILE', '')\n"
+                "mode = oct(stat.S_IMODE(os.lstat(cf).st_mode)) if cf and os.path.lexists(cf) else ''\n"
+                f"pathlib.Path({rec_f!r}).write_text(json.dumps({{'cf': cf, 'mode': mode, 'is_link': os.path.islink(cf) if cf else False}}), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            os.chmod(hook, 0o755)
+            plan = hot_swap.SwapPlan(
+                ka_dir=tmp,
+                slot="pro-slot-01",
+                runtime="runtimes/rt-1",
+                account="primary_pro",
+                tier="Pro",
+                acct_cfg={},
+                spec_id="l4",
+                spec_label="L4",
+                log_file=os.path.join(tmp, "slot.log"),
+                swap_session_id="runtimes/rt-1/sessions/s1",
+                prev_profile_id="keepalive-only",
+                prev_profile={},
+                prev_deploy_mode="keepalive_only",
+                prev_supports_deploy=False,
+                prev_status="online",
+                prev_raw_script="",
+                prev_script_path="",
+                prev_local_port=0,
+                target_profile_id="p-big",
+                target_profile={"deploy_script": hook, "local_port": 0},
+                target_raw_script=hook,
+                target_script_path=hook,
+                compat_profiles=[{"id": f"p{i}", "pad": "x" * 1000} for i in range(130)],
+                port_pool=[18090],
+                notify_tg=False,
+                force=False,
+            )
+            rc = hot_swap._invoke_hook_phase(plan, hook, "p-big", plan.target_profile, "full", 0, False)
+            self.assertEqual(rc, 0)
+            self.assertEqual(pathlib.Path(victim).read_text(encoding="utf-8"), "DO_NOT_OVERWRITE")
+            self.assertEqual(os.stat(victim).st_mode & 0o777, 0o644)
+            rec = json.loads(pathlib.Path(rec_f).read_text(encoding="utf-8"))
+            self.assertTrue(os.path.basename(rec["cf"]).startswith(".compat-profiles-"))
+            self.assertTrue(rec["cf"].endswith(".json"))
+            self.assertEqual(rec["mode"], "0o600")
+            self.assertFalse(rec["is_link"])
+            self.assertFalse(os.path.exists(rec["cf"]))
+
+    def test_r2_keepalive_tier_of_closes_fd9(self) -> None:
+        import subprocess as sp
+
+        ka_src = pathlib.Path(_REPO_ROOT, "keepalive.sh").read_text(encoding="utf-8")
+        m_valid = re.search(r"^is_valid_acct_name\(\)\s*\{.*?^\}", ka_src, re.MULTILINE | re.DOTALL)
+        m_tier = re.search(r"^tier_of\(\)\s*\{.*?^\}", ka_src, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(m_valid)
+        self.assertIsNotNone(m_tier)
+        with tempfile.TemporaryDirectory() as tmp:
+            pathlib.Path(tmp, "profiles.json").write_text(
+                json.dumps({"accounts": {"acct1": {"tier": "Pro"}}}), encoding="utf-8"
+            )
+            fd_log = os.path.join(tmp, "fd9.log")
+            shim_dir = os.path.join(tmp, "shim")
+            os.makedirs(shim_dir, exist_ok=True)
+            py_shim = os.path.join(shim_dir, "python3")
+            pathlib.Path(py_shim).write_text(
+                f"#!{sys.executable}\n"
+                "import os, subprocess, sys\n"
+                f"with open({fd_log!r}, 'a', encoding='utf-8') as f:\n"
+                "    f.write(f'fd9={os.path.exists(\"/proc/self/fd/9\")}\\n')\n"
+                f"sys.exit(subprocess.call([{sys.executable!r}, *sys.argv[1:]]))\n",
+                encoding="utf-8",
+            )
+            os.chmod(py_shim, 0o755)
+            lock_f = os.path.join(tmp, "ka.lock")
+            r = sp.run(
+                [
+                    "bash",
+                    "-c",
+                    f"KA={tmp!r}; PATH={shim_dir!r}:\"$PATH\"\n{m_valid.group(0)}\n{m_tier.group(0)}\n"
+                    f"exec 9>{lock_f!r}\ntier_of acct1\n",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertEqual(r.stdout.strip(), "Pro")
+            self.assertEqual(pathlib.Path(fd_log).read_text(encoding="utf-8").strip(), "fd9=False")
 
 
 if __name__ == "__main__":

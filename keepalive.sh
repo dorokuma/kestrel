@@ -417,39 +417,95 @@ _ka_pid_alive(){
   fi
   kill -0 "$p" 2>/dev/null
 }
+_ka_proc_pgid(){
+  local p="${1:-}" line="" rest=""
+  local -a fields=()
+  [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -gt 0 ] 2>/dev/null || return 1
+  { read -r line < "/proc/$p/stat"; } 2>/dev/null || return 1
+  rest="${line##*) }"
+  read -r -a fields <<< "$rest"
+  local pgid="${fields[2]:-}"
+  [[ "$pgid" =~ ^[0-9]+$ ]] && [ "$pgid" -gt 1 ] 2>/dev/null || return 1
+  printf '%s\n' "$pgid"
+}
 _ka_terminate_tree(){
   local pid="$1" grace="${2:-3}"
   [ -n "$pid" ] || return 0
-  local -a tree=() extra=()
-  mapfile -t tree < <(_ka_collect_descendants "$pid")
-  local p alive=1
-  for p in "${tree[@]}" "$pid"; do
+  case "$grace" in ''|*[!0-9]*) grace=2 ;; esac
+  grace=$((10#$grace))
+  local _self_pgid _target_pgid _use_pg=0
+  _self_pgid=$(_ka_proc_pgid "$$" || true)
+  _target_pgid=$(_ka_proc_pgid "$pid" || true)
+  if [ -n "$_target_pgid" ] && [ "$_target_pgid" = "$pid" ] && [ "$_target_pgid" != "$_self_pgid" ]; then
+    _use_pg=1
+  fi
+  local -A _seen=()
+  local -a all_pids=() extra=() newly=()
+  local p q alive=0
+  _seen["$pid"]=1
+  mapfile -t extra < <(_ka_collect_descendants "$pid")
+  for p in ${extra[@]+"${extra[@]}"}; do
+    if [ -n "$p" ] && [ -z "${_seen[$p]:-}" ]; then
+      _seen["$p"]=1
+      all_pids+=("$p")
+    fi
+  done
+  all_pids+=("$pid")
+  if [ "$_use_pg" -eq 1 ]; then
+    kill -TERM "-$_target_pgid" 2>/dev/null || true
+  fi
+  for p in "${all_pids[@]}"; do
     [ -n "$p" ] && kill -TERM "$p" 2>/dev/null || true
   done
   local dead_ms=$(( $(date +%s%3N) + grace * 1000 ))
-  while [ "$(date +%s%3N)" -lt "$dead_ms" ]; do
-    alive=0
-    for p in "${tree[@]}" "$pid"; do
-      if _ka_pid_alive "$p"; then alive=1; break; fi
-    done
-    [ "$alive" -eq 0 ] && break
-    sleep 0.1
-  done
-  if [ "$alive" -eq 1 ]; then
-    local q
-    for p in "${tree[@]}" "$pid"; do
-      _ka_pid_alive "$p" || continue
-      mapfile -t extra < <(_ka_collect_descendants "$p")
-      for q in "${extra[@]}"; do
-        [ -n "$q" ] && kill -KILL "$q" 2>/dev/null || true
-      done
-    done
-    for p in "${tree[@]}" "$pid"; do
-      if _ka_pid_alive "$p"; then
-        kill -KILL "$p" 2>/dev/null || true
+  while true; do
+    newly=()
+    for p in "${all_pids[@]}"; do
+      if [ -n "$p" ] && _ka_pid_alive "$p"; then
+        mapfile -t extra < <(_ka_collect_descendants "$p")
+        for q in ${extra[@]+"${extra[@]}"}; do
+          if [ -n "$q" ] && [ -z "${_seen[$q]:-}" ]; then
+            _seen["$q"]=1
+            newly+=("$q")
+          fi
+        done
       fi
     done
+    if [ "${#newly[@]}" -gt 0 ]; then
+      for p in "${newly[@]}"; do
+        [ -n "$p" ] && kill -TERM "$p" 2>/dev/null || true
+      done
+      all_pids=("${newly[@]}" "${all_pids[@]}")
+    fi
+    alive=0
+    for p in "${all_pids[@]}"; do
+      [ -n "$p" ] && _ka_pid_alive "$p" && { alive=1; break; }
+    done
+    [ "$alive" -eq 0 ] && break
+    [ "$(date +%s%3N)" -ge "$dead_ms" ] && break
+    sleep 0.05
+  done
+  newly=()
+  for p in "${all_pids[@]}"; do
+    if [ -n "$p" ] && _ka_pid_alive "$p"; then
+      mapfile -t extra < <(_ka_collect_descendants "$p")
+      for q in ${extra[@]+"${extra[@]}"}; do
+        if [ -n "$q" ] && [ -z "${_seen[$q]:-}" ]; then
+          _seen["$q"]=1
+          newly+=("$q")
+        fi
+      done
+    fi
+  done
+  if [ "${#newly[@]}" -gt 0 ]; then
+    all_pids=("${newly[@]}" "${all_pids[@]}")
   fi
+  if [ "$_use_pg" -eq 1 ]; then
+    kill -KILL "-$_target_pgid" 2>/dev/null || true
+  fi
+  for p in "${all_pids[@]}"; do
+    [ -n "$p" ] && kill -KILL "$p" 2>/dev/null || true
+  done
 }
 _ka_on_signal(){
   trap '' TERM INT HUP
@@ -1349,7 +1405,7 @@ raw = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}
 ac = raw.get("accounts")
 if isinstance(ac, dict) and isinstance(ac.get(sys.argv[2]), dict):
     print(str(ac[sys.argv[2]].get("tier") or "").strip())
-' "$KA/profiles.json" "$a" 2>/dev/null || true
+' "$KA/profiles.json" "$a" 9>&- 2>/dev/null || true
   fi
 }
 

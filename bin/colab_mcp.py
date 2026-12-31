@@ -228,7 +228,6 @@ def _write_backoff_json_atomic(data_path: str, payload: dict) -> None:
             wf.flush()
             os.fsync(wf.fileno())
         os.replace(tmp_path, data_path)
-        os.chmod(data_path, 0o600)
     except BaseException:
         if fd >= 0:
             try:
@@ -577,6 +576,57 @@ class ColabMCP:
         raise AssertionError("unreachable")
 
 
+_MAX_ARGS_FILE_BYTES = 16 * 1024 * 1024
+
+
+def _read_args_file_bounded(path: str, max_bytes: int | None = None) -> str:
+    limit = _MAX_ARGS_FILE_BYTES if max_bytes is None else max_bytes
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"failed to read --args-file: {exc.strerror or type(exc).__name__}") from exc
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("--args-file must be a regular file")
+        if st.st_size > limit:
+            raise ValueError(f"--args-file exceeds maximum size ({limit} bytes)")
+        while True:
+            chunk = os.read(fd, min(65536, limit - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise ValueError(f"--args-file exceeds maximum size ({limit} bytes)")
+            chunks.append(chunk)
+    except OSError as exc:
+        raise ValueError(f"failed to read --args-file: {exc.strerror or type(exc).__name__}") from exc
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        return b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"failed to decode --args-file as UTF-8: {exc.reason}") from exc
+
+
+def _parse_json_object(raw_json: str, source: str, *, allow_empty: bool = True) -> dict:
+    if allow_empty and not raw_json.strip():
+        return {}
+    try:
+        parsed = json.loads(raw_json)
+    except ValueError as exc:
+        raise ValueError(f"invalid JSON arguments{source} ({exc.msg})") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("arguments must be a JSON object")
+    return parsed
+
+
 def _parse_call_cli_args(raw_args: list[str]) -> tuple[str, dict]:
     tool_name = ""
     args_file: str | None = None
@@ -609,35 +659,20 @@ def _parse_call_cli_args(raw_args: list[str]) -> tuple[str, dict]:
             pos_json = tok
             idx += 1
         else:
-            raise ValueError(f"unexpected extra argument for call: {tok}")
+            raise ValueError(f"unexpected extra argument at position {idx + 1} for call")
     if not tool_name:
         raise ValueError("missing tool name for call")
     modes = sum((args_file is not None, args_stdin, pos_json is not None))
     if modes > 1:
         raise ValueError("specify at most one of positional JSON, --args-file, or --args-stdin")
     if args_file is not None:
-        try:
-            with open(args_file, "r", encoding="utf-8") as af:
-                raw_json = af.read()
-        except OSError as exc:
-            raise ValueError(f"failed to read --args-file: {exc.strerror or type(exc).__name__}") from exc
-        try:
-            parsed = json.loads(raw_json) if raw_json.strip() else {}
-        except ValueError as exc:
-            raise ValueError(f"invalid JSON arguments in --args-file ({exc.msg})") from exc
-        return tool_name, parsed
+        raw_json = _read_args_file_bounded(args_file)
+        return tool_name, _parse_json_object(raw_json, " in --args-file", allow_empty=True)
     if args_stdin:
         raw_json = sys.stdin.read()
-        try:
-            parsed = json.loads(raw_json) if raw_json.strip() else {}
-        except ValueError as exc:
-            raise ValueError(f"invalid JSON arguments on stdin ({exc.msg})") from exc
-        return tool_name, parsed
+        return tool_name, _parse_json_object(raw_json, " on stdin", allow_empty=True)
     if pos_json is not None:
-        try:
-            return tool_name, json.loads(pos_json)
-        except ValueError as exc:
-            raise ValueError(f"invalid JSON arguments ({exc.msg})") from exc
+        return tool_name, _parse_json_object(pos_json, "", allow_empty=False)
     return tool_name, {}
 
 

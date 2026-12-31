@@ -784,13 +784,9 @@ def _invoke_hook_phase(
         cmd.extend(["--phase", phase])
 
     compat_json = json.dumps(plan.compat_profiles, ensure_ascii=False)
+    need_compat_file = len(compat_json.encode("utf-8")) > 120000
+    compat_dir = os.path.join(plan.ka_dir, "state", plan.slot) if need_compat_file else ""
     compat_file = ""
-    if len(compat_json.encode("utf-8")) > 120000:
-        # A single env string is capped at 128 KiB (MAX_ARG_STRLEN); overflow it to a
-        # slot-local 0600 file and hand the hook the path instead.
-        compat_dir = os.path.join(plan.ka_dir, "state", plan.slot)
-        os.makedirs(compat_dir, exist_ok=True)
-        compat_file = os.path.join(compat_dir, "compat-profiles.json")
     env = dict(
         os.environ,
         KESTREL_HOME=plan.ka_dir,
@@ -802,12 +798,13 @@ def _invoke_hook_phase(
         KESTREL_SPEC_ID=plan.spec_id,
         KESTREL_MCP_SESSION_ID=plan.swap_session_id,
         KESTREL_PROFILE_JSON=json.dumps(phase_profile, ensure_ascii=False),
-        KESTREL_COMPATIBLE_PROFILES_JSON="" if compat_file else compat_json,
-        KESTREL_COMPATIBLE_PROFILES_FILE=compat_file,
+        KESTREL_COMPATIBLE_PROFILES_JSON="" if need_compat_file else compat_json,
+        KESTREL_COMPATIBLE_PROFILES_FILE="",
     )
     # Creation, write AND Popen live in one try/finally so ANY failure (including
-    # a spawn error) still removes the secret-carrying spill file. os.open gives
-    # the file 0600 from the very first instant instead of a 0644-then-chmod window.
+    # a spawn error) still removes the secret-carrying spill file. tempfile.mkstemp
+    # uses O_CREAT | O_EXCL (never follows symlinks, unique per call) and fchmod
+    # guarantees 0600 from creation.
     # Hook stderr is captured to a temp file instead of being inherited so the
     # caller can inspect the tail for transient Colab control-plane errors; the
     # tail is then replayed verbatim to our own stderr to preserve log behavior.
@@ -815,9 +812,17 @@ def _invoke_hook_phase(
     phase_timeout = _resolve_hook_phase_timeout(phase_profile, phase)
     timed_out = False
     try:
-        if compat_file:
-            compat_fd = os.open(compat_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        if need_compat_file:
+            # A single env string is capped at 128 KiB (MAX_ARG_STRLEN); overflow it to a
+            # unique slot-local 0600 temp file and hand the hook the path instead.
+            os.makedirs(compat_dir, exist_ok=True)
+            compat_fd, compat_file = tempfile.mkstemp(
+                prefix=".compat-profiles-",
+                suffix=".json",
+                dir=compat_dir,
+            )
             try:
+                os.fchmod(compat_fd, 0o600)
                 cf = os.fdopen(compat_fd, "w", encoding="utf-8")
                 compat_fd = -1
                 with cf:
@@ -827,6 +832,7 @@ def _invoke_hook_phase(
                     with contextlib.suppress(OSError):
                         os.close(compat_fd)
                 raise
+            env["KESTREL_COMPATIBLE_PROFILES_FILE"] = compat_file
         proc = subprocess.Popen(cmd, env=env, start_new_session=True, stdin=subprocess.DEVNULL, stderr=err_fp)
         try:
             try:

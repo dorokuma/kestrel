@@ -116,6 +116,10 @@ class AccountFileKeyring(KeyringBackend):
             pass
 
 
+_CLI_HOME_LOCK_NAME = ".active.lock"
+_CLI_SWEEP_LOCK_NAME = ".active-cli-sweep.lock"
+
+
 @dataclasses.dataclass(frozen=True)
 class ColabCliSyncContext:
     canonical_token: pathlib.Path
@@ -123,26 +127,55 @@ class ColabCliSyncContext:
     cli_home: pathlib.Path
     pre_scratch_bytes: bytes | None
     lock_fp: io.TextIOWrapper | None = None
+    dir_lock_fp: io.TextIOWrapper | None = None
 
 
 ColabCliEnvContext = ColabCliSyncContext
 
 
-def _acquire_canonical_token_lock(canonical_token: pathlib.Path) -> io.TextIOWrapper:
-    lock_path = pathlib.Path(f"{canonical_token}.lock")
+def _acquire_regular_lock(lock_path: pathlib.Path) -> io.TextIOWrapper:
     _ensure_dir_0700(lock_path.parent)
-    fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(str(lock_path), flags, 0o600)
     try:
         os.fchmod(fd, 0o600)
-    except OSError:
-        pass
-    fp = os.fdopen(fd, "a+", encoding="utf-8")
-    try:
-        fcntl.flock(fp.fileno(), fcntl.LOCK_EX)
+        fcntl.flock(fd, fcntl.LOCK_EX)
     except BaseException:
-        fp.close()
+        try:
+            os.close(fd)
+        except OSError:
+            pass
         raise
-    return fp
+    return os.fdopen(fd, "a+", encoding="utf-8")
+
+
+def _try_lock_stale_cli_home(entry_path: pathlib.Path) -> io.TextIOWrapper | None:
+    lock_path = entry_path / _CLI_HOME_LOCK_NAME
+    flags = os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        return None
+    try:
+        return os.fdopen(fd, "a+", encoding="utf-8")
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
+def _acquire_canonical_token_lock(canonical_token: pathlib.Path) -> io.TextIOWrapper:
+    return _acquire_regular_lock(pathlib.Path(f"{canonical_token}.lock"))
 
 
 def _release_canonical_token_lock(lock_fp: io.TextIOWrapper | None) -> None:
@@ -173,9 +206,11 @@ def _sync_oauth_client_config(acct_home: pathlib.Path, cli_home: pathlib.Path, c
 
 
 def _cleanup_stale_cli_homes(acct_home: pathlib.Path, exclude: pathlib.Path | None = None) -> int:
-    """Remove leftover `.cli-home-*` scratch directories while holding the account lock.
+    """Remove leftover unlocked `.cli-home-*` scratch directories.
 
-    Never follows symlinks on the directory entry itself.
+    Acquires a non-blocking per-dir `.active.lock` (`O_NOFOLLOW`) before removing
+    each candidate so concurrent invocations using different token files never
+    delete each other's active scratch directory. Never follows symlinks.
     """
     removed = 0
     excl_name = exclude.name if exclude is not None else None
@@ -189,14 +224,21 @@ def _cleanup_stale_cli_homes(acct_home: pathlib.Path, exclude: pathlib.Path | No
         if excl_name is not None and entry.name == excl_name:
             continue
         try:
-            if entry.is_symlink():
+            if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
                 continue
-            if entry.is_dir(follow_symlinks=False):
-                shutil.rmtree(entry.path, ignore_errors=True)
-                if not os.path.lexists(entry.path):
-                    removed += 1
+        except OSError:
+            continue
+        dir_lock_fp = _try_lock_stale_cli_home(pathlib.Path(entry.path))
+        if dir_lock_fp is None:
+            continue
+        try:
+            shutil.rmtree(entry.path, ignore_errors=True)
+            if not os.path.lexists(entry.path):
+                removed += 1
         except OSError:
             pass
+        finally:
+            _release_canonical_token_lock(dir_lock_fp)
     return removed
 
 
@@ -274,9 +316,16 @@ def prepare_colab_cli_env(
 
     lock_fp = _acquire_canonical_token_lock(canonical_token)
     cli_home: pathlib.Path | None = None
+    dir_lock_fp: io.TextIOWrapper | None = None
     try:
-        cli_home, xdg_env = _create_invocation_scratch_home(acct_home, eff_uid)
-        _cleanup_stale_cli_homes(acct_home, exclude=cli_home)
+        # Strict lock ordering: canonical_token.lock -> sweep.lock (microsecond) -> cli_home/.active.lock
+        sweep_lock_fp = _acquire_regular_lock(acct_home / _CLI_SWEEP_LOCK_NAME)
+        try:
+            cli_home, xdg_env = _create_invocation_scratch_home(acct_home, eff_uid)
+            dir_lock_fp = _acquire_regular_lock(cli_home / _CLI_HOME_LOCK_NAME)
+            _cleanup_stale_cli_homes(acct_home, exclude=cli_home)
+        finally:
+            _release_canonical_token_lock(sweep_lock_fp)
         _sync_oauth_client_config(acct_home, cli_home, src_env.get("HOME", "").strip())
 
         scratch_token = cli_home / ".config" / "colab-cli" / "token.json"
@@ -292,11 +341,13 @@ def prepare_colab_cli_env(
             cli_home=cli_home,
             pre_scratch_bytes=pre_scratch_bytes,
             lock_fp=lock_fp,
+            dir_lock_fp=dir_lock_fp,
         )
         return env, ctx
     except BaseException:
         if cli_home is not None:
             shutil.rmtree(cli_home, ignore_errors=True)
+        _release_canonical_token_lock(dir_lock_fp)
         _release_canonical_token_lock(lock_fp)
         raise
 
@@ -315,12 +366,15 @@ def _sync_scratch_token_if_updated(ctx: ColabCliSyncContext) -> None:
 
 
 def finalize_colab_cli_sync(ctx: ColabCliSyncContext) -> None:
-    """Sync 0.7.x scratch token updates, delete per-invocation scratch dir, and release flock."""
+    """Sync 0.7.x scratch token updates, delete per-invocation scratch dir, and release locks."""
     try:
         _sync_scratch_token_if_updated(ctx)
     finally:
-        shutil.rmtree(ctx.cli_home, ignore_errors=True)
-        _release_canonical_token_lock(ctx.lock_fp)
+        try:
+            shutil.rmtree(ctx.cli_home, ignore_errors=True)
+        finally:
+            _release_canonical_token_lock(ctx.dir_lock_fp)
+            _release_canonical_token_lock(ctx.lock_fp)
 
 
 def run_colab_cli(

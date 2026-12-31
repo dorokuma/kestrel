@@ -579,23 +579,54 @@ _is_verified_sniper_pid() {
   local -a _argv=()
   mapfile -d '' -t _argv < "/proc/$_p/cmdline" 2>/dev/null || return 1
   [ "${#_argv[@]}" -gt 0 ] || return 1
-  local _has_snipe=0 _has_slot=0 _i=0 _tok="" _next=""
+  local _norm_target="$_target_slot"
+  _norm_target="${_norm_target#"${_norm_target%%[![:space:]]*}"}"
+  _norm_target="${_norm_target%"${_norm_target##*[![:space:]]}"}"
+  _norm_target="${_norm_target,,}"
+  [ -n "$_norm_target" ] || return 1
+  local _has_snipe=0 _has_slot=0 _has_slot_arg=0 _i=0 _tok="" _next=""
   for (( _i=0; _i<${#_argv[@]}; _i++ )); do
     _tok="${_argv[$_i]}"
     case "$_tok" in
       snipe.sh|*/snipe.sh) _has_snipe=1 ;;
       --slot)
+        _has_slot_arg=1
         if [ $((_i + 1)) -lt "${#_argv[@]}" ]; then
           _next="${_argv[$((_i + 1))]}"
-          [ "$_next" = "$_target_slot" ] && _has_slot=1
+          _next="${_next#"${_next%%[![:space:]]*}"}"
+          _next="${_next%"${_next##*[![:space:]]}"}"
+          [ "${_next,,}" = "$_norm_target" ] && _has_slot=1
         fi
         ;;
       --slot=*)
-        [ "${_tok#--slot=}" = "$_target_slot" ] && _has_slot=1
+        _has_slot_arg=1
+        _next="${_tok#--slot=}"
+        _next="${_next#"${_next%%[![:space:]]*}"}"
+        _next="${_next%"${_next##*[![:space:]]}"}"
+        [ "${_next,,}" = "$_norm_target" ] && _has_slot=1
         ;;
     esac
   done
-  [ "$_has_snipe" -eq 1 ] && [ "$_has_slot" -eq 1 ]
+  [ "$_has_snipe" -eq 1 ] || return 1
+  [ "$_has_slot" -eq 1 ] && return 0
+  # Explicit CLI --slot overrides COLAB_SLOT; only fall back when omitted.
+  [ "$_has_slot_arg" -eq 1 ] && return 1
+  if [ -r "/proc/$_p/environ" ]; then
+    local -a _env=()
+    local _kv="" _ev=""
+    mapfile -d '' -t _env < "/proc/$_p/environ" 2>/dev/null || return 1
+    for _kv in ${_env[@]+"${_env[@]}"}; do
+      case "$_kv" in
+        COLAB_SLOT=*)
+          _ev="${_kv#COLAB_SLOT=}"
+          _ev="${_ev#"${_ev%%[![:space:]]*}"}"
+          _ev="${_ev%"${_ev##*[![:space:]]}"}"
+          [ "${_ev,,}" = "$_norm_target" ] && return 0
+          ;;
+      esac
+    done
+  fi
+  return 1
 }
 _sync_own_sniper_pid() {
   local _spf="$KA/state/$SLOT/sniper.pid" _cur=""
@@ -820,6 +851,8 @@ _snipe_collect_desc() {
 _snipe_terminate_tree() {
   local pid="$1" grace="${2:-5}"
   [ -n "$pid" ] || return 0
+  case "$grace" in ''|*[!0-9]*) grace=2 ;; esac
+  grace=$((10#$grace))
   local _self_pgid _target_pgid _use_pg=0
   _self_pgid=$(_proc_pgid "$$" || true)
   _target_pgid=$(_proc_pgid "$pid" || true)
@@ -2169,7 +2202,7 @@ except Exception:
               if [ -n "$_ppid" ] && [ "$_ppid" -gt 1 ] 2>/dev/null && [ "$_ppid" != "$$" ] && _is_verified_sniper_pid "$_ppid" "$PEER"; then
                 _self_pgid=$(_proc_pgid "$$" || true)
                 _peer_pgid=$(_proc_pgid "$_ppid" || true)
-                if [ -n "$_peer_pgid" ] && [ "$_peer_pgid" -gt 1 ] 2>/dev/null && [ "$_peer_pgid" != "$_self_pgid" ]; then
+                if [ -n "$_peer_pgid" ] && [ "$_peer_pgid" -gt 1 ] 2>/dev/null && [ "$_peer_pgid" = "$_ppid" ] && [ "$_peer_pgid" != "$_self_pgid" ]; then
                   kill -TERM "-$_peer_pgid" 2>/dev/null || kill -TERM "$_ppid" 2>/dev/null || true
                 else
                   kill -TERM "$_ppid" 2>/dev/null || true

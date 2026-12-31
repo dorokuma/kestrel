@@ -143,15 +143,15 @@ _mcp_kill_remaining_descendants() {
 _mcp_terminate_tree() {
   local pid="$1" kgrace="${2:-10}"
   [ -n "$pid" ] || return 0
-  local _self_pgid _target_pgid _use_pg=0
+  case "$kgrace" in ''|*[!0-9]*) kgrace=2 ;; esac
+  kgrace=$((10#$kgrace))
+  local _self_pgid _pgid _pg
   _self_pgid=$(_mcp_proc_pgid "$$" || true)
-  _target_pgid=$(_mcp_proc_pgid "$pid" || true)
-  if [ -n "$_target_pgid" ] && [ "$_target_pgid" = "$pid" ] && [ "$_target_pgid" != "$_self_pgid" ]; then
-    _use_pg=1
-  fi
-  local -A _seen=()
+  local -A _seen=() _target_pgids=()
   local -a all_pids=() extra=() newly=()
   local dpid
+  # Collect descendants and their independent PGID leaders BEFORE signaling
+  # pid itself so a `setsid -w` wrapper never exits before its child PGID is captured.
   _seen["$pid"]=1
   mapfile -t extra < <(_mcp_collect_descendants "$pid")
   for dpid in ${extra[@]+"${extra[@]}"}; do
@@ -161,10 +161,22 @@ _mcp_terminate_tree() {
     fi
   done
   all_pids+=("$pid")
-  if [ "$_use_pg" -eq 1 ]; then
-    kill -TERM "-$_target_pgid" 2>/dev/null || true
+  for dpid in "${all_pids[@]}"; do
+    _pgid=$(_mcp_proc_pgid "$dpid" || true)
+    if [ -n "$_pgid" ] && [ "$_pgid" = "$dpid" ] && [ "$_pgid" != "$_self_pgid" ]; then
+      _target_pgids["$_pgid"]=1
+    fi
+  done
+  if [ "${#_target_pgids[@]}" -gt 0 ]; then
+    for _pg in "${!_target_pgids[@]}"; do
+      [ "$_pg" = "$pid" ] && continue
+      kill -TERM "-$_pg" 2>/dev/null || true
+    done
   fi
   _mcp_signal_pid_list TERM "${all_pids[@]}"
+  if [ -n "${_target_pgids[$pid]:-}" ]; then
+    kill -TERM "-$pid" 2>/dev/null || true
+  fi
   local kdead_ms=$(( $(date +%s%3N) + kgrace * 1000 ))
   while [ "$(date +%s%3N)" -lt "$kdead_ms" ]; do
     newly=()
@@ -176,6 +188,11 @@ _mcp_terminate_tree() {
           if [ -n "$q" ] && [ -z "${_seen[$q]:-}" ]; then
             _seen["$q"]=1
             newly+=("$q")
+            _pgid=$(_mcp_proc_pgid "$q" || true)
+            if [ -n "$_pgid" ] && [ "$_pgid" = "$q" ] && [ "$_pgid" != "$_self_pgid" ]; then
+              _target_pgids["$_pgid"]=1
+              kill -TERM "-$_pgid" 2>/dev/null || true
+            fi
           fi
         done
       fi
@@ -198,6 +215,10 @@ _mcp_terminate_tree() {
         if [ -n "$q" ] && [ -z "${_seen[$q]:-}" ]; then
           _seen["$q"]=1
           newly+=("$q")
+          _pgid=$(_mcp_proc_pgid "$q" || true)
+          if [ -n "$_pgid" ] && [ "$_pgid" = "$q" ] && [ "$_pgid" != "$_self_pgid" ]; then
+            _target_pgids["$_pgid"]=1
+          fi
         fi
       done
     fi
@@ -205,8 +226,10 @@ _mcp_terminate_tree() {
   if [ "${#newly[@]}" -gt 0 ]; then
     all_pids=("${newly[@]}" "${all_pids[@]}")
   fi
-  if [ "$_use_pg" -eq 1 ]; then
-    kill -KILL "-$_target_pgid" 2>/dev/null || true
+  if [ "${#_target_pgids[@]}" -gt 0 ]; then
+    for _pg in "${!_target_pgids[@]}"; do
+      kill -KILL "-$_pg" 2>/dev/null || true
+    done
   fi
   _mcp_kill_remaining_descendants "${all_pids[@]}"
   _mcp_signal_pid_list KILL "${all_pids[@]}"
@@ -233,7 +256,18 @@ wait_bounded() {
 
 _mcp_run_child() {
   if ! declare -F "$1" >/dev/null 2>&1 && command -v setsid >/dev/null 2>&1; then
-    setsid "$@" &
+    if [ -z "${_MCP_SETSID_WAIT:-}" ]; then
+      if setsid -w -- true >/dev/null 2>&1; then
+        _MCP_SETSID_WAIT=1
+      else
+        _MCP_SETSID_WAIT=0
+      fi
+    fi
+    if [ "$_MCP_SETSID_WAIT" -eq 1 ]; then
+      setsid -w -- "$@" &
+    else
+      setsid "$@" &
+    fi
   else
     "$@" &
   fi
@@ -320,7 +354,7 @@ mcp_exec() (
   trap '_mcp_abort_on_sig INT 130' INT
   chmod 600 "$code_file" "$args_file" "$out_file" "$errf" 2>/dev/null || true
   cat > "$code_file"
-  "$MCP_PY" - "$session" "$code_file" "$args_file" <<'PYEOF'
+  if ! "$MCP_PY" - "$session" "$code_file" "$args_file" <<'PYEOF'
 import json, os, pathlib, sys, uuid
 session, code_file, args_file = sys.argv[1], sys.argv[2], sys.argv[3]
 code = pathlib.Path(code_file).read_text(encoding="utf-8")
@@ -339,6 +373,10 @@ except BaseException:
             pass
     raise
 PYEOF
+  then
+    mcp_log "mcp execute_code: failed to serialize args_file"
+    exit 1
+  fi
   rc=0
   _mcp_run_child env COLAB_QUOTA_PROJECT="$MCP_QUOTA_PROJECT" timeout --foreground 320 "$MCP_PY" "$MCP_BIN" call execute_code --args-file "$args_file" >"$out_file" 2>"$errf" || rc=$?
   if [[ $rc -eq 130 || $rc -eq 143 ]]; then
