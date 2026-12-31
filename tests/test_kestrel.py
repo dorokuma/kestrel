@@ -12838,6 +12838,7 @@ class V043HardeningRegressionTest(unittest.TestCase):
         import check_docs
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(check_docs, "REPO_ROOT", pathlib.Path(tmp)):
             version = pathlib.Path(_REPO_ROOT, "VERSION").read_text(encoding="utf-8").strip()
+            bad_ver = "0.4.3" if version != "0.4.3" else "0.4.2"
             pathlib.Path(tmp, "VERSION").write_text(f"{version}\n", encoding="utf-8")
             for filename in ("README.md", "README.zh-CN.md"):
                 text = pathlib.Path(_REPO_ROOT, filename).read_text(encoding="utf-8")
@@ -12845,9 +12846,11 @@ class V043HardeningRegressionTest(unittest.TestCase):
                     with self.subTest(filename=filename, bad=bad):
                         changed = text
                         if bad == "alt":
-                            changed = changed.replace(f"Release: v{version}", "Release: v0.4.3")
+                            changed = changed.replace(f"Release: v{version}", f"Release: v{bad_ver}")
+                            self.assertNotEqual(changed, text, f"{filename} missing Release: v{version}")
                         elif bad == "src":
-                            changed = changed.replace(f"Release-v{version}-", "Release-v0.4.3-")
+                            changed = changed.replace(f"Release-v{version}-", f"Release-v{bad_ver}-")
+                            self.assertNotEqual(changed, text, f"{filename} missing Release-v{version}-")
                         pathlib.Path(tmp, filename).write_text(changed, encoding="utf-8")
                         errors = []
                         check_docs.check_readme(filename, is_zh=(filename == "README.zh-CN.md"), errors=errors)
@@ -16191,6 +16194,64 @@ class RedteamHardeningRegressionTest(unittest.TestCase):
             _time.sleep(0.2)
             self.assertIsNone(mismatch_peer.poll(), "explicit --slot mismatch must not fall back to COLAB_SLOT env")
 
+            # Multiple --slot args: last occurrence wins (matching snipe.sh CLI parsing)
+            multi_peer = sp.Popen(
+                ["bash", fake_snipe, "--slot", peer, "--slot", "other-slot"],
+                env=dict(os.environ, COLAB_SLOT=peer),
+                start_new_session=True,
+            )
+            self.addCleanup(self._cleanup_pg_proc, multi_peer)
+            _time.sleep(0.1)
+            pathlib.Path(pid_file).write_text(f"{multi_peer.pid}\n", encoding="utf-8")
+            r_multi_old = sp.run(
+                ["bash", "-c", f"KA={tmp!r}; PEER={peer!r}\n{helpers_sh}\n{stop_block}\n"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_multi_old.returncode, 0, r_multi_old.stderr)
+            _time.sleep(0.2)
+            self.assertIsNone(multi_peer.poll(), "overridden earlier --slot must not match")
+            r_multi_new = sp.run(
+                ["bash", "-c", f"KA={tmp!r}; PEER='other-slot'\n{helpers_sh}\n_is_verified_sniper_pid {multi_peer.pid} other-slot\n"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_multi_new.returncode, 0, "final --slot must match")
+
+            # Value token after --slot is consumed (not mis-parsed as a new flag)
+            dangling_val_peer = sp.Popen(
+                ["bash", fake_snipe, "--slot", "--slot", peer],
+                env=dict(os.environ, COLAB_SLOT=peer),
+                start_new_session=True,
+            )
+            self.addCleanup(self._cleanup_pg_proc, dangling_val_peer)
+            _time.sleep(0.1)
+            r_dv = sp.run(
+                ["bash", "-c", f"KA={tmp!r}; PEER={peer!r}\n{helpers_sh}\n_is_verified_sniper_pid {dangling_val_peer.pid} {peer!r}\n"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(r_dv.returncode, 0, "--slot --slot <peer> must consume second --slot as value")
+
+            # Trailing dangling --slot clears prior match and blocks COLAB_SLOT fallback
+            trail_peer = sp.Popen(
+                ["bash", fake_snipe, "--slot", peer, "--slot"],
+                env=dict(os.environ, COLAB_SLOT=peer),
+                start_new_session=True,
+            )
+            self.addCleanup(self._cleanup_pg_proc, trail_peer)
+            _time.sleep(0.1)
+            r_tr = sp.run(
+                ["bash", "-c", f"KA={tmp!r}; PEER={peer!r}\n{helpers_sh}\n_is_verified_sniper_pid {trail_peer.pid} {peer!r}\n"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertNotEqual(r_tr.returncode, 0, "trailing dangling --slot must clear previous --slot")
+
     def test_r2_s4_hot_swap_compat_file_unique_nofollow_0600(self) -> None:
         import hot_swap
 
@@ -16338,10 +16399,42 @@ class RedteamHardeningRegressionTest(unittest.TestCase):
         _check("pro-slot-01", ["bash", "snipe.sh", "--slot", "other-slot"], b"COLAB_SLOT=pro-slot-01\0", expected=False, case="cli-sep-overrides-env")
         _check("pro-slot-01", ["bash", "snipe.sh", "--slot=other-slot"], b"COLAB_SLOT=pro-slot-01\0", expected=False, case="cli-eq-overrides-env")
         _check("pro-slot-01", ["bash", "snipe.sh", "--slot"], b"COLAB_SLOT=pro-slot-01\0", expected=False, case="dangling-slot-overrides-env")
+        # Multiple --slot args: last occurrence wins and value tokens are skipped
+        _check("pro-slot-01", ["bash", "snipe.sh", "--slot", "pro-slot-01", "--slot", "other-slot"], b"COLAB_SLOT=pro-slot-01\0", expected=False, case="multi-slot-old-rejected")
+        _check("other-slot", ["bash", "snipe.sh", "--slot", "pro-slot-01", "--slot", "other-slot"], b"COLAB_SLOT=pro-slot-01\0", expected=True, case="multi-slot-last-wins")
+        _check("pro-slot-01", ["bash", "snipe.sh", "--slot=pro-slot-01", "--slot=other-slot"], b"COLAB_SLOT=pro-slot-01\0", expected=False, case="multi-slot-eq-old-rejected")
+        _check("other-slot", ["bash", "snipe.sh", "--slot=pro-slot-01", "--slot", "  OTHER-SLOT "], None, expected=True, case="multi-slot-mixed-norm-wins")
+        _check("pro-slot-01", ["bash", "snipe.sh", "--slot", "--slot", "pro-slot-01"], b"COLAB_SLOT=pro-slot-01\0", expected=False, case="slot-consumes-next-token")
+        _check("pro-slot-01", ["bash", "snipe.sh", "--slot", "pro-slot-01", "--slot"], b"COLAB_SLOT=pro-slot-01\0", expected=False, case="trailing-dangling-clears-slot")
         # Missing or unreadable /proc/<pid>/environ returns False safely
         _check("pro-slot-01", ["bash", "snipe.sh"], None, expected=False, case="env-missing")
         _check("pro-slot-01", ["bash", "snipe.sh"], PermissionError("denied"), expected=False, case="env-oserror")
         _check("pro-slot-01", ["bash", "snipe.sh"], b"OTHER=pro-slot-01\0", expected=False, case="env-no-colab-slot")
+
+    def test_v045_tg_bot_verified_slot_hot_swap_pid_parity(self) -> None:
+        for bad_pid in (-5, 0, 1):
+            with mock.patch.object(tg_bot, "_read_proc_cmdline_parts") as rcmd:
+                self.assertFalse(tg_bot._is_verified_slot_hot_swap_pid(bad_pid, "pro-slot-01"), f"pid={bad_pid}")
+                rcmd.assert_not_called()
+        for bad_slot in ("", "   "):
+            with mock.patch.object(tg_bot, "_read_proc_cmdline_parts") as rcmd:
+                self.assertFalse(tg_bot._is_verified_slot_hot_swap_pid(424242, bad_slot), f"slot={bad_slot!r}")
+                rcmd.assert_not_called()
+
+        cases = [
+            ("norm-sep", 424242, "  Pro-Slot-01 ", ["python3", "/opt/hot_swap.py", "--slot", " pro-slot-01\t"], True),
+            ("norm-eq", 424242, "PRO-SLOT-01", ["python3", "/opt/hot_swap.py", "--slot=  pro-slot-01 "], True),
+            ("multi-old-rejected", 424242, "pro-slot-01", ["python3", "/opt/hot_swap.py", "--slot", "pro-slot-01", "--slot", "other-slot"], False),
+            ("multi-last-wins", 424242, "other-slot", ["python3", "/opt/hot_swap.py", "--slot", "pro-slot-01", "--slot", "other-slot"], True),
+            ("slot-consumes-next-token", 424242, "pro-slot-01", ["python3", "/opt/hot_swap.py", "--slot", "--slot", "pro-slot-01"], False),
+            ("trailing-dangling-clears", 424242, "pro-slot-01", ["python3", "/opt/hot_swap.py", "--slot", "pro-slot-01", "--slot"], False),
+        ]
+        for label, pid, slot, parts, expected in cases:
+            with (
+                self.subTest(case=label),
+                mock.patch.object(tg_bot, "_read_proc_cmdline_parts", return_value=parts),
+            ):
+                self.assertIs(tg_bot._is_verified_slot_hot_swap_pid(pid, slot), expected)
 
 
 if __name__ == "__main__":
