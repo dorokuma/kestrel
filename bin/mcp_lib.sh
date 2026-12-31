@@ -84,10 +84,35 @@ _mcp_collect_descendants() {
   done
 }
 
+_mcp_pid_alive() {
+  local p="$1" line="" rest=""
+  [ -n "$p" ] || return 1
+  if { read -r line < "/proc/$p/stat"; } 2>/dev/null; then
+    rest="${line##*) }"
+    case "${rest%% *}" in
+      Z|X) return 1 ;;
+      *) return 0 ;;
+    esac
+  fi
+  kill -0 "$p" 2>/dev/null
+}
+
+_mcp_proc_pgid() {
+  local p="${1:-}" line="" rest=""
+  local -a fields=()
+  [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -gt 0 ] 2>/dev/null || return 1
+  { read -r line < "/proc/$p/stat"; } 2>/dev/null || return 1
+  rest="${line##*) }"
+  read -r -a fields <<< "$rest"
+  local pgid="${fields[2]:-}"
+  [[ "$pgid" =~ ^[0-9]+$ ]] && [ "$pgid" -gt 1 ] 2>/dev/null || return 1
+  printf '%s\n' "$pgid"
+}
+
 _mcp_any_pid_alive() {
   local p
   for p in "$@"; do
-    [ -n "$p" ] && kill -0 "$p" 2>/dev/null && return 0
+    [ -n "$p" ] && _mcp_pid_alive "$p" && return 0
   done
   return 1
 }
@@ -106,24 +131,85 @@ _mcp_kill_remaining_descendants() {
   local dpid
   local -a extra=()
   for dpid in "$@"; do
-    if [ -n "$dpid" ] && kill -0 "$dpid" 2>/dev/null; then
+    if [ -n "$dpid" ] && _mcp_pid_alive "$dpid"; then
       mapfile -t extra < <(_mcp_collect_descendants "$dpid")
-      _mcp_signal_pid_list KILL "${extra[@]}"
+      if [ "${#extra[@]}" -gt 0 ]; then
+        _mcp_signal_pid_list KILL "${extra[@]}"
+      fi
     fi
   done
 }
 
 _mcp_terminate_tree() {
   local pid="$1" kgrace="${2:-10}"
-  local -a tree=()
-  mapfile -t tree < <(_mcp_collect_descendants "$pid")
-  _mcp_signal_pid_list TERM "${tree[@]}" "$pid"
-  local kdead_ms=$(( $(date +%s%3N) + kgrace * 1000 ))
-  while _mcp_any_pid_alive "$pid" "${tree[@]}" && [ "$(date +%s%3N)" -lt "$kdead_ms" ]; do
-    sleep 0.1
+  [ -n "$pid" ] || return 0
+  local _self_pgid _target_pgid _use_pg=0
+  _self_pgid=$(_mcp_proc_pgid "$$" || true)
+  _target_pgid=$(_mcp_proc_pgid "$pid" || true)
+  if [ -n "$_target_pgid" ] && [ "$_target_pgid" = "$pid" ] && [ "$_target_pgid" != "$_self_pgid" ]; then
+    _use_pg=1
+  fi
+  local -A _seen=()
+  local -a all_pids=() extra=() newly=()
+  local dpid
+  _seen["$pid"]=1
+  mapfile -t extra < <(_mcp_collect_descendants "$pid")
+  for dpid in ${extra[@]+"${extra[@]}"}; do
+    if [ -n "$dpid" ] && [ -z "${_seen[$dpid]:-}" ]; then
+      _seen["$dpid"]=1
+      all_pids+=("$dpid")
+    fi
   done
-  _mcp_kill_remaining_descendants "${tree[@]}" "$pid"
-  _mcp_signal_pid_list KILL "${tree[@]}" "$pid"
+  all_pids+=("$pid")
+  if [ "$_use_pg" -eq 1 ]; then
+    kill -TERM "-$_target_pgid" 2>/dev/null || true
+  fi
+  _mcp_signal_pid_list TERM "${all_pids[@]}"
+  local kdead_ms=$(( $(date +%s%3N) + kgrace * 1000 ))
+  while [ "$(date +%s%3N)" -lt "$kdead_ms" ]; do
+    newly=()
+    for dpid in "${all_pids[@]}"; do
+      if [ -n "$dpid" ] && _mcp_pid_alive "$dpid"; then
+        mapfile -t extra < <(_mcp_collect_descendants "$dpid")
+        local q
+        for q in ${extra[@]+"${extra[@]}"}; do
+          if [ -n "$q" ] && [ -z "${_seen[$q]:-}" ]; then
+            _seen["$q"]=1
+            newly+=("$q")
+          fi
+        done
+      fi
+    done
+    if [ "${#newly[@]}" -gt 0 ]; then
+      _mcp_signal_pid_list TERM "${newly[@]}"
+      all_pids=("${newly[@]}" "${all_pids[@]}")
+    fi
+    if ! _mcp_any_pid_alive "${all_pids[@]}"; then
+      break
+    fi
+    sleep 0.05
+  done
+  newly=()
+  for dpid in "${all_pids[@]}"; do
+    if [ -n "$dpid" ] && _mcp_pid_alive "$dpid"; then
+      mapfile -t extra < <(_mcp_collect_descendants "$dpid")
+      local q
+      for q in ${extra[@]+"${extra[@]}"}; do
+        if [ -n "$q" ] && [ -z "${_seen[$q]:-}" ]; then
+          _seen["$q"]=1
+          newly+=("$q")
+        fi
+      done
+    fi
+  done
+  if [ "${#newly[@]}" -gt 0 ]; then
+    all_pids=("${newly[@]}" "${all_pids[@]}")
+  fi
+  if [ "$_use_pg" -eq 1 ]; then
+    kill -KILL "-$_target_pgid" 2>/dev/null || true
+  fi
+  _mcp_kill_remaining_descendants "${all_pids[@]}"
+  _mcp_signal_pid_list KILL "${all_pids[@]}"
 }
 
 # wait_bounded <pid> <timeout-sec> <kill-after-sec> -- wait for a background
@@ -146,7 +232,11 @@ wait_bounded() {
 }
 
 _mcp_run_child() {
-  "$@" &
+  if ! declare -F "$1" >/dev/null 2>&1 && command -v setsid >/dev/null 2>&1; then
+    setsid "$@" &
+  else
+    "$@" &
+  fi
   _MCP_CHILD_PID=$!
   local _crc=0
   wait "$_MCP_CHILD_PID" 2>/dev/null || _crc=$?
@@ -155,11 +245,13 @@ _mcp_run_child() {
 }
 
 _mcp_abort_on_sig() {
-  local sig="$1" code="$2"
+  local _sig="$1" code="$2"
+  trap '' TERM INT
   if [ -n "${_MCP_CHILD_PID:-}" ]; then
-    local -a cdesc=()
-    mapfile -t cdesc < <(_mcp_collect_descendants "$_MCP_CHILD_PID")
-    _mcp_signal_pid_list "$sig" "${cdesc[@]}" "$_MCP_CHILD_PID"
+    local _grace="${MCP_ABORT_GRACE_SEC:-2}"
+    _mcp_terminate_tree "$_MCP_CHILD_PID" "$_grace"
+    wait "$_MCP_CHILD_PID" 2>/dev/null || true
+    _MCP_CHILD_PID=""
   fi
   exit "$code"
 }
@@ -226,24 +318,36 @@ mcp_exec() (
   trap "rm -f '$code_file' '$args_file' '$out_file' '$errf'" EXIT
   trap '_mcp_abort_on_sig TERM 143' TERM
   trap '_mcp_abort_on_sig INT 130' INT
+  chmod 600 "$code_file" "$args_file" "$out_file" "$errf" 2>/dev/null || true
   cat > "$code_file"
   "$MCP_PY" - "$session" "$code_file" "$args_file" <<'PYEOF'
-import json, pathlib, sys, uuid
+import json, os, pathlib, sys, uuid
 session, code_file, args_file = sys.argv[1], sys.argv[2], sys.argv[3]
 code = pathlib.Path(code_file).read_text(encoding="utf-8")
-with open(args_file, "w", encoding="utf-8") as af:
-    json.dump({"session": session, "code": code, "executionId": str(uuid.uuid4())}, af)
+fd = os.open(args_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+try:
+    os.fchmod(fd, 0o600)
+    wf = os.fdopen(fd, "w", encoding="utf-8")
+    fd = -1
+    with wf:
+        json.dump({"session": session, "code": code, "executionId": str(uuid.uuid4())}, wf)
+except BaseException:
+    if fd >= 0:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    raise
 PYEOF
-  args=$(cat "$args_file")
   rc=0
-  _mcp_run_child env COLAB_QUOTA_PROJECT="$MCP_QUOTA_PROJECT" timeout --foreground 320 "$MCP_PY" "$MCP_BIN" call execute_code "$args" >"$out_file" 2>"$errf" || rc=$?
+  _mcp_run_child env COLAB_QUOTA_PROJECT="$MCP_QUOTA_PROJECT" timeout --foreground 320 "$MCP_PY" "$MCP_BIN" call execute_code --args-file "$args_file" >"$out_file" 2>"$errf" || rc=$?
   if [[ $rc -eq 130 || $rc -eq 143 ]]; then
     exit "$rc"
   fi
   if [[ $rc -ne 0 ]] && { [[ $rc -eq 124 ]] || _mcp_is_transient_err_file "$errf" "execute_code"; }; then
     mcp_log "mcp execute_code timed out; reattaching once with the same executionId"
     rc=0
-    _mcp_run_child env COLAB_QUOTA_PROJECT="$MCP_QUOTA_PROJECT" timeout --foreground 320 "$MCP_PY" "$MCP_BIN" call execute_code "$args" >"$out_file" 2>"$errf" || rc=$?
+    _mcp_run_child env COLAB_QUOTA_PROJECT="$MCP_QUOTA_PROJECT" timeout --foreground 320 "$MCP_PY" "$MCP_BIN" call execute_code --args-file "$args_file" >"$out_file" 2>"$errf" || rc=$?
     if [[ $rc -eq 130 || $rc -eq 143 ]]; then
       exit "$rc"
     fi

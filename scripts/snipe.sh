@@ -561,12 +561,48 @@ PROBE_WITH_USAGE=0
 if [ -n "$SNIPE_PROBE_HELPER" ] && [ "$_low_tier_probe" != "free" ] && [ "$_low_tier_probe" != "subscription_tier_free" ] && [ -x "$CC" ] && [ -n "$ACCT_TOKEN_FILE" ] && [ -f "$ACCT_TOKEN_FILE" ]; then
   PROBE_WITH_USAGE=1
 fi
+_proc_pgid() {
+  local _p="${1:-}" _line="" _rest=""
+  local -a _fields=()
+  [[ "$_p" =~ ^[0-9]+$ ]] && [ "$_p" -gt 0 ] 2>/dev/null || return 1
+  { read -r _line < "/proc/$_p/stat"; } 2>/dev/null || return 1
+  _rest="${_line##*) }"
+  read -r -a _fields <<< "$_rest"
+  local _pgid="${_fields[2]:-}"
+  [[ "$_pgid" =~ ^[0-9]+$ ]] && [ "$_pgid" -gt 1 ] 2>/dev/null || return 1
+  printf '%s\n' "$_pgid"
+}
+_is_verified_sniper_pid() {
+  local _p="${1:-}" _target_slot="${2:-}"
+  [[ "$_p" =~ ^[0-9]+$ ]] && [ "$_p" -gt 1 ] 2>/dev/null || return 1
+  [ -r "/proc/$_p/cmdline" ] || return 1
+  local -a _argv=()
+  mapfile -d '' -t _argv < "/proc/$_p/cmdline" 2>/dev/null || return 1
+  [ "${#_argv[@]}" -gt 0 ] || return 1
+  local _has_snipe=0 _has_slot=0 _i=0 _tok="" _next=""
+  for (( _i=0; _i<${#_argv[@]}; _i++ )); do
+    _tok="${_argv[$_i]}"
+    case "$_tok" in
+      snipe.sh|*/snipe.sh) _has_snipe=1 ;;
+      --slot)
+        if [ $((_i + 1)) -lt "${#_argv[@]}" ]; then
+          _next="${_argv[$((_i + 1))]}"
+          [ "$_next" = "$_target_slot" ] && _has_slot=1
+        fi
+        ;;
+      --slot=*)
+        [ "${_tok#--slot=}" = "$_target_slot" ] && _has_slot=1
+        ;;
+    esac
+  done
+  [ "$_has_snipe" -eq 1 ] && [ "$_has_slot" -eq 1 ]
+}
 _sync_own_sniper_pid() {
   local _spf="$KA/state/$SLOT/sniper.pid" _cur=""
   if [ -f "$_spf" ]; then
     _cur=$(tr -d '[:space:]' < "$_spf" 2>/dev/null || true)
   fi
-  if [ -z "$_cur" ] || [ "$_cur" = "$$" ] || ! kill -0 "$_cur" 2>/dev/null; then
+  if [ -z "$_cur" ] || [ "$_cur" = "$$" ] || ! kill -0 "$_cur" 2>/dev/null || ! _is_verified_sniper_pid "$_cur" "$SLOT"; then
     printf "%s\n" "$$" > "$KA/state/$SLOT/.sniper.pid.$$" && mv -f "$KA/state/$SLOT/.sniper.pid.$$" "$_spf"
   fi
 }
@@ -752,7 +788,7 @@ _cleanup_sniper_ephemeral() {
   if [ -f "$_spid_f" ]; then
     local _rec_pid
     _rec_pid=$(tr -d '[:space:]' < "$_spid_f" 2>/dev/null || true)
-    if [ -z "$_rec_pid" ] || [ "$_rec_pid" = "$$" ] || ! kill -0 "$_rec_pid" 2>/dev/null; then
+    if [ -z "$_rec_pid" ] || [ "$_rec_pid" = "$$" ] || ! kill -0 "$_rec_pid" 2>/dev/null || ! _is_verified_sniper_pid "$_rec_pid" "$SLOT"; then
       rm -f "$_spid_f"
     fi
   fi
@@ -762,6 +798,18 @@ _on_exit() {
   _cleanup_sniper_ephemeral 0
 }
 
+_snipe_pid_alive() {
+  local p="$1" line="" rest=""
+  [ -n "$p" ] || return 1
+  if { read -r line < "/proc/$p/stat"; } 2>/dev/null; then
+    rest="${line##*) }"
+    case "${rest%% *}" in
+      Z|X) return 1 ;;
+      *) return 0 ;;
+    esac
+  fi
+  kill -0 "$p" 2>/dev/null
+}
 _snipe_collect_desc() {
   local parent="$1" child
   for child in $(pgrep -P "$parent" 2>/dev/null || true); do
@@ -771,27 +819,83 @@ _snipe_collect_desc() {
 }
 _snipe_terminate_tree() {
   local pid="$1" grace="${2:-5}"
-  local -a tree=()
-  mapfile -t tree < <(_snipe_collect_desc "$pid")
-  local p alive=0
-  for p in "${tree[@]}" "$pid"; do
+  [ -n "$pid" ] || return 0
+  local _self_pgid _target_pgid _use_pg=0
+  _self_pgid=$(_proc_pgid "$$" || true)
+  _target_pgid=$(_proc_pgid "$pid" || true)
+  if [ -n "$_target_pgid" ] && [ "$_target_pgid" = "$pid" ] && [ "$_target_pgid" != "$_self_pgid" ]; then
+    _use_pg=1
+  fi
+  local -A _seen=()
+  local -a all_pids=() extra=() newly=()
+  local p q alive=0
+  _seen["$pid"]=1
+  mapfile -t extra < <(_snipe_collect_desc "$pid")
+  for p in ${extra[@]+"${extra[@]}"}; do
+    if [ -n "$p" ] && [ -z "${_seen[$p]:-}" ]; then
+      _seen["$p"]=1
+      all_pids+=("$p")
+    fi
+  done
+  all_pids+=("$pid")
+  if [ "$_use_pg" -eq 1 ]; then
+    kill -TERM "-$_target_pgid" 2>/dev/null || true
+  fi
+  for p in "${all_pids[@]}"; do
     [ -n "$p" ] && kill -TERM "$p" 2>/dev/null || true
   done
   local dead_ms=$(( $(date +%s%3N) + grace * 1000 ))
   while true; do
+    newly=()
+    for p in "${all_pids[@]}"; do
+      if [ -n "$p" ] && _snipe_pid_alive "$p"; then
+        mapfile -t extra < <(_snipe_collect_desc "$p")
+        for q in ${extra[@]+"${extra[@]}"}; do
+          if [ -n "$q" ] && [ -z "${_seen[$q]:-}" ]; then
+            _seen["$q"]=1
+            newly+=("$q")
+          fi
+        done
+      fi
+    done
+    if [ "${#newly[@]}" -gt 0 ]; then
+      for p in "${newly[@]}"; do
+        [ -n "$p" ] && kill -TERM "$p" 2>/dev/null || true
+      done
+      all_pids=("${newly[@]}" "${all_pids[@]}")
+    fi
     alive=0
-    for p in "${tree[@]}" "$pid"; do
-      [ -n "$p" ] && kill -0 "$p" 2>/dev/null && { alive=1; break; }
+    for p in "${all_pids[@]}"; do
+      [ -n "$p" ] && _snipe_pid_alive "$p" && { alive=1; break; }
     done
     [ "$alive" -eq 0 ] && break
     [ "$(date +%s%3N)" -ge "$dead_ms" ] && break
-    sleep 0.1
+    sleep 0.05
   done
-  for p in "${tree[@]}" "$pid"; do
+  newly=()
+  for p in "${all_pids[@]}"; do
+    if [ -n "$p" ] && _snipe_pid_alive "$p"; then
+      mapfile -t extra < <(_snipe_collect_desc "$p")
+      for q in ${extra[@]+"${extra[@]}"}; do
+        if [ -n "$q" ] && [ -z "${_seen[$q]:-}" ]; then
+          _seen["$q"]=1
+          newly+=("$q")
+        fi
+      done
+    fi
+  done
+  if [ "${#newly[@]}" -gt 0 ]; then
+    all_pids=("${newly[@]}" "${all_pids[@]}")
+  fi
+  if [ "$_use_pg" -eq 1 ]; then
+    kill -KILL "-$_target_pgid" 2>/dev/null || true
+  fi
+  for p in "${all_pids[@]}"; do
     [ -n "$p" ] && kill -KILL "$p" 2>/dev/null || true
   done
 }
 _on_term() {
+  trap '' SIGTERM SIGINT
   if [ -n "$CHILD_PID" ]; then
     # Recursively terminate the full child process tree (bounded wait + KILL
     # escalation) instead of only the direct child, so grandchildren die too.
@@ -2062,8 +2166,14 @@ except Exception:
           else
             if [ -f "$KA/state/$PEER/sniper.pid" ]; then
               _ppid=$(tr -d '[:space:]' < "$KA/state/$PEER/sniper.pid" 2>/dev/null || true)
-              if [ -n "$_ppid" ] && [ "$_ppid" -gt 1 ] 2>/dev/null; then
-                kill -TERM "-$_ppid" 2>/dev/null || kill -TERM "$_ppid" 2>/dev/null || true
+              if [ -n "$_ppid" ] && [ "$_ppid" -gt 1 ] 2>/dev/null && [ "$_ppid" != "$$" ] && _is_verified_sniper_pid "$_ppid" "$PEER"; then
+                _self_pgid=$(_proc_pgid "$$" || true)
+                _peer_pgid=$(_proc_pgid "$_ppid" || true)
+                if [ -n "$_peer_pgid" ] && [ "$_peer_pgid" -gt 1 ] 2>/dev/null && [ "$_peer_pgid" != "$_self_pgid" ]; then
+                  kill -TERM "-$_peer_pgid" 2>/dev/null || kill -TERM "$_ppid" 2>/dev/null || true
+                else
+                  kill -TERM "$_ppid" 2>/dev/null || true
+                fi
               fi
               rm -f "$KA/state/$PEER/sniper.pid"
             fi

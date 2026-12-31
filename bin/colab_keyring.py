@@ -172,6 +172,34 @@ def _sync_oauth_client_config(acct_home: pathlib.Path, cli_home: pathlib.Path, c
             pass
 
 
+def _cleanup_stale_cli_homes(acct_home: pathlib.Path, exclude: pathlib.Path | None = None) -> int:
+    """Remove leftover `.cli-home-*` scratch directories while holding the account lock.
+
+    Never follows symlinks on the directory entry itself.
+    """
+    removed = 0
+    excl_name = exclude.name if exclude is not None else None
+    try:
+        entries = list(os.scandir(acct_home))
+    except OSError:
+        return 0
+    for entry in entries:
+        if not entry.name.startswith(".cli-home-"):
+            continue
+        if excl_name is not None and entry.name == excl_name:
+            continue
+        try:
+            if entry.is_symlink():
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                shutil.rmtree(entry.path, ignore_errors=True)
+                if not os.path.lexists(entry.path):
+                    removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def _create_invocation_scratch_home(acct_home: pathlib.Path, eff_uid: int) -> tuple[pathlib.Path, dict[str, str]]:
     cli_home = pathlib.Path(tempfile.mkdtemp(prefix=f".cli-home-{eff_uid}-", dir=str(acct_home)))
     scratch_xdg = cli_home / ".config"
@@ -248,6 +276,7 @@ def prepare_colab_cli_env(
     cli_home: pathlib.Path | None = None
     try:
         cli_home, xdg_env = _create_invocation_scratch_home(acct_home, eff_uid)
+        _cleanup_stale_cli_homes(acct_home, exclude=cli_home)
         _sync_oauth_client_config(acct_home, cli_home, src_env.get("HOME", "").strip())
 
         scratch_token = cli_home / ".config" / "colab-cli" / "token.json"

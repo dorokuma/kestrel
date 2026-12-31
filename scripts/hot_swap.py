@@ -818,11 +818,14 @@ def _invoke_hook_phase(
         if compat_file:
             compat_fd = os.open(compat_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
-                with os.fdopen(compat_fd, "w", encoding="utf-8") as cf:
+                cf = os.fdopen(compat_fd, "w", encoding="utf-8")
+                compat_fd = -1
+                with cf:
                     cf.write(compat_json)
             except BaseException:
-                with contextlib.suppress(OSError):
-                    os.close(compat_fd)
+                if compat_fd >= 0:
+                    with contextlib.suppress(OSError):
+                        os.close(compat_fd)
                 raise
         proc = subprocess.Popen(cmd, env=env, start_new_session=True, stdin=subprocess.DEVNULL, stderr=err_fp)
         try:
@@ -839,8 +842,10 @@ def _invoke_hook_phase(
                 _terminate_child_proc_group(proc)
     finally:
         try:
-            err_fp.seek(0)
-            tail = err_fp.read()[-_HOOK_STDERR_TAIL_BYTES:]
+            err_fp.seek(0, os.SEEK_END)
+            err_size = err_fp.tell()
+            err_fp.seek(max(0, err_size - _HOOK_STDERR_TAIL_BYTES), os.SEEK_SET)
+            tail = err_fp.read(_HOOK_STDERR_TAIL_BYTES)
         finally:
             err_fp.close()
         if compat_file:

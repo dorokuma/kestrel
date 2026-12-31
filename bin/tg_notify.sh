@@ -127,10 +127,19 @@ fi
 esc_tok="${TG_BOT_TOKEN//\\/\\\\}"
 esc_tok="${esc_tok//\"/\\\"}"
 
-printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$esc_tok" | \
-  curl -sS --max-time 10 -K - -X POST \
-    -d "chat_id=${TG_CHAT_ID}" \
-    --data-urlencode "text=${msg}" \
+curl_args=(-sS --max-time 10)
+if [ -n "${TG_PROXY:-}" ]; then
+  curl_args+=(--proxy "$TG_PROXY")
+fi
+curl_args+=(
+  -X POST
+  -d "chat_id=${TG_CHAT_ID}"
+  --data-urlencode "text@-"
+)
+
+printf '%s' "$msg" | \
+  curl "${curl_args[@]}" \
+    -K <(printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$esc_tok") \
     >/dev/null 2>/dev/null || true
 
 exit 0
