@@ -4,6 +4,23 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-31
+
+### Security
+- **KESTREL-01 / S1 / S2** (`bin/colab_mcp.py`, `bin/mcp_lib.sh`): `mcp_exec` now passes tool-call arguments via a bounded, strictly validated JSON args file (`_read_args_file_bounded`, `_parse_json_object`, `_parse_call_cli_args`) instead of command-line argv, supporting large payloads while keeping secrets out of `/proc/<pid>/cmdline`, and aborts immediately when writing the args file fails.
+- **KESTREL-02 / M1 / S3** (`scripts/snipe.sh`): added `_proc_pgid` and `_is_verified_sniper_pid` so race-winner termination refuses foreign PIDs and same-PGID targets, requires a verified PGID leader and exact slot match, normalizes slot strings with whitespace trimming and lowercasing, enforces last-wins `--slot` / `--slot=<val>` parsing (consuming the value token after `--slot`, matching CLI parsing, with dangling `--slot` clearing prior values), and falls back to `COLAB_SLOT` in `/proc/<pid>/environ` only when `--slot` is omitted.
+- **KESTREL-03 / fd9** (`keepalive.sh`): closed `fd 9` (`9>&-`) across notify, CU balance, idle warning/clear, cleanup, reconcile, and `tier_of` helper invocations so child processes cannot inherit `keepalive.lock`.
+- **KESTREL-04 / M2 / M3** (`bin/mcp_lib.sh`, `scripts/snipe.sh`, `keepalive.sh`): hardened process-tree teardown with monitor-mode `mcp_exec`, pre-signal descendant/PGID capture, `_mcp_pid_alive` / `_mcp_proc_pgid` / `_snipe_pid_alive` / `_ka_proc_pgid` checks, non-numeric `kgrace` guards, and clean abort on signals.
+- **KESTREL-05 / S4** (`scripts/hot_swap.py`): `_invoke_hook_phase` now transfers single-close ownership of `compat_fd`, writes oversized `compat_profiles` spill files with `tempfile.mkstemp` (unique, no-symlink, `0600`) cleaned up even on spawn errors, and reads a bounded tail from the hook stderr file via `seek`.
+- **KESTREL-06 / M4** (`bin/colab_keyring.py`): added `_cleanup_stale_cli_homes` to remove stale isolated CLI home directories while skipping symlinks, coordinated under strict lock ordering (`canonical_token.lock` → sweep lock → per-dir `.active.lock`).
+- **KESTREL-07** (`bin/colab_mcp.py`): hardened shared backoff state with `_backoff_lock_path`, `O_NOFOLLOW` regular-file opens (`_open_regular_nofollow`), locked reads (`_read_backoff_json_locked`), and atomic replacement (`_write_backoff_json_atomic`).
+- **OBS-01** (`bin/tg_notify.sh`): the `curl` fallback now honors `TG_PROXY`, reads message text from stdin (`--data-urlencode "text@-"`), and supplies the bot token URL through process substitution `-K <(...)` instead of argv.
+
+### Fixed
+- `scripts/tg_bot.py`: aligned `_is_verified_sniper_pid`, `_cmdline_has_slot_arg`, and `_is_verified_slot_hot_swap_pid` with `scripts/snipe.sh` and `hot_swap.py` — target `slot` and CLI `--slot` / `--slot=<val>` values are trimmed and lowercased (empty target returns `False`), repeated `--slot` flags follow last-wins semantics while consuming the following token (a dangling `--slot` clears any earlier match and still blocks `COLAB_SLOT` fallback), `_is_verified_slot_hot_swap_pid` rejects `pid <= 1` and blank `slot` before reading `/proc`, and `_is_verified_sniper_pid` consults `/proc/<pid>/environ` (`COLAB_SLOT=`) only when `--slot` is omitted, returning `False` safely when missing or unreadable.
+- `README.md` and `README.zh-CN.md`: bumped release badge to `v0.4.5` to match `VERSION`.
+- Expanded `tests/test_kestrel.py` with `RedteamHardeningRegressionTest` covering `KESTREL-01..07`, `OBS-01`, R1/R2 fixes, `tier_of` fd 9 closure, `test_v045_tg_bot_verified_sniper_pid_parity`, and `test_v045_tg_bot_verified_slot_hot_swap_pid_parity`, and hardened `test_v044_s2_docs_reject_release_badge_version_drift` to derive a non-equal badge version from `VERSION` and assert replacement took effect.
+
 ## [0.4.4] - 2026-12-27
 
 ### Security

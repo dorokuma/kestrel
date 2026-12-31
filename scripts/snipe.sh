@@ -584,7 +584,7 @@ _is_verified_sniper_pid() {
   _norm_target="${_norm_target%"${_norm_target##*[![:space:]]}"}"
   _norm_target="${_norm_target,,}"
   [ -n "$_norm_target" ] || return 1
-  local _has_snipe=0 _has_slot=0 _has_slot_arg=0 _i=0 _tok="" _next=""
+  local _has_snipe=0 _has_slot_arg=0 _last_slot="" _i=0 _tok=""
   for (( _i=0; _i<${#_argv[@]}; _i++ )); do
     _tok="${_argv[$_i]}"
     case "$_tok" in
@@ -592,25 +592,26 @@ _is_verified_sniper_pid() {
       --slot)
         _has_slot_arg=1
         if [ $((_i + 1)) -lt "${#_argv[@]}" ]; then
-          _next="${_argv[$((_i + 1))]}"
-          _next="${_next#"${_next%%[![:space:]]*}"}"
-          _next="${_next%"${_next##*[![:space:]]}"}"
-          [ "${_next,,}" = "$_norm_target" ] && _has_slot=1
+          _last_slot="${_argv[$((_i + 1))]}"
+          _i=$((_i + 1))
+        else
+          _last_slot=""
         fi
         ;;
       --slot=*)
         _has_slot_arg=1
-        _next="${_tok#--slot=}"
-        _next="${_next#"${_next%%[![:space:]]*}"}"
-        _next="${_next%"${_next##*[![:space:]]}"}"
-        [ "${_next,,}" = "$_norm_target" ] && _has_slot=1
+        _last_slot="${_tok#--slot=}"
         ;;
     esac
   done
   [ "$_has_snipe" -eq 1 ] || return 1
-  [ "$_has_slot" -eq 1 ] && return 0
-  # Explicit CLI --slot overrides COLAB_SLOT; only fall back when omitted.
-  [ "$_has_slot_arg" -eq 1 ] && return 1
+  # Explicit CLI --slot overrides COLAB_SLOT (last occurrence wins); only fall back when omitted.
+  if [ "$_has_slot_arg" -eq 1 ]; then
+    _last_slot="${_last_slot#"${_last_slot%%[![:space:]]*}"}"
+    _last_slot="${_last_slot%"${_last_slot##*[![:space:]]}"}"
+    [ "${_last_slot,,}" = "$_norm_target" ] && return 0
+    return 1
+  fi
   if [ -r "/proc/$_p/environ" ]; then
     local -a _env=()
     local _kv="" _ev=""

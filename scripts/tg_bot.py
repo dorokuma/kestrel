@@ -1487,18 +1487,58 @@ def _read_proc_cmdline_parts(pid: int) -> list[str] | None:
     return None
 
 
+def _extract_last_slot_arg(parts: list[str]) -> tuple[bool, str | None]:
+    has_slot_arg = False
+    last_slot: str | None = None
+    i = 0
+    while i < len(parts):
+        tok = parts[i]
+        if tok == "--slot":
+            has_slot_arg = True
+            if i + 1 < len(parts):
+                last_slot = parts[i + 1]
+                i += 2
+                continue
+            last_slot = ""
+        elif tok.startswith("--slot="):
+            has_slot_arg = True
+            last_slot = tok[7:]
+        i += 1
+    return has_slot_arg, last_slot
+
+
 def _cmdline_has_slot_arg(parts: list[str], slot: str) -> bool:
-    if any(p == f"--slot={slot}" for p in parts):
-        return True
-    return any(parts[i] == "--slot" and parts[i + 1] == slot for i in range(len(parts) - 1))
+    norm_target = slot.strip().lower()
+    if not norm_target:
+        return False
+    _, last_slot = _extract_last_slot_arg(parts)
+    return bool(last_slot is not None and last_slot.strip().lower() == norm_target)
 
 
 def _is_verified_sniper_pid(pid: int, slot: str) -> bool:
+    norm_target = slot.strip().lower()
+    if pid <= 1 or not norm_target:
+        return False
     parts = _read_proc_cmdline_parts(pid)
-    if not parts or not slot:
+    if not parts:
         return False
     allowed = {"snipe.sh", os.path.basename(_resolve_repo_tool(SNIPE_SCRIPT, "scripts/snipe.sh"))}
-    return any(os.path.basename(p) in allowed for p in parts) and _cmdline_has_slot_arg(parts, slot)
+    if not any(os.path.basename(p) in allowed for p in parts):
+        return False
+    has_slot_arg, last_slot = _extract_last_slot_arg(parts)
+    # Explicit CLI --slot overrides COLAB_SLOT (last occurrence wins); only fall back when omitted.
+    if has_slot_arg:
+        return bool(last_slot is not None and last_slot.strip().lower() == norm_target)
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as rf:
+            raw_env = rf.read()
+    except OSError:
+        return False
+    for seg in raw_env.split(b"\0"):
+        kv = seg.decode("utf-8", errors="ignore")
+        if kv.startswith("COLAB_SLOT=") and kv[11:].strip().lower() == norm_target:
+            return True
+    return False
 
 
 def _is_verified_keepalive_pid(pid: int) -> bool:
@@ -6624,8 +6664,10 @@ def _resweep_unbound_slot_inflight(
 
 
 def _is_verified_slot_hot_swap_pid(pid: int, slot: str) -> bool:
+    if pid <= 1 or not slot or not slot.strip():
+        return False
     parts = _read_proc_cmdline_parts(pid)
-    if not parts or not slot:
+    if not parts:
         return False
     return any(os.path.basename(p) == "hot_swap.py" for p in parts) and _cmdline_has_slot_arg(parts, slot)
 
