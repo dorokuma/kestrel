@@ -12837,17 +12837,17 @@ class V043HardeningRegressionTest(unittest.TestCase):
     def test_v044_s2_docs_reject_release_badge_version_drift(self) -> None:
         import check_docs
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(check_docs, "REPO_ROOT", pathlib.Path(tmp)):
-            pathlib.Path(tmp, "VERSION").write_text("0.4.4\n", encoding="utf-8")
+            version = pathlib.Path(_REPO_ROOT, "VERSION").read_text(encoding="utf-8").strip()
+            pathlib.Path(tmp, "VERSION").write_text(f"{version}\n", encoding="utf-8")
             for filename in ("README.md", "README.zh-CN.md"):
                 text = pathlib.Path(_REPO_ROOT, filename).read_text(encoding="utf-8")
-                text = text.replace("Release: v0.4.3", "Release: v0.4.4").replace("Release-v0.4.3-", "Release-v0.4.4-")
                 for bad in (None, "alt", "src"):
                     with self.subTest(filename=filename, bad=bad):
                         changed = text
                         if bad == "alt":
-                            changed = changed.replace("Release: v0.4.4", "Release: v0.4.3")
+                            changed = changed.replace(f"Release: v{version}", "Release: v0.4.3")
                         elif bad == "src":
-                            changed = changed.replace("Release-v0.4.4-", "Release-v0.4.3-")
+                            changed = changed.replace(f"Release-v{version}-", "Release-v0.4.3-")
                         pathlib.Path(tmp, filename).write_text(changed, encoding="utf-8")
                         errors = []
                         check_docs.check_readme(filename, is_zh=(filename == "README.zh-CN.md"), errors=errors)
@@ -16292,6 +16292,56 @@ class RedteamHardeningRegressionTest(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(r.stdout.strip(), "Pro")
             self.assertEqual(pathlib.Path(fd_log).read_text(encoding="utf-8").strip(), "fd9=False")
+
+    def test_v045_tg_bot_verified_sniper_pid_parity(self) -> None:
+        import io
+
+        real_open = open
+        pid = 424242
+
+        def _check(
+            slot: str,
+            cmdline_parts: list[str],
+            environ: bytes | Exception | None,
+            *,
+            expected: bool,
+            case: str,
+        ) -> None:
+            cmd_raw = b"\0".join(p.encode("utf-8") for p in cmdline_parts) + b"\0"
+
+            def _fake_open(path, mode="r", *args, **kwargs):
+                if path == f"/proc/{pid}/cmdline":
+                    return io.BytesIO(cmd_raw)
+                if path == f"/proc/{pid}/environ":
+                    if isinstance(environ, Exception):
+                        raise environ
+                    if environ is None:
+                        raise FileNotFoundError(path)
+                    return io.BytesIO(environ)
+                return real_open(path, mode, *args, **kwargs)
+
+            with (
+                mock.patch.object(tg_bot, "_is_proc_non_zombie", return_value=True),
+                mock.patch("builtins.open", side_effect=_fake_open),
+            ):
+                got = tg_bot._is_verified_sniper_pid(pid, slot)
+            self.assertIs(got, expected, f"{case}: got={got!r}, expected={expected!r}")
+
+        # Case/whitespace normalization for target slot and both --slot forms
+        _check("  Pro-Slot-01 ", ["bash", "/opt/snipe.sh", "--slot", " pro-slot-01\t"], None, expected=True, case="cli-sep-norm")
+        _check("PRO-SLOT-01", ["bash", "snipe.sh", "--slot=  pro-slot-01 "], None, expected=True, case="cli-eq-norm")
+        _check("   ", ["bash", "snipe.sh", "--slot", ""], b"COLAB_SLOT=\0", expected=False, case="empty-target-slot")
+        # Fallback to COLAB_SLOT env only when --slot is omitted
+        _check("  Pro-Slot-01 ", ["bash", "/opt/snipe.sh"], b"FOO=1\0COLAB_SLOT=  PRO-SLOT-01  \0", expected=True, case="env-fallback-norm")
+        _check("pro-slot-01", ["bash", "/opt/other.sh"], b"COLAB_SLOT=pro-slot-01\0", expected=False, case="env-requires-snipe")
+        # Explicit CLI --slot mismatch must NOT fall back to matching COLAB_SLOT
+        _check("pro-slot-01", ["bash", "snipe.sh", "--slot", "other-slot"], b"COLAB_SLOT=pro-slot-01\0", expected=False, case="cli-sep-overrides-env")
+        _check("pro-slot-01", ["bash", "snipe.sh", "--slot=other-slot"], b"COLAB_SLOT=pro-slot-01\0", expected=False, case="cli-eq-overrides-env")
+        _check("pro-slot-01", ["bash", "snipe.sh", "--slot"], b"COLAB_SLOT=pro-slot-01\0", expected=False, case="dangling-slot-overrides-env")
+        # Missing or unreadable /proc/<pid>/environ returns False safely
+        _check("pro-slot-01", ["bash", "snipe.sh"], None, expected=False, case="env-missing")
+        _check("pro-slot-01", ["bash", "snipe.sh"], PermissionError("denied"), expected=False, case="env-oserror")
+        _check("pro-slot-01", ["bash", "snipe.sh"], b"OTHER=pro-slot-01\0", expected=False, case="env-no-colab-slot")
 
 
 if __name__ == "__main__":

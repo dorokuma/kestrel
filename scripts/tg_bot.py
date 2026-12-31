@@ -1494,11 +1494,38 @@ def _cmdline_has_slot_arg(parts: list[str], slot: str) -> bool:
 
 
 def _is_verified_sniper_pid(pid: int, slot: str) -> bool:
+    norm_target = slot.strip().lower()
+    if pid <= 1 or not norm_target:
+        return False
     parts = _read_proc_cmdline_parts(pid)
-    if not parts or not slot:
+    if not parts:
         return False
     allowed = {"snipe.sh", os.path.basename(_resolve_repo_tool(SNIPE_SCRIPT, "scripts/snipe.sh"))}
-    return any(os.path.basename(p) in allowed for p in parts) and _cmdline_has_slot_arg(parts, slot)
+    if not any(os.path.basename(p) in allowed for p in parts):
+        return False
+    has_slot_arg = False
+    for i, tok in enumerate(parts):
+        if tok == "--slot":
+            has_slot_arg = True
+            if i + 1 < len(parts) and parts[i + 1].strip().lower() == norm_target:
+                return True
+        elif tok.startswith("--slot="):
+            has_slot_arg = True
+            if tok[7:].strip().lower() == norm_target:
+                return True
+    # Explicit CLI --slot overrides COLAB_SLOT; only fall back when omitted.
+    if has_slot_arg:
+        return False
+    try:
+        with open(f"/proc/{pid}/environ", "rb") as rf:
+            raw_env = rf.read()
+    except OSError:
+        return False
+    for seg in raw_env.split(b"\0"):
+        kv = seg.decode("utf-8", errors="ignore")
+        if kv.startswith("COLAB_SLOT=") and kv[11:].strip().lower() == norm_target:
+            return True
+    return False
 
 
 def _is_verified_keepalive_pid(pid: int) -> bool:
