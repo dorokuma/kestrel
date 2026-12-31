@@ -140,7 +140,7 @@ if isinstance(accts, dict) and accts:
             if os.path.exists(os.path.join(ka, "want", leg_sl)) or os.path.exists(os.path.join(ka, "bound", leg_sl)):
                 out.append(leg_sl)
     if out: print(" ".join(out))
-' "$KA/profiles.json" "$KA" 2>"${errf:-/dev/null}") && rc=0 || rc=$?
+' "$KA/profiles.json" "$KA" 9>&- 2>"${errf:-/dev/null}") && rc=0 || rc=$?
     if [ "$rc" -ne 0 ]; then
       echo "ERROR: load_base_machines: profiles.json parse or kestrel_common import failed (rc=$rc); refusing to run with an empty machine list" >&2
       if [ -n "$errf" ] && [ -s "$errf" ]; then
@@ -177,7 +177,7 @@ acct_of(){
   local s="$1" st_a="" task_a="" res="" rc errf
   [ -f "$KA/state/$s/account" ] && st_a=$(tr -d '[:space:]' < "$KA/state/$s/account" 2>/dev/null || true)
   if [ -f "$KA/state/tasks/$s.json" ]; then
-    task_a=$(python3 -c 'import json,pathlib,sys; print(str((json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}).get("account") or "").strip())' "$KA/state/tasks/$s.json" 2>/dev/null || true)
+    task_a=$(python3 -c 'import json,pathlib,sys; print(str((json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}).get("account") or "").strip())' "$KA/state/tasks/$s.json" 9>&- 2>/dev/null || true)
   fi
   if [ -f "$KA/profiles.json" ]; then
     errf="$(mktemp /tmp/kestrel-acct.XXXXXX 2>/dev/null)" || errf=""
@@ -222,7 +222,7 @@ if accts:
         if explicit and ".." not in explicit and id_re.match(explicit):
             print(explicit); sys.exit(0)
     print("__EXPLICIT_NONE__")
-' "$KA/profiles.json" "$s" "$st_a" "$task_a" 2>"${errf:-/dev/null}") && rc=0 || rc=$?
+' "$KA/profiles.json" "$s" "$st_a" "$task_a" 9>&- 2>"${errf:-/dev/null}") && rc=0 || rc=$?
     if [ "$rc" -ne 0 ]; then
       echo "ERROR: acct_of('$s'): profiles.json parse or kestrel_common import failed (rc=$rc); no silent empty account mapping" >&2
       if [ -n "$errf" ] && [ -s "$errf" ]; then
@@ -252,7 +252,7 @@ accts = raw.get("accounts")
 if isinstance(accts, dict) and accts:
     qp = str((accts.get(sys.argv[2]) or {}).get("quota_project") or "").strip()
     print(qp if qp else "__EXPLICIT_NONE__")
-' "$KA/profiles.json" "$a" 2>/dev/null || true)
+' "$KA/profiles.json" "$a" 9>&- 2>/dev/null || true)
     if [ "$res" = "__EXPLICIT_NONE__" ]; then
       echo ""
       return 0
@@ -281,7 +281,7 @@ if isinstance(accts, dict) and isinstance(accts.get(sys.argv[2]), dict):
     if tf and "\n" not in tf and "\r" not in tf:
         exp = os.path.expanduser(tf)
         print(exp if os.path.isabs(exp) else os.path.abspath(os.path.join(ka_dir, exp)))
-' "$KA/profiles.json" "$a" "$KA" 2>/dev/null || true)
+' "$KA/profiles.json" "$a" "$KA" 9>&- 2>/dev/null || true)
   fi
   if [ -n "$res" ]; then
     echo "$res"
@@ -417,39 +417,95 @@ _ka_pid_alive(){
   fi
   kill -0 "$p" 2>/dev/null
 }
+_ka_proc_pgid(){
+  local p="${1:-}" line="" rest=""
+  local -a fields=()
+  [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -gt 0 ] 2>/dev/null || return 1
+  { read -r line < "/proc/$p/stat"; } 2>/dev/null || return 1
+  rest="${line##*) }"
+  read -r -a fields <<< "$rest"
+  local pgid="${fields[2]:-}"
+  [[ "$pgid" =~ ^[0-9]+$ ]] && [ "$pgid" -gt 1 ] 2>/dev/null || return 1
+  printf '%s\n' "$pgid"
+}
 _ka_terminate_tree(){
   local pid="$1" grace="${2:-3}"
   [ -n "$pid" ] || return 0
-  local -a tree=() extra=()
-  mapfile -t tree < <(_ka_collect_descendants "$pid")
-  local p alive=1
-  for p in "${tree[@]}" "$pid"; do
+  case "$grace" in ''|*[!0-9]*) grace=2 ;; esac
+  grace=$((10#$grace))
+  local _self_pgid _target_pgid _use_pg=0
+  _self_pgid=$(_ka_proc_pgid "$$" || true)
+  _target_pgid=$(_ka_proc_pgid "$pid" || true)
+  if [ -n "$_target_pgid" ] && [ "$_target_pgid" = "$pid" ] && [ "$_target_pgid" != "$_self_pgid" ]; then
+    _use_pg=1
+  fi
+  local -A _seen=()
+  local -a all_pids=() extra=() newly=()
+  local p q alive=0
+  _seen["$pid"]=1
+  mapfile -t extra < <(_ka_collect_descendants "$pid")
+  for p in ${extra[@]+"${extra[@]}"}; do
+    if [ -n "$p" ] && [ -z "${_seen[$p]:-}" ]; then
+      _seen["$p"]=1
+      all_pids+=("$p")
+    fi
+  done
+  all_pids+=("$pid")
+  if [ "$_use_pg" -eq 1 ]; then
+    kill -TERM "-$_target_pgid" 2>/dev/null || true
+  fi
+  for p in "${all_pids[@]}"; do
     [ -n "$p" ] && kill -TERM "$p" 2>/dev/null || true
   done
   local dead_ms=$(( $(date +%s%3N) + grace * 1000 ))
-  while [ "$(date +%s%3N)" -lt "$dead_ms" ]; do
-    alive=0
-    for p in "${tree[@]}" "$pid"; do
-      if _ka_pid_alive "$p"; then alive=1; break; fi
-    done
-    [ "$alive" -eq 0 ] && break
-    sleep 0.1
-  done
-  if [ "$alive" -eq 1 ]; then
-    local q
-    for p in "${tree[@]}" "$pid"; do
-      _ka_pid_alive "$p" || continue
-      mapfile -t extra < <(_ka_collect_descendants "$p")
-      for q in "${extra[@]}"; do
-        [ -n "$q" ] && kill -KILL "$q" 2>/dev/null || true
-      done
-    done
-    for p in "${tree[@]}" "$pid"; do
-      if _ka_pid_alive "$p"; then
-        kill -KILL "$p" 2>/dev/null || true
+  while true; do
+    newly=()
+    for p in "${all_pids[@]}"; do
+      if [ -n "$p" ] && _ka_pid_alive "$p"; then
+        mapfile -t extra < <(_ka_collect_descendants "$p")
+        for q in ${extra[@]+"${extra[@]}"}; do
+          if [ -n "$q" ] && [ -z "${_seen[$q]:-}" ]; then
+            _seen["$q"]=1
+            newly+=("$q")
+          fi
+        done
       fi
     done
+    if [ "${#newly[@]}" -gt 0 ]; then
+      for p in "${newly[@]}"; do
+        [ -n "$p" ] && kill -TERM "$p" 2>/dev/null || true
+      done
+      all_pids=("${newly[@]}" "${all_pids[@]}")
+    fi
+    alive=0
+    for p in "${all_pids[@]}"; do
+      [ -n "$p" ] && _ka_pid_alive "$p" && { alive=1; break; }
+    done
+    [ "$alive" -eq 0 ] && break
+    [ "$(date +%s%3N)" -ge "$dead_ms" ] && break
+    sleep 0.05
+  done
+  newly=()
+  for p in "${all_pids[@]}"; do
+    if [ -n "$p" ] && _ka_pid_alive "$p"; then
+      mapfile -t extra < <(_ka_collect_descendants "$p")
+      for q in ${extra[@]+"${extra[@]}"}; do
+        if [ -n "$q" ] && [ -z "${_seen[$q]:-}" ]; then
+          _seen["$q"]=1
+          newly+=("$q")
+        fi
+      done
+    fi
+  done
+  if [ "${#newly[@]}" -gt 0 ]; then
+    all_pids=("${newly[@]}" "${all_pids[@]}")
   fi
+  if [ "$_use_pg" -eq 1 ]; then
+    kill -KILL "-$_target_pgid" 2>/dev/null || true
+  fi
+  for p in "${all_pids[@]}"; do
+    [ -n "$p" ] && kill -KILL "$p" 2>/dev/null || true
+  done
 }
 _ka_on_signal(){
   trap '' TERM INT HUP
@@ -474,7 +530,7 @@ log(){
   fi
 }
 notify_tg(){
-  [ -x "$TG_NOTIFY" ] && "$TG_NOTIFY" "$1" >/dev/null 2>&1 || true
+  [ -x "$TG_NOTIFY" ] && "$TG_NOTIFY" "$1" 9>&- >/dev/null 2>&1 || true
 }
 read_gen_value(){
   if [ -n "${KA_GEN:-}" ]; then
@@ -622,7 +678,7 @@ protective_stop_machine(){
   if do_stop_machine "$stop_bound"; then
     if declare -p FAILS 2>/dev/null | grep -q 'declare -A'; then FAILS[$M]=0; fi
     local _clean_rc=0
-    "${MCP_PY:-python3}" - "$KA" "$M" "$stop_bound" <<'PY' || _clean_rc=$?
+    "${MCP_PY:-python3}" - "$KA" "$M" "$stop_bound" 9>&- <<'PY' || _clean_rc=$?
 import fcntl, os, sys
 ka, slot, stop_bound = sys.argv[1], sys.argv[2], sys.argv[3]
 b_dir = os.path.join(ka, "bound")
@@ -693,7 +749,7 @@ resolve_protective_stop_bound(){
 clear_protective_stop_task(){
   local stop_err="${1:-protective_stop_low_cu}"
   [ -f "$KA/state/tasks/$M.json" ] || return 0
-  python3 - "$KA" "$M" "$stop_err" <<'PY' >/dev/null 2>&1 || true
+  python3 - "$KA" "$M" "$stop_err" 9>&- <<'PY' >/dev/null 2>&1 || true
 import fcntl, json, os, sys, tempfile, time
 ka, slot, stop_err = sys.argv[1], sys.argv[2], sys.argv[3]
 t_dir = os.path.join(ka, "state", "tasks")
@@ -892,7 +948,7 @@ trigger_slot_tunnel_self_heal(){
 # Host swap health_path requires llama_swap_hook.py; unlike hot_swap, these
 # probes never synthesize /upstream/<model>/health.
 resolve_slot_tunnel_probe_path(){
-  "${MCP_PY:-python3}" - "$KA/profiles.json" "$KA/state/tasks/$M.json" "$1" <<'PY' 2>/dev/null
+  "${MCP_PY:-python3}" - "$KA/profiles.json" "$KA/state/tasks/$M.json" "$1" 9>&- <<'PY' 2>/dev/null
 import json, os, pathlib, sys
 config_path, task_path, profile_id = sys.argv[1:]
 
@@ -956,7 +1012,7 @@ check_slot_tunnel_watchdog(){
   # legitimately unbound (curl 000) while the primary is still loading; that must
   # ride the same grace window instead of striking immediately. A hard primary
   # (000/4xx/5xx-other) strikes right away regardless of the extra ports.
-  _tw_verdicts=$("${MCP_PY:-python3}" - "$_tw_path" "$p_to" $all_ports <<'PY' 2>/dev/null
+  _tw_verdicts=$("${MCP_PY:-python3}" - "$_tw_path" "$p_to" $all_ports 9>&- <<'PY' 2>/dev/null
 import json, sys, urllib.error, urllib.request
 path, to_s = sys.argv[1], float(sys.argv[2])
 ports = []
@@ -1077,7 +1133,7 @@ PY
 
 probe_exec(){
   if [ "$IDLE_WARN_SEC" -gt 0 ] && [ -f "${KA_BIN_DIR:-$KA/bin}/kestrel_common.py" ]; then
-    if ! "${MCP_PY:-python3}" "${KA_BIN_DIR:-$KA/bin}/kestrel_common.py" probe-code > "$KA_TMP" 2>/dev/null || [ ! -s "$KA_TMP" ]; then
+    if ! "${MCP_PY:-python3}" "${KA_BIN_DIR:-$KA/bin}/kestrel_common.py" probe-code 9>&- > "$KA_TMP" 2>/dev/null || [ ! -s "$KA_TMP" ]; then
       printf 'import time\nprint("ka", time.time())\n' > "$KA_TMP"
     fi
   else
@@ -1113,7 +1169,7 @@ note_exec_failure(){
   chmod 600 "$M_EXEC_FAILS" 2>/dev/null || true
   [ "$cur_fails" -ge "$EXEC_ALERT_NEED" ] || return 0
   local should_notify
-  should_notify=$(python3 - "$M_EXEC_ALERT" "$M" "$M_ACCT" "$cur_fails" "$EXEC_ALERT_WINDOW" "$err_msg" <<'PY'
+  should_notify=$(python3 - "$M_EXEC_ALERT" "$M" "$M_ACCT" "$cur_fails" "$EXEC_ALERT_WINDOW" "$err_msg" 9>&- <<'PY'
 import json, os, sys, tempfile, time
 alert_p, slot, acct, fails_s, win_s, err_msg = sys.argv[1:7]
 err_msg = err_msg.encode("utf-8", errors="replace").decode("utf-8", errors="replace")
@@ -1207,7 +1263,7 @@ try:
         print(int(float((json.load(f) or {}).get("until") or 0)))
 except Exception:
     print(0)
-' "$bf" 2>/dev/null || echo 0)
+' "$bf" 9>&- 2>/dev/null || echo 0)
   now_s=$(date +%s)
   rem=$(( ${until_s:-0} - now_s ))
   [ "$rem" -gt 0 ] || return 0
@@ -1276,7 +1332,7 @@ mark_dead(){
   touch "$M_DEAD"
   rm -f "${M_EXEC_ALERT:-$M_STATE/exec-alert}" "${M_EXEC_FAILS:-$M_STATE/exec-fails}" "$M_STATE/tunnel-fails" "$M_STATE/tunnel-loading-since" "$M_STATE/tunnel-heal.cooldown" "$M_STATE/idle_guard.json" "$M_STATE/mcp_session" "$M_STATE/connection.json"
   if [ -f "$KA/state/tasks/$M.json" ]; then
-    python3 - "$KA" "$M" <<'PY' >/dev/null 2>&1 || true
+    python3 - "$KA" "$M" 9>&- <<'PY' >/dev/null 2>&1 || true
 import fcntl, json, os, sys, tempfile, time
 ka, slot = sys.argv[1], sys.argv[2]
 t_dir = os.path.join(ka, "state", "tasks")
@@ -1328,9 +1384,9 @@ cu_balance(){
     kr_py="$DEFAULT_KA/bin/colab_keyring.py"
   fi
   if [ -f "$kr_py" ]; then
-    raw_u=$(timeout -k 10 60 "$py_bin" "$kr_py" exec --token-file "$tf" "$KA" "$acct" "$CC" usage 2>/dev/null || true)
+    raw_u=$(timeout -k 10 60 "$py_bin" "$kr_py" exec --token-file "$tf" "$KA" "$acct" "$CC" usage 9>&- 2>/dev/null || true)
   else
-    raw_u=$(COLAB_CLI_TOKEN="$tf" timeout -k 10 60 "$CC" usage 2>/dev/null || true)
+    raw_u=$(COLAB_CLI_TOKEN="$tf" timeout -k 10 60 "$CC" usage 9>&- 2>/dev/null || true)
   fi
   if [ "$mode" = "raw" ]; then
     printf '%s\n' "$raw_u"
@@ -1349,7 +1405,7 @@ raw = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}
 ac = raw.get("accounts")
 if isinstance(ac, dict) and isinstance(ac.get(sys.argv[2]), dict):
     print(str(ac[sys.argv[2]].get("tier") or "").strip())
-' "$KA/profiles.json" "$a" 2>/dev/null || true
+' "$KA/profiles.json" "$a" 9>&- 2>/dev/null || true
   fi
 }
 
@@ -1431,7 +1487,7 @@ try:
         print(int(float((json.load(f) or {}).get("until") or 0)))
 except Exception:
     print(0)
-' "$bf" 2>/dev/null || echo 0)
+' "$bf" 9>&- 2>/dev/null || echo 0)
   now_s=$(date +%s)
   rem=$(( ${until_s:-0} - now_s ))
   if [ "$rem" -gt 0 ]; then printf '%s' "$rem"; else printf '0'; fi
@@ -1544,7 +1600,7 @@ dispatch_idle_tg_warn(){
   local slot="$1" idle_s="$2" grace_s="$3" py_b bot_py idle_m grace_m
   py_b=$(resolve_ka_py)
   bot_py=$(resolve_ka_tg_bot)
-  if [ -n "$bot_py" ] && KESTREL_HOME="$KA" KA_DIR="$KA" timeout 20 "$py_b" "$bot_py" --idle-warn "$slot" --idle-sec "$idle_s" --grace-sec "$grace_s" >/dev/null 2>&1; then
+  if [ -n "$bot_py" ] && KESTREL_HOME="$KA" KA_DIR="$KA" timeout 20 "$py_b" "$bot_py" --idle-warn "$slot" --idle-sec "$idle_s" --grace-sec "$grace_s" 9>&- >/dev/null 2>&1; then
     return 0
   fi
   idle_m=$(( (idle_s + 59) / 60 ))
@@ -1556,7 +1612,7 @@ dispatch_idle_tg_clear(){
   local slot="$1" mode="$2" msg_id="${3:-0}" py_b bot_py
   py_b=$(resolve_ka_py)
   bot_py=$(resolve_ka_tg_bot)
-  if [ -n "$bot_py" ] && KESTREL_HOME="$KA" KA_DIR="$KA" timeout 20 "$py_b" "$bot_py" --idle-clear "$slot" --idle-clear-mode "$mode" --message-id "$msg_id" >/dev/null 2>&1; then
+  if [ -n "$bot_py" ] && KESTREL_HOME="$KA" KA_DIR="$KA" timeout 20 "$py_b" "$bot_py" --idle-clear "$slot" --idle-clear-mode "$mode" --message-id "$msg_id" 9>&- >/dev/null 2>&1; then
     return 0
   fi
   if [ "$mode" = "resumed" ]; then
@@ -1569,7 +1625,7 @@ cleanup_idle_stopped_ports(){
   py_b=$(resolve_ka_py)
   bot_py=$(resolve_ka_tg_bot)
   if [ -n "$bot_py" ]; then
-    KESTREL_HOME="$KA" KA_DIR="$KA" timeout 15 "$py_b" "$bot_py" --cleanup-slot-ports "$slot" >/dev/null 2>&1 || true
+    KESTREL_HOME="$KA" KA_DIR="$KA" timeout 15 "$py_b" "$bot_py" --cleanup-slot-ports "$slot" 9>&- >/dev/null 2>&1 || true
   fi
 }
 
@@ -1708,7 +1764,7 @@ while true; do
   _ACCT_ARR=()
   _CFG_ARR=()
   if [ -f "$KA/profiles.json" ]; then
-    mapfile -t _CFG_ARR < <(python3 -c 'import json,pathlib,sys; ac=(json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}).get("accounts"); [print(str(k).strip()) for k,v in (ac.items() if isinstance(ac,dict) else ()) if isinstance(v,dict)]' "$KA/profiles.json" 2>/dev/null || true)
+    mapfile -t _CFG_ARR < <(python3 -c 'import json,pathlib,sys; ac=(json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8")) or {}).get("accounts"); [print(str(k).strip()) for k,v in (ac.items() if isinstance(ac,dict) else ()) if isinstance(v,dict)]' "$KA/profiles.json" 9>&- 2>/dev/null || true)
   fi
   for _ca in "${_CFG_ARR[@]}"; do
     if is_valid_acct_name "$_ca" && [ -z "${_SEEN_ACCTS[$_ca]:-}" ]; then
@@ -1796,7 +1852,7 @@ while true; do
         _id_exempt=1
       fi
       _id_now=$(date +%s)
-      _id_res=$("${MCP_PY:-python3}" "${KA_BIN_DIR:-$KA/bin}/kestrel_common.py" idle-eval "$KA" "$M" "${_PASS_BOUND[$_m]}" "$_id_now" "$IDLE_WARN_SEC" "$IDLE_GRACE_SEC" "${_PASS_ACT[$_m]:-0}" "$_id_exempt" "${_PASS_RNOW[$_m]:-0}" 2>/dev/null || true)
+      _id_res=$("${MCP_PY:-python3}" "${KA_BIN_DIR:-$KA/bin}/kestrel_common.py" idle-eval "$KA" "$M" "${_PASS_BOUND[$_m]}" "$_id_now" "$IDLE_WARN_SEC" "$IDLE_GRACE_SEC" "${_PASS_ACT[$_m]:-0}" "$_id_exempt" "${_PASS_RNOW[$_m]:-0}" 9>&- 2>/dev/null || true)
       [ -n "$_id_res" ] || continue
       read -r _id_act _id_st _id_sec _id_due _id_msg <<< "$_id_res"
       case "$_id_act" in

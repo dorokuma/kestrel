@@ -13,6 +13,8 @@ terminal JSON-RPC frames.
     python3 bin/colab_mcp.py tools
     python3 bin/colab_mcp.py call list_runtime_specs
     python3 bin/colab_mcp.py call get_runtime '{"name": "runtimes/abc"}'
+    python3 bin/colab_mcp.py call execute_code --args-file /path/to/args.json
+    python3 bin/colab_mcp.py call execute_code --args-stdin
 
 Set COLAB_QUOTA_PROJECT to the GCP project with colaboratory.googleapis.com enabled.
 
@@ -23,12 +25,15 @@ kernel, so treat 300 s as the practical execute_code ceiling rather than 600 s.
 from __future__ import annotations
 
 import email.utils
+import errno
 import fcntl
 import itertools
 import json
 import os
 import re
+import stat
 import sys
+import tempfile
 import time
 import uuid
 
@@ -154,13 +159,34 @@ def _shared_backoff_path(explicit: str | None = None) -> str | None:
     return p or None
 
 
+def _backoff_lock_path(data_path: str) -> str:
+    return f"{data_path}.lock"
+
+
+def _open_regular_nofollow(path: str, flags: int, mode: int = 0o600, *, chmod_0600: bool = False) -> int:
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags | nofollow, mode)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError(errno.ELOOP, f"refusing non-regular file: {path}")
+        if chmod_0600:
+            os.fchmod(fd, 0o600)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    return fd
+
+
 def _open_backoff_lock(path: str) -> int:
     parent = os.path.dirname(path)
     if parent:
         os.makedirs(parent, exist_ok=True)
-    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    fd = _open_regular_nofollow(path, os.O_RDWR | os.O_CREAT, 0o600, chmod_0600=True)
     try:
-        os.fchmod(fd, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX)
     except BaseException:
         try:
@@ -171,16 +197,57 @@ def _open_backoff_lock(path: str) -> int:
     return fd
 
 
+def _read_backoff_json_locked(data_path: str) -> dict:
+    try:
+        fd = _open_regular_nofollow(data_path, os.O_RDONLY, 0o600)
+    except FileNotFoundError:
+        return {}
+    try:
+        raw = os.read(fd, 8192).decode("utf-8", errors="replace")
+    finally:
+        os.close(fd)
+    data = json.loads(raw) if raw.strip() else {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write_backoff_json_atomic(data_path: str, payload: dict) -> None:
+    parent = os.path.dirname(data_path) or "."
+    os.makedirs(parent, exist_ok=True)
+    if os.path.islink(data_path):
+        raise OSError(errno.ELOOP, f"refusing symlink backoff data file: {data_path}")
+    if os.path.exists(data_path) and not os.path.isfile(data_path):
+        raise OSError(errno.EISDIR, f"refusing non-regular backoff data file: {data_path}")
+    raw = json.dumps(payload).encode("utf-8")
+    fd, tmp_path = tempfile.mkstemp(prefix=f".{os.path.basename(data_path)}.", suffix=".tmp", dir=parent)
+    try:
+        os.fchmod(fd, 0o600)
+        wf = os.fdopen(fd, "wb")
+        fd = -1
+        with wf:
+            wf.write(raw)
+            wf.flush()
+            os.fsync(wf.fileno())
+        os.replace(tmp_path, data_path)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 def _read_shared_backoff(path: str) -> tuple[float, int]:
     try:
-        fd = _open_backoff_lock(path)
+        fd = _open_backoff_lock(_backoff_lock_path(path))
     except OSError:
         return 0.0, 0
     try:
-        raw = os.read(fd, 8192).decode("utf-8", errors="replace")
-        data = json.loads(raw) if raw.strip() else {}
-        if not isinstance(data, dict):
-            data = {}
+        data = _read_backoff_json_locked(path)
         until = float(data.get("until") or 0.0)
         hits = int(data.get("hits") or 0)
         now = time.time()
@@ -188,9 +255,7 @@ def _read_shared_backoff(path: str) -> tuple[float, int]:
         if until > now + max(max_s, budget_s):
             # Wall-clock skew or absurd stale value: never lock accounts out
             # forever -- treat as expired and reset under the held lock.
-            os.ftruncate(fd, 0)
-            os.lseek(fd, 0, 0)
-            os.write(fd, json.dumps({"until": 0, "hits": 0}).encode("utf-8"))
+            _write_backoff_json_atomic(path, {"until": 0, "hits": 0})
             return 0.0, 0
         return until, hits
     except (OSError, ValueError):
@@ -205,20 +270,15 @@ def _read_shared_backoff(path: str) -> tuple[float, int]:
 def _record_shared_backoff(path: str, wait_s: float) -> None:
     new_until = time.time() + max(0.0, wait_s)
     try:
-        fd = _open_backoff_lock(path)
+        fd = _open_backoff_lock(_backoff_lock_path(path))
     except OSError:
         return
     try:
-        raw = os.read(fd, 8192).decode("utf-8", errors="replace")
-        data = json.loads(raw) if raw.strip() else {}
-        if not isinstance(data, dict):
-            data = {}
+        data = _read_backoff_json_locked(path)
         old_until = float(data.get("until") or 0.0)
         hits = int(data.get("hits") or 0) + 1
         payload = {"until": max(old_until, new_until), "hits": hits}
-        os.ftruncate(fd, 0)
-        os.lseek(fd, 0, 0)
-        os.write(fd, json.dumps(payload).encode("utf-8"))
+        _write_backoff_json_atomic(path, payload)
     except (OSError, ValueError):
         pass
     finally:
@@ -233,19 +293,14 @@ def _clear_shared_backoff(path: str) -> None:
     # a fresh (future) backoff window. Clear only when the window is expired,
     # all under the shared lock.
     try:
-        fd = _open_backoff_lock(path)
+        fd = _open_backoff_lock(_backoff_lock_path(path))
     except OSError:
         return
     try:
-        raw = os.read(fd, 8192).decode("utf-8", errors="replace")
-        data = json.loads(raw) if raw.strip() else {}
-        if not isinstance(data, dict):
-            data = {}
+        data = _read_backoff_json_locked(path)
         until = float(data.get("until") or 0.0)
         if until <= time.time():
-            os.ftruncate(fd, 0)
-            os.lseek(fd, 0, 0)
-            os.write(fd, json.dumps({"until": 0, "hits": 0}).encode("utf-8"))
+            _write_backoff_json_atomic(path, {"until": 0, "hits": 0})
     except (OSError, ValueError):
         pass
     finally:
@@ -521,6 +576,106 @@ class ColabMCP:
         raise AssertionError("unreachable")
 
 
+_MAX_ARGS_FILE_BYTES = 16 * 1024 * 1024
+
+
+def _read_args_file_bounded(path: str, max_bytes: int | None = None) -> str:
+    limit = _MAX_ARGS_FILE_BYTES if max_bytes is None else max_bytes
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ValueError(f"failed to read --args-file: {exc.strerror or type(exc).__name__}") from exc
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("--args-file must be a regular file")
+        if st.st_size > limit:
+            raise ValueError(f"--args-file exceeds maximum size ({limit} bytes)")
+        while True:
+            chunk = os.read(fd, min(65536, limit - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limit:
+                raise ValueError(f"--args-file exceeds maximum size ({limit} bytes)")
+            chunks.append(chunk)
+    except OSError as exc:
+        raise ValueError(f"failed to read --args-file: {exc.strerror or type(exc).__name__}") from exc
+    finally:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    try:
+        return b"".join(chunks).decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise ValueError(f"failed to decode --args-file as UTF-8: {exc.reason}") from exc
+
+
+def _parse_json_object(raw_json: str, source: str, *, allow_empty: bool = True) -> dict:
+    if allow_empty and not raw_json.strip():
+        return {}
+    try:
+        parsed = json.loads(raw_json)
+    except ValueError as exc:
+        raise ValueError(f"invalid JSON arguments{source} ({exc.msg})") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError("arguments must be a JSON object")
+    return parsed
+
+
+def _parse_call_cli_args(raw_args: list[str]) -> tuple[str, dict]:
+    tool_name = ""
+    args_file: str | None = None
+    args_stdin = False
+    pos_json: str | None = None
+    idx = 0
+    while idx < len(raw_args):
+        tok = raw_args[idx]
+        if tok == "--args-file":
+            if idx + 1 >= len(raw_args):
+                raise ValueError("missing path for --args-file")
+            if args_file is not None:
+                raise ValueError("duplicate --args-file option")
+            args_file = raw_args[idx + 1]
+            idx += 2
+        elif tok.startswith("--args-file="):
+            if args_file is not None:
+                raise ValueError("duplicate --args-file option")
+            args_file = tok.split("=", 1)[1]
+            if not args_file:
+                raise ValueError("missing path for --args-file")
+            idx += 1
+        elif tok == "--args-stdin":
+            args_stdin = True
+            idx += 1
+        elif not tool_name:
+            tool_name = tok
+            idx += 1
+        elif pos_json is None:
+            pos_json = tok
+            idx += 1
+        else:
+            raise ValueError(f"unexpected extra argument at position {idx + 1} for call")
+    if not tool_name:
+        raise ValueError("missing tool name for call")
+    modes = sum((args_file is not None, args_stdin, pos_json is not None))
+    if modes > 1:
+        raise ValueError("specify at most one of positional JSON, --args-file, or --args-stdin")
+    if args_file is not None:
+        raw_json = _read_args_file_bounded(args_file)
+        return tool_name, _parse_json_object(raw_json, " in --args-file", allow_empty=True)
+    if args_stdin:
+        raw_json = sys.stdin.read()
+        return tool_name, _parse_json_object(raw_json, " on stdin", allow_empty=True)
+    if pos_json is not None:
+        return tool_name, _parse_json_object(pos_json, "", allow_empty=False)
+    return tool_name, {}
+
+
 def main() -> int:
     if any(a in ("-h", "--help") for a in sys.argv[1:]):
         print(__doc__.strip())
@@ -531,15 +686,21 @@ def main() -> int:
     from colab_token import ColabTokenError
 
     try:
+        call_tool = ""
+        call_args: dict = {}
+        if sys.argv[1] == "call":
+            call_tool, call_args = _parse_call_cli_args(sys.argv[2:])
         with ColabMCP() as mcp:
             if sys.argv[1] == "tools":
                 for t in mcp.tools():
                     first_ln = ((t.get("description") or "").splitlines()[:1] or [""])[0]
                     print(f"{t['name']:20s} {first_ln}")
                 return 0
-            args = json.loads(sys.argv[3]) if len(sys.argv) > 3 else {}
-            print(json.dumps(mcp.call(sys.argv[2], args), indent=2, ensure_ascii=False))
+            print(json.dumps(mcp.call(call_tool, call_args), indent=2, ensure_ascii=False))
             return 0
+    except ValueError as exc:
+        print(f"ERROR: {sanitize_error_text(exc)}", file=sys.stderr)
+        return 2
     except (ColabTokenError, ToolError) as exc:
         print(f"ERROR: {sanitize_error_text(exc)}", file=sys.stderr)
         return 1
