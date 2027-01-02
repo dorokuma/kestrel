@@ -164,10 +164,18 @@ def _resolve_default_account(profiles_path: str | None = None) -> str:
     return "default"
 
 
+def _explicit_ka_dir() -> str:
+    if KA_DIR != _DEFAULT_KA_DIR:
+        raw = str(KA_DIR or "").strip()
+    else:
+        raw = (os.environ.get("KESTREL_HOME") or os.environ.get("KA_DIR") or "").strip()
+    return os.path.abspath(os.path.expanduser(raw)) if raw else ""
+
+
 def _resolve_account_token_path(base_dir: str, acct: str, entry: dict) -> str:
     raw_tf = str(entry.get("token_file") or "").strip()
     if not raw_tf:
-        return os.path.expanduser(os.path.join(base_dir, "accounts", acct, ".config", "colab-cli", "token.json"))
+        return os.path.abspath(os.path.expanduser(os.path.join(base_dir, "accounts", acct, ".config", "colab-cli", "token.json")))
     exp = os.path.expanduser(raw_tf)
     return exp if os.path.isabs(exp) else os.path.abspath(os.path.join(base_dir, exp))
 
@@ -182,7 +190,7 @@ def resolve_account_credentials(account: str, profiles_path: str | None = None) 
     entry = accts.get(acct) if isinstance(accts, dict) else None
     if not isinstance(entry, dict):
         raise RuntimeError(f"unknown account in profiles.json: {acct!r}")
-    base_dir = os.path.dirname(os.path.abspath(p)) if p else _effective_ka_dir()
+    base_dir = _explicit_ka_dir() or (os.path.dirname(os.path.abspath(p)) if p else _effective_ka_dir())
     token_file = _resolve_account_token_path(base_dir, acct, entry)
     quota_project = str(entry.get("quota_project") or "").strip()
     if not token_file or not quota_project:
@@ -367,26 +375,30 @@ def _resolve_account_proxy(
     token_file: str = "",
     profiles_path: str | None = None,
 ) -> str:
-    ka_dir = _effective_ka_dir()
+    ka_dir = _explicit_ka_dir() or None
     cfg_p = _effective_profiles_path(profiles_path)
     if cfg_p and os.path.exists(cfg_p):
-        return kestrel_common.resolve_account_proxy(
+        matched, resolved = kestrel_common._resolve_account_proxy_with_match(
             ka_dir=ka_dir,
             account=account or None,
             token_file=token_file or None,
             profiles_path=cfg_p,
         )
+        if matched:
+            return resolved
     inf_ka, inf_cfg, _ = kestrel_common._locate_profiles_for_proxy(None, token_file or None, None)
-    if inf_cfg and os.path.exists(inf_cfg):
-        return kestrel_common.resolve_account_proxy(
+    if inf_cfg and os.path.exists(inf_cfg) and os.path.abspath(inf_cfg) != os.path.abspath(cfg_p or ""):
+        matched, resolved = kestrel_common._resolve_account_proxy_with_match(
             ka_dir=inf_ka or None,
             account=account or None,
             token_file=token_file or None,
             profiles_path=inf_cfg,
         )
+        if matched:
+            return resolved
     return kestrel_common.resolve_effective_account_proxy(
         None,
-        ka_dir=ka_dir,
+        ka_dir=ka_dir or _effective_ka_dir(),
         account=account or None,
         token_file=token_file or None,
         profiles_path=None,

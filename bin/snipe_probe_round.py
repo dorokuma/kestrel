@@ -136,7 +136,8 @@ def _default_colab_bin(ka_dir: str) -> str:
 def _open_mcp_and_proxy(ka_dir: str, acct: str, token_override: str):
     from colab_mcp import ColabMCP
 
-    profiles_path = os.environ.get("KA_PROFILES_FILE", "").strip() or os.path.join(ka_dir, "profiles.json")
+    env_pf = os.environ.get("KA_PROFILES_FILE", "").strip()
+    profiles_path = os.path.expanduser(env_pf) if env_pf else os.path.join(ka_dir, "profiles.json")
     token_file, quota_project, acct_proxy = _resolve_account_bundle(ka_dir, acct, profiles_path, token_override)
     if not token_file or not quota_project:
         print(f"unknown account: {acct}", file=sys.stderr)

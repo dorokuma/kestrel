@@ -27,10 +27,12 @@ from __future__ import annotations
 import email.utils
 import errno
 import fcntl
+import http.client
 import itertools
 import json
 import os
 import re
+import ssl
 import stat
 import sys
 import tempfile
@@ -77,6 +79,35 @@ _PROXY_ERR_RE = re.compile(
     r"(?i)proxy transport error:|unable to connect to proxy|cannot connect to proxy|"
     r"tunnel connection failed|\bproxyerror\b"
 )
+
+def _exception_chain_has(exc: BaseException, target_types: tuple[type[BaseException], ...]) -> bool:
+    seen: set[int] = set()
+    stack: list[object] = [exc]
+    while stack:
+        cur = stack.pop()
+        obj_id = id(cur)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        if isinstance(cur, target_types):
+            return True
+        if isinstance(cur, BaseException):
+            for attr in ("__cause__", "__context__", "reason"):
+                nxt = getattr(cur, attr, None)
+                if nxt is not None:
+                    stack.append(nxt)
+            for arg in getattr(cur, "args", ()):
+                if isinstance(arg, BaseException):
+                    stack.append(arg)
+    return False
+
+
+def _is_ssl_cert_verification_error(exc: BaseException) -> bool:
+    if _exception_chain_has(exc, (ssl.SSLCertVerificationError,)):
+        return True
+    upper = str(exc).upper()
+    return "CERTIFICATE_VERIFY_FAILED" in upper or "SSLCERTVERIFICATIONERROR" in upper
+
 
 def sanitize_error_text(text: object) -> str:
     """Mask credential-shaped secrets before error text reaches stderr or logs.
@@ -480,7 +511,7 @@ class ColabMCP:
             ) from exc
         self.session = requests.Session()
         self.session.trust_env = False
-        ca_bundle = (os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE") or "").strip()
+        ca_bundle = os.environ.get("REQUESTS_CA_BUNDLE", "").strip() or os.environ.get("CURL_CA_BUNDLE", "").strip()
         if ca_bundle:
             self.session.verify = ca_bundle
         self.session.proxies = {"http": self.proxy, "https": self.proxy} if self.proxy else {}
@@ -569,11 +600,31 @@ class ColabMCP:
                     tool_name=tool_name,
                     reattach=True,
                 ) from exc
+            except requests.exceptions.SSLError as exc:
+                is_cert_err = _is_ssl_cert_verification_error(exc)
+                raise ToolError(
+                    sanitize_error_text(f"{type(exc).__name__}: {exc}"),
+                    tool_name=tool_name,
+                    reattach=not is_cert_err,
+                    rate_limited=False,
+                ) from exc
             except (
                 requests.exceptions.ReadTimeout,
                 requests.exceptions.ConnectionError,
                 requests.exceptions.ChunkedEncodingError,
             ) as exc:
+                if (
+                    self.proxy
+                    and isinstance(exc, requests.exceptions.ConnectionError)
+                    and not isinstance(exc, requests.exceptions.ChunkedEncodingError)
+                    and _exception_chain_has(exc, (http.client.RemoteDisconnected,))
+                ):
+                    raise ToolError(
+                        f"proxy transport error: {sanitize_error_text(exc)}",
+                        tool_name=tool_name,
+                        reattach=False,
+                        rate_limited=False,
+                    ) from exc
                 raise ToolError(
                     sanitize_error_text(f"{type(exc).__name__}: {exc}"),
                     tool_name=tool_name,

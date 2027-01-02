@@ -423,7 +423,8 @@ def _resolve_cli_account_proxy(
     if proxy is not None:
         return _validate_proxy_strict(proxy)
     acct_clean = str(acct or "").strip()
-    profiles_path = src_env.get("KA_PROFILES_FILE", "").strip() or str(ka_path / "profiles.json")
+    env_pf = src_env.get("KA_PROFILES_FILE", "").strip()
+    profiles_path = os.path.expanduser(env_pf) if env_pf else str(ka_path / "profiles.json")
     if os.path.exists(profiles_path):
         accts = _load_accounts_strict(profiles_path)
         if acct_clean in accts:

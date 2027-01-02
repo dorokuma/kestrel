@@ -52,7 +52,7 @@ def _sanitize_transport_error(exc: object) -> str:
 
 def _configure_requests_session(sess: object, eff_proxy: str) -> None:
     sess.trust_env = False  # type: ignore[attr-defined]
-    ca_bundle = (os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE") or "").strip()
+    ca_bundle = os.environ.get("REQUESTS_CA_BUNDLE", "").strip() or os.environ.get("CURL_CA_BUNDLE", "").strip()
     if ca_bundle:
         sess.verify = ca_bundle  # type: ignore[attr-defined]
     sess.proxies = {"http": eff_proxy, "https": eff_proxy} if eff_proxy else {}  # type: ignore[attr-defined]

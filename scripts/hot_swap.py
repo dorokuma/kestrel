@@ -762,7 +762,8 @@ def _resolve_plan_account_proxy(plan: SwapPlan, token_file: str = "") -> str:
             tf = os.path.abspath(exp_tf) if os.path.isabs(exp_tf) else os.path.abspath(os.path.join(plan.ka_dir, exp_tf))
         else:
             tf = os.path.abspath(os.path.join(plan.ka_dir, "accounts", plan.account, ".config", "colab-cli", "token.json"))
-    cfg_p = os.environ.get("KA_PROFILES_FILE", "").strip() or os.path.join(plan.ka_dir, "profiles.json")
+    env_pf = os.environ.get("KA_PROFILES_FILE", "").strip()
+    cfg_p = os.path.expanduser(env_pf) if env_pf else os.path.join(plan.ka_dir, "profiles.json")
     if os.path.exists(cfg_p):
         return kestrel_common.resolve_account_proxy(
             ka_dir=plan.ka_dir,

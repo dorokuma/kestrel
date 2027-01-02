@@ -267,7 +267,7 @@ def _locate_profiles_for_proxy(
     env_ka = os.path.abspath(os.path.expanduser(raw_env_ka)) if raw_env_ka else ""
     if profiles_path is not None and str(profiles_path).strip():
         cfg_p = os.path.abspath(os.path.expanduser(str(profiles_path).strip()))
-        eff_ka = explicit_ka or os.path.dirname(cfg_p)
+        eff_ka = explicit_ka or env_ka or os.path.dirname(cfg_p)
         return eff_ka, cfg_p, ""
     env_pf = os.environ.get("KA_PROFILES_FILE", "").strip()
     if env_pf:
@@ -305,6 +305,80 @@ def _load_accounts_map_strict(cfg_path: str) -> dict[str, object]:
     return accts
 
 
+def _extract_account_from_token_path(token_file: str) -> str:
+    tf_abs = os.path.abspath(os.path.expanduser(token_file.strip()))
+    parts = pathlib.Path(tf_abs).parts
+    for idx in range(len(parts) - 2, 0, -1):
+        if parts[idx] == "accounts" and idx + 1 < len(parts) - 1:
+            return parts[idx + 1]
+    return ""
+
+
+def _pick_unambiguous_matched_proxy(tf_abs: str, matched: list[tuple[str, str]]) -> str:
+    unique_proxies = {px for _, px in matched}
+    if len(unique_proxies) > 1:
+        names = ", ".join(aid for aid, _ in matched)
+        raise ValueError(
+            f"ambiguous token_file {tf_abs} shared by accounts ({names}) with conflicting proxy settings"
+        )
+    return matched[0][1]
+
+
+def _resolve_account_proxy_with_match(
+    ka_dir: str | None = None,
+    account: str | None = None,
+    token_file: str | None = None,
+    profiles_path: str | None = None,
+) -> tuple[bool, str]:
+    acct_clean = str(account or "").strip()
+    if acct_clean and (".." in acct_clean or not _ACCT_PROXY_ID_RE.match(acct_clean)):
+        raise ValueError(f"invalid account id: {acct_clean!r}")
+    eff_ka, cfg_p, inferred_acct = _locate_profiles_for_proxy(ka_dir, token_file, profiles_path)
+    if not cfg_p or not os.path.exists(cfg_p):
+        return False, ""
+    accts = _load_accounts_map_strict(cfg_p)
+    if acct_clean and acct_clean in accts:
+        entry = accts[acct_clean]
+        if not isinstance(entry, dict):
+            raise ValueError(f"invalid account entry for {acct_clean!r} in {cfg_p}")
+        return True, validate_account_proxy(entry.get("proxy"))
+    if token_file is not None and str(token_file).strip():
+        tf_str = str(token_file).strip()
+        tf_abs = os.path.abspath(os.path.expanduser(tf_str))
+        tf_real = os.path.realpath(tf_abs)
+        path_acct = _extract_account_from_token_path(tf_str)
+        base_ka = eff_ka or os.path.dirname(cfg_p)
+        cfg_dir = os.path.dirname(cfg_p)
+        alt_base_ka = cfg_dir if (cfg_dir and os.path.abspath(cfg_dir) != os.path.abspath(base_ka)) else ""
+        primary_matched: list[tuple[str, str]] = []
+        alt_matched: list[tuple[str, str]] = []
+        for aid_raw, entry in accts.items():
+            aid = str(aid_raw or "").strip()
+            if not aid:
+                continue
+            if not isinstance(entry, dict):
+                if aid == inferred_acct or aid == path_acct or not aid.startswith("_"):
+                    raise ValueError(f"invalid account entry for {aid!r} in {cfg_p}")
+                continue
+            cand_abs = _normalize_acct_token_candidate(base_ka, aid, entry.get("token_file"))
+            if cand_abs == tf_abs or os.path.realpath(cand_abs) == tf_real:
+                primary_matched.append((aid, validate_account_proxy(entry.get("proxy"))))
+            elif alt_base_ka:
+                cand_alt = _normalize_acct_token_candidate(alt_base_ka, aid, entry.get("token_file"))
+                if cand_alt == tf_abs or os.path.realpath(cand_alt) == tf_real:
+                    alt_matched.append((aid, validate_account_proxy(entry.get("proxy"))))
+        if primary_matched:
+            return True, _pick_unambiguous_matched_proxy(tf_abs, primary_matched)
+        if alt_matched:
+            return True, _pick_unambiguous_matched_proxy(tf_abs, alt_matched)
+        if inferred_acct and inferred_acct in accts:
+            entry = accts[inferred_acct]
+            if not isinstance(entry, dict):
+                raise ValueError(f"invalid account entry for {inferred_acct!r} in {cfg_p}")
+            return True, validate_account_proxy(entry.get("proxy"))
+    return False, ""
+
+
 def resolve_account_proxy(
     ka_dir: str | None = None,
     account: str | None = None,
@@ -316,48 +390,13 @@ def resolve_account_proxy(
     Raises ValueError if `profiles.json` exists and is unreadable/corrupted or if
     the matched account's `proxy` field is invalid. Returns '' when unconfigured.
     """
-    acct_clean = str(account or "").strip()
-    if acct_clean and (".." in acct_clean or not _ACCT_PROXY_ID_RE.match(acct_clean)):
-        raise ValueError(f"invalid account id: {acct_clean!r}")
-    eff_ka, cfg_p, inferred_acct = _locate_profiles_for_proxy(ka_dir, token_file, profiles_path)
-    if not cfg_p or not os.path.exists(cfg_p):
-        return ""
-    accts = _load_accounts_map_strict(cfg_p)
-    if acct_clean and acct_clean in accts:
-        entry = accts[acct_clean]
-        if not isinstance(entry, dict):
-            raise ValueError(f"invalid account entry for {acct_clean!r} in {cfg_p}")
-        return validate_account_proxy(entry.get("proxy"))
-    if token_file is not None and str(token_file).strip():
-        tf_abs = os.path.abspath(os.path.expanduser(str(token_file).strip()))
-        tf_real = os.path.realpath(tf_abs)
-        base_ka = eff_ka or os.path.dirname(cfg_p)
-        matched: list[tuple[str, str]] = []
-        for aid_raw, entry in accts.items():
-            aid = str(aid_raw or "").strip()
-            if not aid:
-                continue
-            if not isinstance(entry, dict):
-                if aid == inferred_acct:
-                    raise ValueError(f"invalid account entry for {aid!r} in {cfg_p}")
-                continue
-            cand_abs = _normalize_acct_token_candidate(base_ka, aid, entry.get("token_file"))
-            if cand_abs == tf_abs or os.path.realpath(cand_abs) == tf_real:
-                matched.append((aid, validate_account_proxy(entry.get("proxy"))))
-        if matched:
-            unique_proxies = {px for _, px in matched}
-            if len(unique_proxies) > 1:
-                names = ", ".join(aid for aid, _ in matched)
-                raise ValueError(
-                    f"ambiguous token_file {tf_abs} shared by accounts ({names}) with conflicting proxy settings"
-                )
-            return matched[0][1]
-        if inferred_acct and inferred_acct in accts:
-            entry = accts[inferred_acct]
-            if not isinstance(entry, dict):
-                raise ValueError(f"invalid account entry for {inferred_acct!r} in {cfg_p}")
-            return validate_account_proxy(entry.get("proxy"))
-    return ""
+    _matched, resolved = _resolve_account_proxy_with_match(
+        ka_dir=ka_dir,
+        account=account,
+        token_file=token_file,
+        profiles_path=profiles_path,
+    )
+    return resolved
 
 
 def resolve_effective_account_proxy(
