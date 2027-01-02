@@ -10,6 +10,7 @@
       "slot_prefix": "pro-slot",
       "slot": "pro-slot-01",
       "quota_project": "your-gcp-project-id",
+      "proxy": "",
       "max_slots": 4
     }
   },

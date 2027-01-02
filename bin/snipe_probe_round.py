@@ -45,9 +45,12 @@ import os
 import re
 import sys
 
+import requests
+
 _BIN_DIR = os.path.dirname(os.path.abspath(__file__))
 if _BIN_DIR not in sys.path:
     sys.path.insert(0, _BIN_DIR)
+import kestrel_common  # noqa: E402
 
 USAGE_MARKER = "===SNIPE-PROBE-USAGE==="
 _ACCT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
@@ -60,27 +63,31 @@ def _default_ka() -> str:
     return os.path.dirname(_BIN_DIR)
 
 
-def _resolve_credentials(ka_dir: str, acct: str, profiles_path: str, token_override: str) -> tuple[str, str]:
-    """Resolve (token_file, quota_project) exactly like bin/mcp_acct.sh does.
+def _resolve_account_bundle(
+    ka_dir: str,
+    acct: str,
+    profiles_path: str,
+    token_override: str,
+) -> tuple[str, str, str]:
+    """Resolve (token_file, quota_project, proxy) fail-closed like bin/mcp_acct.sh.
 
-    Returns ("", "") for an unknown/misconfigured account so the caller can
-    emit mcp_acct.sh's `unknown account: <acct>` + exit 2.
+    Returns ("", "", "") for an unknown account so the caller can emit
+    mcp_acct.sh's `unknown account: <acct>` + exit 2, while raising ValueError
+    when profiles.json is corrupted or the account's `proxy` is invalid.
     """
     if ".." in acct or not _ACCT_RE.match(acct):
-        return "", ""
-    entry: dict[str, str] = {}
+        return "", "", ""
+    raw_entry: object = None
     if profiles_path and os.path.isfile(profiles_path):
-        try:
-            with open(profiles_path, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-            accts = raw.get("accounts") if isinstance(raw, dict) else None
-            if isinstance(accts, dict) and isinstance(accts.get(acct), dict):
-                entry.update({k: str(v) for k, v in accts[acct].items() if v is not None})
-        except Exception:
-            pass
-    if not entry:
-        return "", ""
-    raw_tf = os.path.expanduser(str(entry.get("token_file") or "").strip())
+        accts = kestrel_common._load_accounts_map_strict(profiles_path)
+        cand = accts.get(acct)
+        if cand is not None and not isinstance(cand, dict):
+            raise ValueError(f"invalid account entry for {acct!r} in {profiles_path}")
+        raw_entry = cand
+    if not isinstance(raw_entry, dict) or not raw_entry:
+        return "", "", ""
+    acct_proxy = kestrel_common.validate_account_proxy(raw_entry.get("proxy"))
+    raw_tf = os.path.expanduser(str(raw_entry.get("token_file") or "").strip())
     if token_override.strip():
         token_file = os.path.abspath(os.path.expanduser(token_override.strip()))
     elif not raw_tf:
@@ -89,9 +96,14 @@ def _resolve_credentials(ka_dir: str, acct: str, profiles_path: str, token_overr
         token_file = os.path.abspath(os.path.join(ka_dir, raw_tf))
     else:
         token_file = os.path.abspath(raw_tf)
-    quota_project = str(entry.get("quota_project") or "").strip()
+    quota_project = str(raw_entry.get("quota_project") or "").strip()
     if not token_file or not quota_project or "\n" in token_file or "\n" in quota_project:
-        return "", ""
+        return "", "", ""
+    return token_file, quota_project, acct_proxy
+
+
+def _resolve_credentials(ka_dir: str, acct: str, profiles_path: str, token_override: str) -> tuple[str, str]:
+    token_file, quota_project, _proxy = _resolve_account_bundle(ka_dir, acct, profiles_path, token_override)
     return token_file, quota_project
 
 
@@ -121,18 +133,36 @@ def _default_colab_bin(ka_dir: str) -> str:
     return "colab"
 
 
-def _open_mcp(ka_dir: str, acct: str, token_override: str):
+def _open_mcp_and_proxy(ka_dir: str, acct: str, token_override: str):
     from colab_mcp import ColabMCP
 
-    profiles_path = os.environ.get("KA_PROFILES_FILE", "").strip() or os.path.join(ka_dir, "profiles.json")
-    token_file, quota_project = _resolve_credentials(ka_dir, acct, profiles_path, token_override)
+    env_pf = os.environ.get("KA_PROFILES_FILE", "").strip()
+    profiles_path = os.path.expanduser(env_pf) if env_pf else os.path.join(ka_dir, "profiles.json")
+    token_file, quota_project, acct_proxy = _resolve_account_bundle(ka_dir, acct, profiles_path, token_override)
     if not token_file or not quota_project:
         print(f"unknown account: {acct}", file=sys.stderr)
         raise SystemExit(2)
-    return ColabMCP(token_file=token_file, quota_project=quota_project, backoff_file=_resolve_backoff_file(ka_dir, acct))
+    mcp = ColabMCP(
+        token_file=token_file,
+        quota_project=quota_project,
+        backoff_file=_resolve_backoff_file(ka_dir, acct),
+        proxy=acct_proxy,
+    )
+    return mcp, acct_proxy
 
 
-def _run_usage_in_process(ka_dir: str, acct: str, token_file: str, colab_bin: str) -> str:
+def _open_mcp(ka_dir: str, acct: str, token_override: str):
+    mcp, _proxy = _open_mcp_and_proxy(ka_dir, acct, token_override)
+    return mcp
+
+
+def _run_usage_in_process(
+    ka_dir: str,
+    acct: str,
+    token_file: str,
+    colab_bin: str,
+    proxy: str = "",
+) -> str:
     """`colab usage` stdout through colab_keyring's locked scratch-HOME runner.
 
     Failures yield "" (snipe.sh then skips the CU guard), mirroring the old
@@ -149,6 +179,7 @@ def _run_usage_in_process(ka_dir: str, acct: str, token_file: str, colab_bin: st
             token_file=token_file,
             capture_output=True,
             timeout=25,
+            proxy=proxy,
         )
         return proc.stdout or ""
     except Exception:
@@ -171,8 +202,8 @@ def cmd_probe(args: argparse.Namespace) -> int:
     usage_box: dict[str, str] = {"text": ""}
     usage_thread = None
     try:
-        mcp = _open_mcp(args.ka, args.acct, args.token_file)
-    except (ColabTokenError, ToolError) as exc:
+        mcp, acct_proxy = _open_mcp_and_proxy(args.ka, args.acct, args.token_file)
+    except (ColabTokenError, ToolError, ValueError, requests.exceptions.RequestException) as exc:
         return _emit_list_error(exc)
     try:
         # The `colab usage` CLI subprocess is independent of the MCP session:
@@ -184,13 +215,19 @@ def cmd_probe(args: argparse.Namespace) -> int:
             token_file = args.token_file.strip() or str(getattr(mcp, "token_file", "") or "")
 
             def _usage_worker() -> None:
-                usage_box["text"] = _run_usage_in_process(args.ka, args.acct, token_file, colab_bin)
+                usage_box["text"] = _run_usage_in_process(
+                    args.ka,
+                    args.acct,
+                    token_file,
+                    colab_bin,
+                    proxy=acct_proxy,
+                )
 
             usage_thread = threading.Thread(target=_usage_worker, name="snipe-usage", daemon=True)
             usage_thread.start()
         try:
             result = mcp.call("list_runtimes", {})
-        except (ColabTokenError, ToolError) as exc:
+        except (ColabTokenError, ToolError, ValueError, requests.exceptions.RequestException) as exc:
             return _emit_list_error(exc)
         print(json.dumps(result, indent=2, ensure_ascii=False))
         sys.stdout.flush()
@@ -230,13 +267,13 @@ def cmd_call(args: argparse.Namespace) -> int:
             return 1
         call_args = loaded
     try:
-        mcp = _open_mcp(args.ka, args.acct, args.token_file)
-    except (ColabTokenError, ToolError) as exc:
+        mcp, _acct_proxy = _open_mcp_and_proxy(args.ka, args.acct, args.token_file)
+    except (ColabTokenError, ToolError, ValueError, requests.exceptions.RequestException) as exc:
         return _emit_list_error(exc)
     try:
         try:
             result = mcp.call(args.tool, call_args)
-        except (ColabTokenError, ToolError) as exc:
+        except (ColabTokenError, ToolError, ValueError, requests.exceptions.RequestException) as exc:
             return _emit_list_error(exc)
         print(json.dumps(result, indent=2, ensure_ascii=False))
         return 0

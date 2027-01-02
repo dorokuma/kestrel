@@ -12,6 +12,7 @@ import errno
 import fcntl
 import hashlib
 import html
+import inspect
 import json
 import os
 import pwd
@@ -706,6 +707,11 @@ def _build_account_entry(
         ms = ms if 1 <= ms <= 16 else DEFAULT_MAX_SLOTS_PER_ACCOUNT
     except (TypeError, ValueError):
         ms = DEFAULT_MAX_SLOTS_PER_ACCOUNT
+    raw_proxy = src.get("proxy") if "proxy" in src else base.get("proxy")
+    try:
+        proxy = kestrel_common.validate_account_proxy(raw_proxy)
+    except ValueError as exc:
+        raise ValueError(f"account '{acct_id}' invalid proxy: {kestrel_common.redact_secrets_text(exc)}") from exc
     return {
         "id": acct_id,
         "tier": tier,
@@ -715,6 +721,7 @@ def _build_account_entry(
         "raw_slot": raw_slot,
         "quota_project": qp,
         "token_file": tf,
+        "proxy": proxy,
         "max_slots": ms,
     }
 
@@ -1173,7 +1180,7 @@ def bind_profile_account(profile: dict, acct_cfg: dict, profiles_path: str | Non
         sl = str(item.get("slot") or "default-slot-01").strip() or "default-slot-01"
         item.update({
             "account": "", "tier": "未配置账号", "slot_prefix": "default-slot", "slot": sl,
-            "quota_project": "", "token_file": "",
+            "quota_project": "", "token_file": "", "proxy": "",
             "sniper_service": str(item.get("sniper_service") or ""),
             "log_file": str(item.get("log_file") or f"{KA_DIR}/logs/sniper_{sl}.log"),
             "spec_id": spec_id, "spec_short": str(spec_cfg.get("short_label") or "L4"),
@@ -1194,7 +1201,7 @@ def bind_profile_account(profile: dict, acct_cfg: dict, profiles_path: str | Non
         cur_log = f"{KA_DIR}/logs/sniper_{b['slot']}.log"
     item.update({
         "account": aid, "tier": b["tier"], "slot_prefix": b["slot_prefix"], "slot": b["slot"],
-        "quota_project": b["quota_project"], "token_file": b["token_file"],
+        "quota_project": b["quota_project"], "token_file": b["token_file"], "proxy": b.get("proxy", ""),
         "sniper_service": cur_svc, "log_file": cur_log,
         "spec_id": spec_id, "spec_short": str(spec_cfg.get("short_label") or "L4"),
         "spec_label": str(spec_cfg.get("label") or "L4"), "variant": str(spec_cfg.get("variant") or "VARIANT_GPU"),
@@ -3065,11 +3072,13 @@ def get_cu_usage(acct: str, token: str = "", chat_id: str = "") -> dict[str, str
 
 
 def _get_cu_usage_uncached(acct: str, token: str = "", chat_id: str = "") -> dict[str, str | bool]:
-    acfg_cu = _safe_load_accounts().get(acct) or {}
+    all_accts_cu = _safe_load_accounts()
+    acfg_cu = all_accts_cu.get(acct) or {}
     tf_cu = _normalize_account_token_file(acct, acfg_cu.get("token_file"))
+    px_cu = acfg_cu.get("proxy") if (acct in all_accts_cu and "proxy" in acfg_cu) else None
     kr = _load_colab_keyring()
     try:
-        env, sync_ctx = kr.prepare_colab_cli_env(KA_DIR, acct, token_file=tf_cu)
+        env, sync_ctx = kr.prepare_colab_cli_env(KA_DIR, acct, token_file=tf_cu, proxy=px_cu)
     except ValueError as exc:
         return {"ok": False, "error": sanitize(str(exc), token, chat_id, 200, plain_text=True)}
     try:
@@ -3405,6 +3414,7 @@ def _load_colab_mcp(
     timeout: float = 45.0,
     token_file: str | None = None,
     quota_project: str | None = None,
+    proxy: str | None = None,
 ):
     """Import ColabMCP from the keepalive bin dir; credentials passed directly in memory."""
     repo_bin = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "bin"))
@@ -3412,7 +3422,34 @@ def _load_colab_mcp(
         if os.path.isdir(bdir) and bdir not in sys.path:
             sys.path.insert(0, bdir)
     from colab_mcp import ColabMCP  # type: ignore
-    return ColabMCP(timeout=timeout, token_file=token_file, quota_project=quota_project)
+    return ColabMCP(timeout=timeout, token_file=token_file, quota_project=quota_project, proxy=proxy)
+
+
+def _invoke_colab_mcp_loader(
+    *,
+    timeout: float,
+    token_file: str,
+    quota_project: str,
+    proxy: str,
+):
+    supports_proxy = True
+    side_eff = getattr(_load_colab_mcp, "side_effect", None)
+    sig_target = side_eff if callable(side_eff) else _load_colab_mcp
+    try:
+        sig = inspect.signature(sig_target)
+        supports_proxy = "proxy" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        supports_proxy = True
+    if supports_proxy or proxy:
+        return _load_colab_mcp(
+            timeout=timeout,
+            token_file=token_file,
+            quota_project=quota_project,
+            proxy=proxy,
+        )
+    return _load_colab_mcp(timeout=timeout, token_file=token_file, quota_project=quota_project)
 
 
 def _is_ephemeral_hook_session_name(session_name: str) -> bool:
@@ -3525,6 +3562,20 @@ def _resolve_hw_probe_port(slot: str, profile: dict) -> int:
     return 0 if _profile_uses_no_tunnel(profile) else 18090
 
 
+def _resolve_hw_stats_proxy(profile: dict, acct: str, token_path: str) -> str:
+    if "proxy" in profile and profile.get("proxy") is not None:
+        explicit_px = kestrel_common.validate_account_proxy(profile.get("proxy"))
+        if explicit_px:
+            return explicit_px
+    cfg_p = _resolve_ka_file(None, PROFILES_FILE, "profiles.json")
+    return kestrel_common.resolve_account_proxy(
+        ka_dir=KA_DIR,
+        account=acct or None,
+        token_file=token_path,
+        profiles_path=cfg_p if os.path.exists(cfg_p) else None,
+    )
+
+
 def fetch_hw_stats(profile: dict, token: str = "", chat_id: str = "") -> dict:
     """Read-only hardware stats for the profile's slot; reuses the bound runtime session.
 
@@ -3547,7 +3598,13 @@ def fetch_hw_stats(profile: dict, token: str = "", chat_id: str = "") -> dict:
     quota_project = str(profile.get("quota_project") or acct_cfg.get("quota_project") or "").strip()
 
     try:
-        mcp = _load_colab_mcp(timeout=25.0, token_file=token_path, quota_project=quota_project)
+        eff_proxy = _resolve_hw_stats_proxy(profile, acct, token_path)
+        mcp = _invoke_colab_mcp_loader(
+            timeout=25.0,
+            token_file=token_path,
+            quota_project=quota_project,
+            proxy=eff_proxy,
+        )
     except (Exception, SystemExit) as exc:
         return {"ok": False, "error": sanitize(f"MCP init failed: {exc}", token, chat_id, 200, plain_text=True)}
     try:
@@ -4106,6 +4163,7 @@ def _build_discovered_slot_record(
         "last_error": str(td.get("last_error", "")),
         "token_file": acfg["token_file"],
         "quota_project": acfg["quota_project"],
+        "proxy": str(acfg.get("proxy") or ""),
     }
 
 
@@ -4171,6 +4229,8 @@ def _fetch_all_hw_stats_uncached(profile: dict, token: str = "", chat_id: str = 
             "local_port": s_port, "token_file": sinfo["token_file"],
             "quota_project": sinfo["quota_project"],
         }
+        if str(sinfo.get("proxy") or "").strip():
+            p_stub["proxy"] = sinfo["proxy"]
         st = fetch_hw_stats(p_stub, token=token, chat_id=chat_id)
         return {
             "slot": sinfo["slot"], "account": sinfo["account"], "tier": sinfo["tier"],
@@ -7512,8 +7572,30 @@ def dispatch_slot_hot_swap(
     ]
     if force:
         cmd.append("--force")
+    cfg_p = _resolve_ka_file(None, PROFILES_FILE, "profiles.json")
+    try:
+        swap_proxy = kestrel_common.resolve_account_proxy(
+            ka_dir=KA_DIR,
+            account=str(sinfo.get("account") or "").strip() or None,
+            token_file=str(sinfo.get("token_file") or "").strip() or None,
+            profiles_path=cfg_p if os.path.exists(cfg_p) else None,
+        )
+    except ValueError as exc:
+        err_clean = sanitize(str(exc), token, chat_id, 200, plain_text=True)
+        return {
+            "ok": False,
+            "msg": f"❌ 账号代理配置异常，已中止切换：<code>{esc(err_clean)}</code>",
+            "toast": "❌ 账号代理配置异常",
+        }
+    swap_env = dict(os.environ)
+    swap_env["KESTREL_HOME"] = str(KA_DIR)
+    if swap_proxy:
+        swap_env["KESTREL_ACCOUNT_PROXY"] = swap_proxy
+    else:
+        swap_env.pop("KESTREL_ACCOUNT_PROXY", None)
     proc = subprocess.Popen(
         cmd,
+        env=swap_env,
         start_new_session=True,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,

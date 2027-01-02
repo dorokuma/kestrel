@@ -27,10 +27,12 @@ from __future__ import annotations
 import email.utils
 import errno
 import fcntl
+import http.client
 import itertools
 import json
 import os
 import re
+import ssl
 import stat
 import sys
 import tempfile
@@ -73,6 +75,39 @@ _DEADLINE_RE = re.compile(r"\bDEADLINE_EXCEEDED\b")
 _TRANSIENT_UNAVAILABLE_RE = re.compile(
     r"(?<!GPU_)(?<!TPU_)\bUNAVAILABLE\b|(?i:\b(?:currently|service|temporarily)\s+unavailable\b)"
 )
+_PROXY_ERR_RE = re.compile(
+    r"(?i)proxy transport error:|unable to connect to proxy|cannot connect to proxy|"
+    r"tunnel connection failed|\bproxyerror\b"
+)
+
+def _exception_chain_has(exc: BaseException, target_types: tuple[type[BaseException], ...]) -> bool:
+    seen: set[int] = set()
+    stack: list[object] = [exc]
+    while stack:
+        cur = stack.pop()
+        obj_id = id(cur)
+        if obj_id in seen:
+            continue
+        seen.add(obj_id)
+        if isinstance(cur, target_types):
+            return True
+        if isinstance(cur, BaseException):
+            for attr in ("__cause__", "__context__", "reason"):
+                nxt = getattr(cur, attr, None)
+                if nxt is not None:
+                    stack.append(nxt)
+            for arg in getattr(cur, "args", ()):
+                if isinstance(arg, BaseException):
+                    stack.append(arg)
+    return False
+
+
+def _is_ssl_cert_verification_error(exc: BaseException) -> bool:
+    if _exception_chain_has(exc, (ssl.SSLCertVerificationError,)):
+        return True
+    upper = str(exc).upper()
+    return "CERTIFICATE_VERIFY_FAILED" in upper or "SSLCERTVERIFICATIONERROR" in upper
+
 
 def sanitize_error_text(text: object) -> str:
     """Mask credential-shaped secrets before error text reaches stderr or logs.
@@ -98,9 +133,11 @@ def _extract_error_lead(text: str) -> str:
 
 def is_rate_limit_error_text(text: str, tool_name: str = "") -> bool:
     raw = str(text or "").strip()
-    if not raw:
+    if not raw or _PROXY_ERR_RE.search(raw):
         return False
     lead = _extract_error_lead(raw)
+    if _PROXY_ERR_RE.search(lead):
+        return False
     if _PERMANENT_NON_RATE_PREFIX_RE.match(raw) or _PERMANENT_NON_RATE_PREFIX_RE.match(lead):
         return False
     if _NON_RATE_QUOTA_RE.search(raw) or _NON_RATE_QUOTA_RE.search(lead):
@@ -117,9 +154,11 @@ def _matches_head_or_lead(pattern: re.Pattern[str], raw: str, lead: str) -> bool
 
 def is_reattachable_error_text(text: str, tool_name: str = "") -> bool:
     raw = str(text or "").strip()
-    if not raw:
+    if not raw or _PROXY_ERR_RE.search(raw):
         return False
     lead = _extract_error_lead(raw)
+    if _PROXY_ERR_RE.search(lead):
+        return False
     if _matches_head_or_lead(_PERMANENT_NON_RATE_PREFIX_RE, raw, lead):
         return False
     if is_rate_limit_error_text(raw, tool_name=tool_name):
@@ -313,11 +352,23 @@ def _clear_shared_backoff(path: str) -> None:
 class ToolError(RuntimeError):
     """A tool call that came back with isError, or a JSON-RPC error."""
 
-    def __init__(self, text: str, retry_after: float | None = None, tool_name: str = ""):
+    def __init__(
+        self,
+        text: str,
+        retry_after: float | None = None,
+        tool_name: str = "",
+        *,
+        reattach: bool | None = None,
+        rate_limited: bool | None = None,
+    ):
         super().__init__(text)
         self.tool_name = tool_name
-        self.reattach = is_reattachable_error_text(text, tool_name=tool_name)
-        self.rate_limited = is_rate_limit_error_text(text, tool_name=tool_name)
+        self.reattach = is_reattachable_error_text(text, tool_name=tool_name) if reattach is None else bool(reattach)
+        self.rate_limited = (
+            is_rate_limit_error_text(text, tool_name=tool_name)
+            if rate_limited is None
+            else bool(rate_limited)
+        )
         self.retry_after = retry_after
 
 
@@ -395,6 +446,39 @@ def _parse_plain_json_rpc(resp: requests.Response) -> dict:
     return msg
 
 
+def _call_token_headers(
+    headers_fn,
+    *,
+    token_path: str | None,
+    project_override: str | None,
+    force_refresh: bool = False,
+    proxy: str = "",
+    explicit_proxy: bool = False,
+) -> dict[str, str]:
+    if proxy:
+        return headers_fn(
+            token_path=token_path,
+            project_override=project_override,
+            force_refresh=force_refresh,
+            proxy=proxy,
+        )
+    if explicit_proxy:
+        try:
+            return headers_fn(
+                token_path=token_path,
+                project_override=project_override,
+                force_refresh=force_refresh,
+                proxy="",
+            )
+        except TypeError:
+            pass
+    return headers_fn(
+        token_path=token_path,
+        project_override=project_override,
+        force_refresh=force_refresh,
+    )
+
+
 class ColabMCP:
     def __init__(
         self,
@@ -403,6 +487,7 @@ class ColabMCP:
         quota_project: str | None = None,
         retry_base_delay: float = 0.25,
         backoff_file: str | None = None,
+        proxy: str | None = None,
     ):
         from colab_token import headers
 
@@ -410,10 +495,35 @@ class ColabMCP:
         self.quota_project = quota_project
         self.backoff_file = _shared_backoff_path(backoff_file)
         self._retry_base_delay = float(retry_base_delay)
+        self._explicit_proxy = proxy is not None
+        tf_hint = (
+            self.token_file
+            or os.environ.get("COLAB_CLI_TOKEN")
+            or os.environ.get("COLAB_TOKEN_FILE")
+            or None
+        )
+        try:
+            self.proxy = kestrel_common.resolve_effective_account_proxy(proxy, token_file=tf_hint)
+        except ValueError as exc:
+            raise ToolError(
+                sanitize_error_text(f"invalid account proxy configuration: {exc}"),
+                reattach=False,
+            ) from exc
         self.session = requests.Session()
+        self.session.trust_env = False
+        ca_bundle = os.environ.get("REQUESTS_CA_BUNDLE", "").strip() or os.environ.get("CURL_CA_BUNDLE", "").strip()
+        if ca_bundle:
+            self.session.verify = ca_bundle
+        self.session.proxies = {"http": self.proxy, "https": self.proxy} if self.proxy else {}
         self.session.headers.update(
             {
-                **headers(token_path=self.token_file, project_override=self.quota_project),
+                **_call_token_headers(
+                    headers,
+                    token_path=self.token_file,
+                    project_override=self.quota_project,
+                    proxy=self.proxy,
+                    explicit_proxy=self._explicit_proxy,
+                ),
                 "content-type": "application/json",
                 "accept": "application/json, text/event-stream",
             }
@@ -434,7 +544,14 @@ class ColabMCP:
         from colab_token import headers
 
         self.session.headers.update(
-            headers(token_path=self.token_file, project_override=self.quota_project, force_refresh=True)
+            _call_token_headers(
+                headers,
+                token_path=self.token_file,
+                project_override=self.quota_project,
+                force_refresh=True,
+                proxy=self.proxy,
+                explicit_proxy=self._explicit_proxy,
+            )
         )
 
     def _decode_rpc_response(self, resp: requests.Response, req_id: int, tool_name: str = "") -> dict:
@@ -457,11 +574,68 @@ class ColabMCP:
         if params is not None:
             body["params"] = params
         for auth_attempt in range(2):
-            with self.session.post(ENDPOINT, json=body, timeout=self.timeout, stream=True) as resp:
-                if resp.status_code == 401 and auth_attempt == 0:
-                    self._refresh_auth_headers()
-                    continue
-                return self._decode_rpc_response(resp, req_id, tool_name=tool_name)
+            try:
+                with self.session.post(ENDPOINT, json=body, timeout=self.timeout, stream=True) as resp:
+                    if resp.status_code == 401 and auth_attempt == 0:
+                        self._refresh_auth_headers()
+                        continue
+                    return self._decode_rpc_response(resp, req_id, tool_name=tool_name)
+            except requests.exceptions.ProxyError as exc:
+                raise ToolError(
+                    f"proxy transport error: {sanitize_error_text(exc)}",
+                    tool_name=tool_name,
+                    reattach=False,
+                    rate_limited=False,
+                ) from exc
+            except requests.exceptions.ConnectTimeout as exc:
+                if self.proxy:
+                    raise ToolError(
+                        f"proxy transport error: {sanitize_error_text(exc)}",
+                        tool_name=tool_name,
+                        reattach=False,
+                        rate_limited=False,
+                    ) from exc
+                raise ToolError(
+                    sanitize_error_text(f"{type(exc).__name__}: {exc}"),
+                    tool_name=tool_name,
+                    reattach=True,
+                ) from exc
+            except requests.exceptions.SSLError as exc:
+                is_cert_err = _is_ssl_cert_verification_error(exc)
+                raise ToolError(
+                    sanitize_error_text(f"{type(exc).__name__}: {exc}"),
+                    tool_name=tool_name,
+                    reattach=not is_cert_err,
+                    rate_limited=False,
+                ) from exc
+            except (
+                requests.exceptions.ReadTimeout,
+                requests.exceptions.ConnectionError,
+                requests.exceptions.ChunkedEncodingError,
+            ) as exc:
+                if (
+                    self.proxy
+                    and isinstance(exc, requests.exceptions.ConnectionError)
+                    and not isinstance(exc, requests.exceptions.ChunkedEncodingError)
+                    and _exception_chain_has(exc, (http.client.RemoteDisconnected,))
+                ):
+                    raise ToolError(
+                        f"proxy transport error: {sanitize_error_text(exc)}",
+                        tool_name=tool_name,
+                        reattach=False,
+                        rate_limited=False,
+                    ) from exc
+                raise ToolError(
+                    sanitize_error_text(f"{type(exc).__name__}: {exc}"),
+                    tool_name=tool_name,
+                    reattach=True,
+                ) from exc
+            except requests.exceptions.RequestException as exc:
+                raise ToolError(
+                    sanitize_error_text(f"HTTP transport error ({type(exc).__name__}): {exc}"),
+                    tool_name=tool_name,
+                    reattach=False,
+                ) from exc
         raise ToolError("HTTP 401: authentication retry exhausted", tool_name=tool_name)
 
     def _run_with_quota_backoff(self, label: str, fn, quota_deadline: float | None = None):
@@ -676,22 +850,58 @@ def _parse_call_cli_args(raw_args: list[str]) -> tuple[str, dict]:
     return tool_name, {}
 
 
+def _extract_cli_proxy_arg(raw_argv: list[str]) -> tuple[str | None, list[str]]:
+    proxy_val: str | None = None
+    rest: list[str] = []
+    idx = 0
+    while idx < len(raw_argv):
+        tok = raw_argv[idx]
+        if tok == "--args-file":
+            rest.append(tok)
+            if idx + 1 < len(raw_argv):
+                rest.append(raw_argv[idx + 1])
+                idx += 2
+            else:
+                idx += 1
+        elif tok == "--proxy":
+            if idx + 1 >= len(raw_argv):
+                raise ValueError("missing URL for --proxy")
+            if proxy_val is not None:
+                raise ValueError("duplicate --proxy option")
+            proxy_val = raw_argv[idx + 1]
+            idx += 2
+        elif tok.startswith("--proxy="):
+            if proxy_val is not None:
+                raise ValueError("duplicate --proxy option")
+            proxy_val = tok.split("=", 1)[1]
+            idx += 1
+        else:
+            rest.append(tok)
+            idx += 1
+    return proxy_val, rest
+
+
 def main() -> int:
     if any(a in ("-h", "--help") for a in sys.argv[1:]):
         print(__doc__.strip())
         return 0
-    if len(sys.argv) < 2 or sys.argv[1] not in ("tools", "call"):
-        print(__doc__, file=sys.stderr)
-        return 2
     from colab_token import ColabTokenError
 
     try:
+        cli_proxy, rest = _extract_cli_proxy_arg(sys.argv[1:])
+        if not rest or rest[0] not in ("tools", "call"):
+            print(__doc__, file=sys.stderr)
+            return 2
+        subcmd = rest[0]
         call_tool = ""
         call_args: dict = {}
-        if sys.argv[1] == "call":
-            call_tool, call_args = _parse_call_cli_args(sys.argv[2:])
-        with ColabMCP() as mcp:
-            if sys.argv[1] == "tools":
+        if subcmd == "call":
+            call_tool, call_args = _parse_call_cli_args(rest[1:])
+        elif len(rest) > 1:
+            raise ValueError("unexpected extra arguments for tools")
+        mcp_ctx = ColabMCP() if cli_proxy is None else ColabMCP(proxy=cli_proxy)
+        with mcp_ctx as mcp:
+            if subcmd == "tools":
                 for t in mcp.tools():
                     first_ln = ((t.get("description") or "").splitlines()[:1] or [""])[0]
                     print(f"{t['name']:20s} {first_ln}")
@@ -701,7 +911,7 @@ def main() -> int:
     except ValueError as exc:
         print(f"ERROR: {sanitize_error_text(exc)}", file=sys.stderr)
         return 2
-    except (ColabTokenError, ToolError) as exc:
+    except (ColabTokenError, ToolError, requests.exceptions.RequestException) as exc:
         print(f"ERROR: {sanitize_error_text(exc)}", file=sys.stderr)
         return 1
 

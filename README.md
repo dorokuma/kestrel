@@ -11,7 +11,7 @@
     <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/License-MIT-0f766e?style=flat-square&labelColor=18181b"></a>
     <img alt="Python 3.12+" src="https://img.shields.io/badge/Python-3.12%2B-2563eb?style=flat-square&labelColor=18181b">
     <img alt="Transport: Colab MCP" src="https://img.shields.io/badge/Transport-Colab_MCP-0284c7?style=flat-square&labelColor=18181b">
-    <img alt="Release: v0.4.5" src="https://img.shields.io/badge/Release-v0.4.5-10b981?style=flat-square&labelColor=18181b">
+    <img alt="Release: v0.4.6" src="https://img.shields.io/badge/Release-v0.4.6-10b981?style=flat-square&labelColor=18181b">
   </p>
 
   <p>English | <a href="README.zh-CN.md">简体中文</a></p>
@@ -89,6 +89,8 @@ Edit `profiles.json` to list one or more accounts (Free, Pro, or Ultra) and set 
 ```
 
 Keep `slot_prefix` and `slot` lowercase with letters, digits, and hyphens, starting with a letter (if a name starts with a digit or includes underscores, Kestrel normalizes it automatically into a valid Colab session ID).
+
+An account entry may also set an optional `"proxy": "http://127.0.0.1:8080"` (`http://` or `https://` without embedded credentials) to route all Google OAuth, Colab MCP, and `colab usage` requests for that account through an HTTP proxy (aborting on proxy errors instead of falling back to direct), while accounts without `proxy`, local `127.0.0.1` health checks, and Telegram API calls connect directly.
 
 ### 3. Sign in to isolated Colab OAuth sessions
 

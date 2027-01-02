@@ -31,6 +31,11 @@ _DEFAULT_KA_DIR = (os.environ.get("KESTREL_HOME") or os.environ.get("KA_DIR") or
 KA_DIR = _DEFAULT_KA_DIR
 _DEFAULT_PROFILES_PATH = os.path.join(_DEFAULT_KA_DIR, "profiles.json")
 PROFILES_PATH = _DEFAULT_PROFILES_PATH
+
+_KC_DIR = os.path.join(_REPO_ROOT, "bin")
+if _KC_DIR not in sys.path:
+    sys.path.insert(0, _KC_DIR)
+import kestrel_common  # noqa: E402
 SAFE_ID_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 VALID_PHASES = ("full", "prepull", "cutover", "rollback")
 
@@ -130,6 +135,9 @@ def _effective_profiles_path(explicit: str | None = None) -> str:
         return explicit
     if PROFILES_PATH != _DEFAULT_PROFILES_PATH:
         return PROFILES_PATH
+    env_pf = os.environ.get("KA_PROFILES_FILE", "").strip()
+    if env_pf:
+        return os.path.abspath(os.path.expanduser(env_pf))
     return os.path.join(_effective_ka_dir(), "profiles.json")
 
 
@@ -156,10 +164,18 @@ def _resolve_default_account(profiles_path: str | None = None) -> str:
     return "default"
 
 
+def _explicit_ka_dir() -> str:
+    if KA_DIR != _DEFAULT_KA_DIR:
+        raw = str(KA_DIR or "").strip()
+    else:
+        raw = (os.environ.get("KESTREL_HOME") or os.environ.get("KA_DIR") or "").strip()
+    return os.path.abspath(os.path.expanduser(raw)) if raw else ""
+
+
 def _resolve_account_token_path(base_dir: str, acct: str, entry: dict) -> str:
     raw_tf = str(entry.get("token_file") or "").strip()
     if not raw_tf:
-        return os.path.expanduser(os.path.join(base_dir, "accounts", acct, ".config", "colab-cli", "token.json"))
+        return os.path.abspath(os.path.expanduser(os.path.join(base_dir, "accounts", acct, ".config", "colab-cli", "token.json")))
     exp = os.path.expanduser(raw_tf)
     return exp if os.path.isabs(exp) else os.path.abspath(os.path.join(base_dir, exp))
 
@@ -174,7 +190,7 @@ def resolve_account_credentials(account: str, profiles_path: str | None = None) 
     entry = accts.get(acct) if isinstance(accts, dict) else None
     if not isinstance(entry, dict):
         raise RuntimeError(f"unknown account in profiles.json: {acct!r}")
-    base_dir = os.path.dirname(os.path.abspath(p)) if p else _effective_ka_dir()
+    base_dir = _explicit_ka_dir() or (os.path.dirname(os.path.abspath(p)) if p else _effective_ka_dir())
     token_file = _resolve_account_token_path(base_dir, acct, entry)
     quota_project = str(entry.get("quota_project") or "").strip()
     if not token_file or not quota_project:
@@ -354,9 +370,45 @@ def _should_cleanup_hook_session(session: str, phase: str) -> bool:
     return bool(session and phase == "full" and os.environ.get("KESTREL_HOT_SWAP", "").strip() != "1")
 
 
+def _resolve_account_proxy(
+    account: str,
+    token_file: str = "",
+    profiles_path: str | None = None,
+) -> str:
+    ka_dir = _explicit_ka_dir() or None
+    cfg_p = _effective_profiles_path(profiles_path)
+    if cfg_p and os.path.exists(cfg_p):
+        matched, resolved = kestrel_common._resolve_account_proxy_with_match(
+            ka_dir=ka_dir,
+            account=account or None,
+            token_file=token_file or None,
+            profiles_path=cfg_p,
+        )
+        if matched:
+            return resolved
+    inf_ka, inf_cfg, _ = kestrel_common._locate_profiles_for_proxy(None, token_file or None, None)
+    if inf_cfg and os.path.exists(inf_cfg) and os.path.abspath(inf_cfg) != os.path.abspath(cfg_p or ""):
+        matched, resolved = kestrel_common._resolve_account_proxy_with_match(
+            ka_dir=inf_ka or None,
+            account=account or None,
+            token_file=token_file or None,
+            profiles_path=inf_cfg,
+        )
+        if matched:
+            return resolved
+    return kestrel_common.resolve_effective_account_proxy(
+        None,
+        ka_dir=ka_dir or _effective_ka_dir(),
+        account=account or None,
+        token_file=token_file or None,
+        profiles_path=None,
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_cli_args(argv)
     token_file, quota_project, tier = resolve_account_credentials(args.account)
+    acct_proxy = _resolve_account_proxy(args.account, token_file=token_file)
     colab_mcp_cls = _load_colab_mcp_class()
 
     _emit_log(
@@ -364,7 +416,7 @@ def main(argv: list[str] | None = None) -> int:
         f"slot={args.slot or '-'} runtime={args.runtime} spec={args.spec_label or '-'} port={args.local_port}",
         args.log_file,
     )
-    mcp = colab_mcp_cls(timeout=320.0, token_file=token_file, quota_project=quota_project)
+    mcp = colab_mcp_cls(timeout=320.0, token_file=token_file, quota_project=quota_project, proxy=acct_proxy)
     session = ""
     try:
         hook_sid = os.environ.get("KESTREL_MCP_SESSION_ID", "").strip() or "kestrel-hook"

@@ -14,12 +14,14 @@ Also usable as a lightweight CLI from shell scripts:
   kestrel_common.py slot-id   <raw> [prefix]
   kestrel_common.py disambig  <raw_slot_prefix>
   kestrel_common.py redact    (reads text on stdin)
+  kestrel_common.py account-proxy [--ka <dir>] [--account <acct>] [--token-file <path>]
 """
 
 from __future__ import annotations
 
 import fcntl
 import hashlib
+import ipaddress
 import json
 import os
 import pathlib
@@ -29,6 +31,7 @@ import sys
 import tempfile
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 
@@ -116,6 +119,310 @@ def redact_secrets_text(text: object) -> str:
     for pat, repl in _REDACT_RULES:
         s = pat.sub(repl, s)
     return s
+
+
+# ---------------------------------------------------------------------------
+# Per-account optional HTTP/HTTPS proxy validation & resolution (fail-closed)
+# ---------------------------------------------------------------------------
+
+_ACCT_PROXY_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+_HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_IPV6_NETLOC_RE = re.compile(r"^\[([^\]]+)\]:([0-9]{1,5})$")
+_HOST_NETLOC_RE = re.compile(r"^([^:\[\]/\s]+):([0-9]{1,5})$")
+
+
+def _validate_proxy_host(host: str, *, is_bracketed_ipv6: bool) -> str:
+    if is_bracketed_ipv6:
+        if "%" in host:
+            raise ValueError("account proxy IPv6 host must not include zone id")
+        try:
+            addr6 = ipaddress.IPv6Address(host)
+        except ValueError as exc:
+            raise ValueError("invalid IPv6 address in account proxy") from exc
+        if addr6.is_unspecified or (addr6.ipv4_mapped is not None and addr6.ipv4_mapped.is_unspecified):
+            raise ValueError("account proxy host must not be an unspecified address")
+        return f"[{host}]"
+    labels = host.split(".")
+    if all(lbl.isdigit() for lbl in labels if lbl):
+        try:
+            addr4 = ipaddress.IPv4Address(host)
+        except ValueError as exc:
+            raise ValueError("invalid IPv4 address in account proxy") from exc
+        if addr4.is_unspecified:
+            raise ValueError("account proxy host must not be an unspecified address")
+        return host
+    try:
+        addr4 = ipaddress.IPv4Address(host)
+        if addr4.is_unspecified:
+            raise ValueError("account proxy host must not be an unspecified address")
+        return host
+    except ValueError:
+        pass
+    if len(host) > 253 or not labels or any(not _HOST_LABEL_RE.match(lbl) for lbl in labels):
+        raise ValueError("invalid hostname in account proxy")
+    if len(labels) > 1 and labels[-1].isdigit():
+        raise ValueError("invalid top-level label in account proxy hostname")
+    return host
+
+
+def validate_account_proxy(raw_proxy: object) -> str:
+    """Validate optional per-account HTTP/HTTPS proxy URL (`http(s)://<host>:<port>`).
+
+    Returns '' for None/blank; raises ValueError on any unsupported scheme (e.g.
+    socks*), embedded userinfo credentials, missing/out-of-range port, path/query,
+    or control/whitespace characters so callers fail closed instead of falling
+    back to direct connections.
+    """
+    if raw_proxy is None:
+        return ""
+    if not isinstance(raw_proxy, str):
+        raise ValueError("account proxy must be a string")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_proxy):
+        raise ValueError("account proxy must not contain control or newline characters")
+    trimmed = raw_proxy.strip(" ")
+    if not trimmed:
+        return ""
+    if any(ch.isspace() for ch in trimmed):
+        raise ValueError("account proxy must not contain whitespace")
+    if "@" in trimmed:
+        raise ValueError("account proxy must not contain embedded userinfo credentials")
+    if "?" in trimmed or "#" in trimmed:
+        raise ValueError("account proxy must match http(s)://<host>:<port> without path, query, or fragment")
+    if "://" not in trimmed:
+        raise ValueError("account proxy must start with http:// or https://")
+    parts = urllib.parse.urlsplit(trimmed)
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"unsupported account proxy scheme {scheme!r}; expected http:// or https://")
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise ValueError("account proxy must not contain embedded userinfo credentials")
+    if parts.path or parts.query or parts.fragment:
+        raise ValueError("account proxy must match http(s)://<host>:<port> without path, query, or fragment")
+    m6 = _IPV6_NETLOC_RE.match(parts.netloc)
+    if m6:
+        raw_host, port_s = m6.group(1), m6.group(2)
+        is_v6 = True
+    else:
+        mh = _HOST_NETLOC_RE.match(parts.netloc)
+        if not mh:
+            raise ValueError("account proxy must include an explicit host and numeric port (1..65535)")
+        raw_host, port_s = mh.group(1), mh.group(2)
+        is_v6 = False
+    port = int(port_s)
+    if not (1 <= port <= 65535):
+        raise ValueError("account proxy port out of range (1..65535)")
+    host_out = _validate_proxy_host(raw_host, is_bracketed_ipv6=is_v6)
+    return f"{scheme}://{host_out}:{port}"
+
+
+def _normalize_acct_token_candidate(ka_dir: str, acct_id: str, raw_tf: object = "") -> str:
+    s = str(raw_tf or "").strip()
+    if not s:
+        return os.path.abspath(os.path.join(ka_dir, "accounts", acct_id, ".config", "colab-cli", "token.json"))
+    exp = os.path.expanduser(s)
+    return os.path.abspath(exp) if os.path.isabs(exp) else os.path.abspath(os.path.join(ka_dir, exp))
+
+
+def _infer_profiles_from_token_path(token_file: str) -> tuple[str, str, str]:
+    tf_abs = os.path.abspath(os.path.expanduser(token_file.strip()))
+    tf_path = pathlib.Path(tf_abs)
+    parts = tf_path.parts
+    for idx in range(len(parts) - 2, 0, -1):
+        if parts[idx] == "accounts":
+            ka_cand = pathlib.Path(*parts[:idx])
+            acct_cand = parts[idx + 1] if idx + 1 < len(parts) - 1 else ""
+            pf_cand = ka_cand / "profiles.json"
+            if str(ka_cand) != os.sep and pf_cand.exists():
+                return str(ka_cand), str(pf_cand), acct_cand
+    stop_dirs = {
+        pathlib.Path(os.sep),
+        pathlib.Path("/tmp"),
+        pathlib.Path("/var/tmp"),
+        pathlib.Path(tempfile.gettempdir()).resolve(),
+    }
+    cur = tf_path.parent
+    for _ in range(3):
+        if cur in stop_dirs or cur.resolve() in stop_dirs:
+            break
+        pf_cand = cur / "profiles.json"
+        if pf_cand.exists():
+            return str(cur), str(pf_cand), ""
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    return "", "", ""
+
+
+def _locate_profiles_for_proxy(
+    ka_dir: str | None,
+    token_file: str | None,
+    profiles_path: str | None,
+) -> tuple[str, str, str]:
+    explicit_ka = (
+        os.path.abspath(os.path.expanduser(str(ka_dir).strip()))
+        if (ka_dir is not None and str(ka_dir).strip())
+        else ""
+    )
+    raw_env_ka = (os.environ.get("KESTREL_HOME") or os.environ.get("KA_DIR") or "").strip()
+    env_ka = os.path.abspath(os.path.expanduser(raw_env_ka)) if raw_env_ka else ""
+    if profiles_path is not None and str(profiles_path).strip():
+        cfg_p = os.path.abspath(os.path.expanduser(str(profiles_path).strip()))
+        eff_ka = explicit_ka or env_ka or os.path.dirname(cfg_p)
+        return eff_ka, cfg_p, ""
+    env_pf = os.environ.get("KA_PROFILES_FILE", "").strip()
+    if env_pf:
+        cfg_p = os.path.abspath(os.path.expanduser(env_pf))
+        eff_ka = explicit_ka or env_ka or os.path.dirname(cfg_p)
+        return eff_ka, cfg_p, ""
+    if explicit_ka:
+        return explicit_ka, os.path.join(explicit_ka, "profiles.json"), ""
+    inferred_acct = ""
+    if token_file is not None and str(token_file).strip():
+        inf_ka, inf_pf, inferred_acct = _infer_profiles_from_token_path(str(token_file))
+        if inf_pf:
+            return inf_ka, inf_pf, inferred_acct
+    if env_ka:
+        return env_ka, os.path.join(env_ka, "profiles.json"), inferred_acct
+    return "", "", inferred_acct
+
+
+def _load_accounts_map_strict(cfg_path: str) -> dict[str, object]:
+    try:
+        raw_text = pathlib.Path(cfg_path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"failed to read profiles.json at {cfg_path}: {exc}") from exc
+    try:
+        parsed = json.loads(raw_text)
+    except ValueError as exc:
+        raise ValueError(f"corrupted JSON in {cfg_path}: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"profiles.json root at {cfg_path} must be a JSON object")
+    accts = parsed.get("accounts")
+    if accts is None:
+        return {}
+    if not isinstance(accts, dict):
+        raise ValueError(f"profiles.json 'accounts' at {cfg_path} must be a JSON object")
+    return accts
+
+
+def _extract_account_from_token_path(token_file: str) -> str:
+    tf_abs = os.path.abspath(os.path.expanduser(token_file.strip()))
+    parts = pathlib.Path(tf_abs).parts
+    for idx in range(len(parts) - 2, 0, -1):
+        if parts[idx] == "accounts" and idx + 1 < len(parts) - 1:
+            return parts[idx + 1]
+    return ""
+
+
+def _pick_unambiguous_matched_proxy(tf_abs: str, matched: list[tuple[str, str]]) -> str:
+    unique_proxies = {px for _, px in matched}
+    if len(unique_proxies) > 1:
+        names = ", ".join(aid for aid, _ in matched)
+        raise ValueError(
+            f"ambiguous token_file {tf_abs} shared by accounts ({names}) with conflicting proxy settings"
+        )
+    return matched[0][1]
+
+
+def _resolve_account_proxy_with_match(
+    ka_dir: str | None = None,
+    account: str | None = None,
+    token_file: str | None = None,
+    profiles_path: str | None = None,
+) -> tuple[bool, str]:
+    acct_clean = str(account or "").strip()
+    if acct_clean and (".." in acct_clean or not _ACCT_PROXY_ID_RE.match(acct_clean)):
+        raise ValueError(f"invalid account id: {acct_clean!r}")
+    eff_ka, cfg_p, inferred_acct = _locate_profiles_for_proxy(ka_dir, token_file, profiles_path)
+    if not cfg_p or not os.path.exists(cfg_p):
+        return False, ""
+    accts = _load_accounts_map_strict(cfg_p)
+    if acct_clean and acct_clean in accts:
+        entry = accts[acct_clean]
+        if not isinstance(entry, dict):
+            raise ValueError(f"invalid account entry for {acct_clean!r} in {cfg_p}")
+        return True, validate_account_proxy(entry.get("proxy"))
+    if token_file is not None and str(token_file).strip():
+        tf_str = str(token_file).strip()
+        tf_abs = os.path.abspath(os.path.expanduser(tf_str))
+        tf_real = os.path.realpath(tf_abs)
+        path_acct = _extract_account_from_token_path(tf_str)
+        base_ka = eff_ka or os.path.dirname(cfg_p)
+        cfg_dir = os.path.dirname(cfg_p)
+        alt_base_ka = cfg_dir if (cfg_dir and os.path.abspath(cfg_dir) != os.path.abspath(base_ka)) else ""
+        primary_matched: list[tuple[str, str]] = []
+        alt_matched: list[tuple[str, str]] = []
+        for aid_raw, entry in accts.items():
+            aid = str(aid_raw or "").strip()
+            if not aid:
+                continue
+            if not isinstance(entry, dict):
+                if aid == inferred_acct or aid == path_acct or not aid.startswith("_"):
+                    raise ValueError(f"invalid account entry for {aid!r} in {cfg_p}")
+                continue
+            cand_abs = _normalize_acct_token_candidate(base_ka, aid, entry.get("token_file"))
+            if cand_abs == tf_abs or os.path.realpath(cand_abs) == tf_real:
+                primary_matched.append((aid, validate_account_proxy(entry.get("proxy"))))
+            elif alt_base_ka:
+                cand_alt = _normalize_acct_token_candidate(alt_base_ka, aid, entry.get("token_file"))
+                if cand_alt == tf_abs or os.path.realpath(cand_alt) == tf_real:
+                    alt_matched.append((aid, validate_account_proxy(entry.get("proxy"))))
+        if primary_matched:
+            return True, _pick_unambiguous_matched_proxy(tf_abs, primary_matched)
+        if alt_matched:
+            return True, _pick_unambiguous_matched_proxy(tf_abs, alt_matched)
+        if inferred_acct and inferred_acct in accts:
+            entry = accts[inferred_acct]
+            if not isinstance(entry, dict):
+                raise ValueError(f"invalid account entry for {inferred_acct!r} in {cfg_p}")
+            return True, validate_account_proxy(entry.get("proxy"))
+    return False, ""
+
+
+def resolve_account_proxy(
+    ka_dir: str | None = None,
+    account: str | None = None,
+    token_file: str | None = None,
+    profiles_path: str | None = None,
+) -> str:
+    """Resolve and validate `profiles.json['accounts'][acct]['proxy']` fail-closed.
+
+    Raises ValueError if `profiles.json` exists and is unreadable/corrupted or if
+    the matched account's `proxy` field is invalid. Returns '' when unconfigured.
+    """
+    _matched, resolved = _resolve_account_proxy_with_match(
+        ka_dir=ka_dir,
+        account=account,
+        token_file=token_file,
+        profiles_path=profiles_path,
+    )
+    return resolved
+
+
+def resolve_effective_account_proxy(
+    proxy: object = None,
+    *,
+    ka_dir: str | None = None,
+    account: str | None = None,
+    token_file: str | None = None,
+    profiles_path: str | None = None,
+    env: dict[str, str] | None = None,
+) -> str:
+    """Resolve explicit `proxy` -> `KESTREL_ACCOUNT_PROXY` -> `profiles.json` lookup."""
+    if proxy is not None:
+        return validate_account_proxy(proxy)
+    eff_env = os.environ if env is None else env
+    raw_env_px = eff_env.get("KESTREL_ACCOUNT_PROXY")
+    if isinstance(raw_env_px, str) and (
+        raw_env_px.strip(" ") != "" or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_env_px)
+    ):
+        return validate_account_proxy(raw_env_px)
+    return resolve_account_proxy(
+        ka_dir=ka_dir,
+        account=account,
+        token_file=token_file,
+        profiles_path=profiles_path,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1831,9 +2138,59 @@ def extend_slot_idle_guard(
 def _usage() -> int:
     sys.stderr.write(
         "usage: kestrel_common.py "
-        "<slot-stem|slot-id|disambig|redact|probe-code|idle-eval|stale-task-eval|reconcile> [args]\n"
+        "<slot-stem|slot-id|disambig|redact|probe-code|idle-eval|stale-task-eval|reconcile|account-proxy> [args]\n"
     )
     return 2
+
+
+def _cli_account_proxy(rest: list[str]) -> int:
+    ka_dir = ""
+    account = ""
+    token_file = ""
+    profiles_path = ""
+    idx = 0
+    while idx < len(rest):
+        tok = rest[idx]
+        if tok == "--ka" and idx + 1 < len(rest):
+            ka_dir = rest[idx + 1]
+            idx += 2
+        elif tok.startswith("--ka="):
+            ka_dir = tok.split("=", 1)[1]
+            idx += 1
+        elif tok in ("--account", "--acct") and idx + 1 < len(rest):
+            account = rest[idx + 1]
+            idx += 2
+        elif tok.startswith("--account=") or tok.startswith("--acct="):
+            account = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--token-file" and idx + 1 < len(rest):
+            token_file = rest[idx + 1]
+            idx += 2
+        elif tok.startswith("--token-file="):
+            token_file = tok.split("=", 1)[1]
+            idx += 1
+        elif tok == "--profiles" and idx + 1 < len(rest):
+            profiles_path = rest[idx + 1]
+            idx += 2
+        elif tok.startswith("--profiles="):
+            profiles_path = tok.split("=", 1)[1]
+            idx += 1
+        else:
+            return _usage()
+    if not account.strip() and not token_file.strip():
+        return _usage()
+    try:
+        resolved = resolve_account_proxy(
+            ka_dir=ka_dir or None,
+            account=account or None,
+            token_file=token_file or None,
+            profiles_path=profiles_path or None,
+        )
+    except ValueError as exc:
+        sys.stderr.write(f"ERROR: {redact_secrets_text(exc)}\n")
+        return 1
+    print(resolved)
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1910,6 +2267,8 @@ def main(argv: list[str] | None = None) -> int:
         for kind, text in messages:
             print(f"{kind} {text}")
         return 0
+    if cmd == "account-proxy":
+        return _cli_account_proxy(rest)
     return _usage()
 
 

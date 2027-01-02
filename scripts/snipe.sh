@@ -2377,10 +2377,43 @@ else
   elif [ "$_FORCE_REBOUND_HEAL" -eq 1 ] && grep -q -- "--force" "$DEPLOY_PY" 2>/dev/null; then
     _EXTRA_DEPLOY_ARGS+=(--force)
   fi
-  "$VENV_PY" "$DEPLOY_PY" "$RUNTIME_NAME" --account "$ACCT" --slot "$SLOT" --spec-label "$SPEC_LABEL" --local-port "$LOCAL_PORT" --log-file "$LOG" "${_EXTRA_DEPLOY_ARGS[@]}" 8>&- &
-  CHILD_PID=$!
-  wait "$CHILD_PID" || DEPLOY_RC=$?
-  CHILD_PID=""
+  _DEPLOY_ACCT_PROXY=""
+  _DEPLOY_PROXY_RC=0
+  _DEPLOY_KC_PY=""
+  for _d in "${KESTREL_BIN_DIR:-}" "${KA_BIN_DIR:-}" "$KA/bin" "${DEFAULT_KA:-}/bin"; do
+    if [ -n "$_d" ] && [ -f "$_d/kestrel_common.py" ]; then
+      _DEPLOY_KC_PY="$_d/kestrel_common.py"
+      break
+    fi
+  done
+  if [ -n "$_DEPLOY_KC_PY" ]; then
+    _DEPLOY_PROXY_ERR="$(mktemp /tmp/kestrel-deploy-px.XXXXXX 2>/dev/null)" || _DEPLOY_PROXY_ERR=""
+    _DEPLOY_ACCT_PROXY=$("$VENV_PY" "$_DEPLOY_KC_PY" account-proxy --ka "$KA" --account "$ACCT" 8>&- 2>"${_DEPLOY_PROXY_ERR:-/dev/null}") || _DEPLOY_PROXY_RC=$?
+    if [ "$_DEPLOY_PROXY_RC" -ne 0 ]; then
+      _px_msg=""
+      [ -n "$_DEPLOY_PROXY_ERR" ] && [ -s "$_DEPLOY_PROXY_ERR" ] && _px_msg="$(tr '\r\n' '  ' < "$_DEPLOY_PROXY_ERR" | head -c 180)"
+      [ -n "$_DEPLOY_PROXY_ERR" ] && rm -f "$_DEPLOY_PROXY_ERR"
+      DEPLOY_RC="$_DEPLOY_PROXY_RC"
+      DEPLOY_ERR_TAG="account_proxy_invalid:rc=${_DEPLOY_PROXY_RC}"
+      log "ERROR: failed to resolve account proxy for $ACCT${_px_msg:+: $_px_msg}; refusing deploy"
+    else
+      [ -n "$_DEPLOY_PROXY_ERR" ] && rm -f "$_DEPLOY_PROXY_ERR"
+    fi
+  elif [ -f "$KA/profiles.json" ]; then
+    DEPLOY_RC=1
+    DEPLOY_ERR_TAG="account_proxy_helper_missing"
+    log "ERROR: kestrel_common.py missing while resolving account proxy for $ACCT; refusing deploy"
+  fi
+  if [ "$DEPLOY_RC" -eq 0 ]; then
+    if [ -n "$_DEPLOY_ACCT_PROXY" ]; then
+      env KESTREL_HOME="$KA" KESTREL_ACCOUNT_PROXY="$_DEPLOY_ACCT_PROXY" "$VENV_PY" "$DEPLOY_PY" "$RUNTIME_NAME" --account "$ACCT" --slot "$SLOT" --spec-label "$SPEC_LABEL" --local-port "$LOCAL_PORT" --log-file "$LOG" "${_EXTRA_DEPLOY_ARGS[@]}" 8>&- &
+    else
+      env -u KESTREL_ACCOUNT_PROXY KESTREL_HOME="$KA" "$VENV_PY" "$DEPLOY_PY" "$RUNTIME_NAME" --account "$ACCT" --slot "$SLOT" --spec-label "$SPEC_LABEL" --local-port "$LOCAL_PORT" --log-file "$LOG" "${_EXTRA_DEPLOY_ARGS[@]}" 8>&- &
+    fi
+    CHILD_PID=$!
+    wait "$CHILD_PID" || DEPLOY_RC=$?
+    CHILD_PID=""
+  fi
   if [ -n "${DEPLOY_COMPAT_TMP:-}" ]; then
     rm -f "$DEPLOY_COMPAT_TMP"
     DEPLOY_COMPAT_TMP=""
