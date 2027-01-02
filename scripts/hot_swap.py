@@ -20,6 +20,7 @@ import dataclasses
 import errno
 import fcntl
 import hashlib
+import inspect
 import json
 import os
 import pathlib
@@ -749,6 +750,31 @@ def _resolve_hook_phase_timeout(profile: dict, phase: str) -> float:
     return {"prepull": 1800.0, "rollback": 300.0}.get(phase, 900.0)
 
 
+def _resolve_plan_account_proxy(plan: SwapPlan, token_file: str = "") -> str:
+    acct_cfg = getattr(plan, "acct_cfg", None)
+    if not isinstance(acct_cfg, dict):
+        acct_cfg = {}
+    tf = str(token_file or "").strip()
+    if not tf:
+        raw_tf = str(acct_cfg.get("token_file") or "").strip()
+        if raw_tf:
+            exp_tf = os.path.expanduser(raw_tf)
+            tf = os.path.abspath(exp_tf) if os.path.isabs(exp_tf) else os.path.abspath(os.path.join(plan.ka_dir, exp_tf))
+        else:
+            tf = os.path.abspath(os.path.join(plan.ka_dir, "accounts", plan.account, ".config", "colab-cli", "token.json"))
+    cfg_p = os.environ.get("KA_PROFILES_FILE", "").strip() or os.path.join(plan.ka_dir, "profiles.json")
+    if os.path.exists(cfg_p):
+        return kestrel_common.resolve_account_proxy(
+            ka_dir=plan.ka_dir,
+            account=plan.account,
+            token_file=tf,
+            profiles_path=cfg_p,
+        )
+    if "proxy" in acct_cfg and acct_cfg.get("proxy") is not None:
+        return kestrel_common.validate_account_proxy(acct_cfg.get("proxy"))
+    return ""
+
+
 def _invoke_hook_phase(
     plan: SwapPlan,
     script_path: str,
@@ -761,6 +787,14 @@ def _invoke_hook_phase(
     has_phases, has_force, has_prof_arg = _inspect_hook_capabilities(script_path)
     if phase == "prepull" and not has_phases:
         return 0
+    try:
+        eff_proxy = _resolve_plan_account_proxy(plan)
+    except ValueError as exc:
+        err_line = f"[hot_swap] invalid account proxy for {plan.account}: {kestrel_common.redact_secrets_text(exc)}\n"
+        sys.stderr.write(err_line)
+        sys.stderr.flush()
+        plan.last_hook_stderr = err_line
+        return EXIT_VALIDATION
     cmd = [
         _resolve_python_bin(plan.ka_dir),
         script_path,
@@ -789,7 +823,7 @@ def _invoke_hook_phase(
     compat_file = ""
     env = dict(
         os.environ,
-        KESTREL_HOME=plan.ka_dir,
+        KESTREL_HOME=str(plan.ka_dir),
         KESTREL_HOT_SWAP="1",
         KESTREL_DEPLOY_PHASE=phase,
         KESTREL_PROFILE_ID=phase_profile_id,
@@ -801,6 +835,10 @@ def _invoke_hook_phase(
         KESTREL_COMPATIBLE_PROFILES_JSON="" if need_compat_file else compat_json,
         KESTREL_COMPATIBLE_PROFILES_FILE="",
     )
+    if eff_proxy:
+        env["KESTREL_ACCOUNT_PROXY"] = eff_proxy
+    else:
+        env.pop("KESTREL_ACCOUNT_PROXY", None)
     # Creation, write AND Popen live in one try/finally so ANY failure (including
     # a spawn error) still removes the secret-carrying spill file. tempfile.mkstemp
     # uses O_CREAT | O_EXCL (never follows symlinks, unique per call) and fchmod
@@ -1172,13 +1210,34 @@ def _wait_local_health(port: int, prof: dict) -> bool:
         time.sleep(0.35)
 
 
-def _load_colab_mcp(timeout: float, token_file: str, quota_project: str):
+def _load_colab_mcp(
+    timeout: float,
+    token_file: str,
+    quota_project: str,
+    proxy: str | None = None,
+):
     for bdir in (os.path.join(_REPO_ROOT, "bin"),):
         if os.path.isdir(bdir) and bdir not in sys.path:
             sys.path.insert(0, bdir)
     from colab_mcp import ColabMCP  # type: ignore
 
-    return ColabMCP(timeout=timeout, token_file=token_file, quota_project=quota_project)
+    return ColabMCP(timeout=timeout, token_file=token_file, quota_project=quota_project, proxy=proxy)
+
+
+def _invoke_colab_mcp(timeout: float, token_file: str, quota_project: str, proxy: str):
+    supports_proxy = True
+    side_eff = getattr(_load_colab_mcp, "side_effect", None)
+    sig_target = side_eff if callable(side_eff) else _load_colab_mcp
+    try:
+        sig = inspect.signature(sig_target)
+        supports_proxy = "proxy" in sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+        )
+    except (TypeError, ValueError):
+        supports_proxy = True
+    if supports_proxy or proxy:
+        return _load_colab_mcp(timeout, token_file, quota_project, proxy=proxy)
+    return _load_colab_mcp(timeout, token_file, quota_project)
 
 
 def _resolve_mcp_creds(plan: SwapPlan) -> tuple[str, str, bool]:
@@ -1212,7 +1271,8 @@ def _cleanup_swap_mcp_session(plan: SwapPlan) -> None:
         return
     mcp = None
     try:
-        mcp = _load_colab_mcp(8.0, tf, qp)
+        eff_proxy = _resolve_plan_account_proxy(plan, token_file=tf)
+        mcp = _invoke_colab_mcp(8.0, tf, qp, eff_proxy)
         mcp.call("delete_session", {"name": f"{plan.runtime}/sessions/{plan.swap_session_id}"})
     except Exception:
         pass
@@ -1228,7 +1288,8 @@ def _cleanup_remote_keepalive_rollback(plan: SwapPlan) -> None:
         return
     mcp = None
     try:
-        mcp = _load_colab_mcp(12.0, tf, qp)
+        eff_proxy = _resolve_plan_account_proxy(plan, token_file=tf)
+        mcp = _invoke_colab_mcp(12.0, tf, qp, eff_proxy)
         want_sess = f"{plan.runtime}/sessions/{plan.swap_session_id}"
         listed = mcp.call("list_sessions", {"parent": plan.runtime})
         sessions = listed.get("sessions") if isinstance(listed, dict) else []

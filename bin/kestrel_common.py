@@ -136,19 +136,25 @@ def _validate_proxy_host(host: str, *, is_bracketed_ipv6: bool) -> str:
         if "%" in host:
             raise ValueError("account proxy IPv6 host must not include zone id")
         try:
-            ipaddress.IPv6Address(host)
+            addr6 = ipaddress.IPv6Address(host)
         except ValueError as exc:
             raise ValueError("invalid IPv6 address in account proxy") from exc
+        if addr6.is_unspecified or (addr6.ipv4_mapped is not None and addr6.ipv4_mapped.is_unspecified):
+            raise ValueError("account proxy host must not be an unspecified address")
         return f"[{host}]"
     labels = host.split(".")
     if all(lbl.isdigit() for lbl in labels if lbl):
         try:
-            ipaddress.IPv4Address(host)
+            addr4 = ipaddress.IPv4Address(host)
         except ValueError as exc:
             raise ValueError("invalid IPv4 address in account proxy") from exc
+        if addr4.is_unspecified:
+            raise ValueError("account proxy host must not be an unspecified address")
         return host
     try:
-        ipaddress.IPv4Address(host)
+        addr4 = ipaddress.IPv4Address(host)
+        if addr4.is_unspecified:
+            raise ValueError("account proxy host must not be an unspecified address")
         return host
     except ValueError:
         pass
@@ -180,6 +186,8 @@ def validate_account_proxy(raw_proxy: object) -> str:
         raise ValueError("account proxy must not contain whitespace")
     if "@" in trimmed:
         raise ValueError("account proxy must not contain embedded userinfo credentials")
+    if "?" in trimmed or "#" in trimmed:
+        raise ValueError("account proxy must match http(s)://<host>:<port> without path, query, or fragment")
     if "://" not in trimmed:
         raise ValueError("account proxy must start with http:// or https://")
     parts = urllib.parse.urlsplit(trimmed)
@@ -250,33 +258,31 @@ def _locate_profiles_for_proxy(
     token_file: str | None,
     profiles_path: str | None,
 ) -> tuple[str, str, str]:
+    explicit_ka = (
+        os.path.abspath(os.path.expanduser(str(ka_dir).strip()))
+        if (ka_dir is not None and str(ka_dir).strip())
+        else ""
+    )
+    raw_env_ka = (os.environ.get("KESTREL_HOME") or os.environ.get("KA_DIR") or "").strip()
+    env_ka = os.path.abspath(os.path.expanduser(raw_env_ka)) if raw_env_ka else ""
     if profiles_path is not None and str(profiles_path).strip():
         cfg_p = os.path.abspath(os.path.expanduser(str(profiles_path).strip()))
-        eff_ka = (
-            os.path.abspath(os.path.expanduser(str(ka_dir).strip()))
-            if (ka_dir is not None and str(ka_dir).strip())
-            else os.path.dirname(cfg_p)
-        )
+        eff_ka = explicit_ka or os.path.dirname(cfg_p)
         return eff_ka, cfg_p, ""
-    if ka_dir is not None and str(ka_dir).strip():
-        eff_ka = os.path.abspath(os.path.expanduser(str(ka_dir).strip()))
-        env_pf = os.environ.get("KA_PROFILES_FILE", "").strip()
-        if env_pf and os.path.dirname(os.path.abspath(os.path.expanduser(env_pf))) == eff_ka:
-            return eff_ka, os.path.abspath(os.path.expanduser(env_pf)), ""
-        return eff_ka, os.path.join(eff_ka, "profiles.json"), ""
+    env_pf = os.environ.get("KA_PROFILES_FILE", "").strip()
+    if env_pf:
+        cfg_p = os.path.abspath(os.path.expanduser(env_pf))
+        eff_ka = explicit_ka or env_ka or os.path.dirname(cfg_p)
+        return eff_ka, cfg_p, ""
+    if explicit_ka:
+        return explicit_ka, os.path.join(explicit_ka, "profiles.json"), ""
     inferred_acct = ""
     if token_file is not None and str(token_file).strip():
         inf_ka, inf_pf, inferred_acct = _infer_profiles_from_token_path(str(token_file))
         if inf_pf:
             return inf_ka, inf_pf, inferred_acct
-    env_pf = os.environ.get("KA_PROFILES_FILE", "").strip()
-    if env_pf:
-        cfg_p = os.path.abspath(os.path.expanduser(env_pf))
-        return os.path.dirname(cfg_p), cfg_p, inferred_acct
-    env_ka = (os.environ.get("KESTREL_HOME") or os.environ.get("KA_DIR") or "").strip()
     if env_ka:
-        eff_ka = os.path.abspath(os.path.expanduser(env_ka))
-        return eff_ka, os.path.join(eff_ka, "profiles.json"), inferred_acct
+        return env_ka, os.path.join(env_ka, "profiles.json"), inferred_acct
     return "", "", inferred_acct
 
 
@@ -326,6 +332,7 @@ def resolve_account_proxy(
         tf_abs = os.path.abspath(os.path.expanduser(str(token_file).strip()))
         tf_real = os.path.realpath(tf_abs)
         base_ka = eff_ka or os.path.dirname(cfg_p)
+        matched: list[tuple[str, str]] = []
         for aid_raw, entry in accts.items():
             aid = str(aid_raw or "").strip()
             if not aid:
@@ -336,7 +343,15 @@ def resolve_account_proxy(
                 continue
             cand_abs = _normalize_acct_token_candidate(base_ka, aid, entry.get("token_file"))
             if cand_abs == tf_abs or os.path.realpath(cand_abs) == tf_real:
-                return validate_account_proxy(entry.get("proxy"))
+                matched.append((aid, validate_account_proxy(entry.get("proxy"))))
+        if matched:
+            unique_proxies = {px for _, px in matched}
+            if len(unique_proxies) > 1:
+                names = ", ".join(aid for aid, _ in matched)
+                raise ValueError(
+                    f"ambiguous token_file {tf_abs} shared by accounts ({names}) with conflicting proxy settings"
+                )
+            return matched[0][1]
         if inferred_acct and inferred_acct in accts:
             entry = accts[inferred_acct]
             if not isinstance(entry, dict):

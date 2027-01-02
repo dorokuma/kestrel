@@ -750,7 +750,8 @@ def main(argv: list[str] | None = None) -> int:
             return 2
     eff_acct = str(ns.account or "").strip() or _llama._resolve_default_account()
     token_file, quota_project, tier = _llama.resolve_account_credentials(eff_acct)
-    mcp = _llama._load_colab_mcp_client(token_file, quota_project)
+    acct_proxy = _llama._resolve_hook_account_proxy(eff_acct, token_file=token_file)
+    mcp = _llama._load_colab_mcp_client(token_file, quota_project, proxy=acct_proxy)
     session = ""
     try:
         session = _llama.ensure_hook_session(mcp, str(ns.runtime), session_id=(os.environ.get("KESTREL_MCP_SESSION_ID") or (f"swap-{ns.slot}" if ns.slot else "kestrel-hook")))

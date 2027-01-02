@@ -26,6 +26,7 @@ import fcntl
 import json
 import os
 import pathlib
+import re
 import subprocess
 import sys
 import tempfile
@@ -39,6 +40,22 @@ import kestrel_common  # noqa: E402
 SCOPE = "https://www.googleapis.com/auth/colaboratory"
 MIN_FRESH_SECONDS = 300.0
 _CRED_FIELDS = ("token", "refresh_token", "token_uri", "client_id", "client_secret", "scopes", "expiry")
+_OBJ_ADDR_RE = re.compile(r"(?i)(?:\s+object)?\s+at\s+0x[0-9a-f]+\b")
+_HEX_ADDR_RE = re.compile(r"(?i)\b0x[0-9a-f]+\b")
+
+
+def _sanitize_transport_error(exc: object) -> str:
+    cleaned = kestrel_common.redact_secrets_text(str(exc))
+    cleaned = _OBJ_ADDR_RE.sub("", cleaned)
+    return _HEX_ADDR_RE.sub("<addr>", cleaned)
+
+
+def _configure_requests_session(sess: object, eff_proxy: str) -> None:
+    sess.trust_env = False  # type: ignore[attr-defined]
+    ca_bundle = (os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE") or "").strip()
+    if ca_bundle:
+        sess.verify = ca_bundle  # type: ignore[attr-defined]
+    sess.proxies = {"http": eff_proxy, "https": eff_proxy} if eff_proxy else {}  # type: ignore[attr-defined]
 
 
 class ColabTokenError(RuntimeError):
@@ -226,21 +243,15 @@ def access_token(
             return str(getattr(creds, "token"))
         try:
             with requests.Session() as sess:
-                if eff_proxy:
-                    sess.trust_env = False
-                    sess.proxies = {"http": eff_proxy, "https": eff_proxy}
+                _configure_requests_session(sess, eff_proxy)
                 req_obj = _build_auth_request(google.auth.transport.requests.Request, sess)
                 creds.refresh(req_obj)  # type: ignore[attr-defined]
         except RefreshError as exc:
             raise ColabTokenError(
-                kestrel_common.redact_secrets_text(
-                    f"Colab CLI login expired ({exc}); run: colab --auth oauth2 sessions"
-                )
+                f"Colab CLI login expired ({kestrel_common.redact_secrets_text(exc)}); run: colab --auth oauth2 sessions"
             ) from exc
         except (transport_err_cls, requests.exceptions.RequestException, ValueError) as exc:
-            raise ColabTokenError(
-                kestrel_common.redact_secrets_text(f"token refresh transport error: {exc}")
-            ) from exc
+            raise ColabTokenError(f"token refresh transport error: {_sanitize_transport_error(exc)}") from exc
         tok = str(getattr(creds, "token", "") or "").strip()
         if not tok:
             raise ColabTokenError(f"OAuth refresh returned empty access token for {tf}")

@@ -90,7 +90,7 @@ Edit `profiles.json` to list one or more accounts (Free, Pro, or Ultra) and set 
 
 Keep `slot_prefix` and `slot` lowercase with letters, digits, and hyphens, starting with a letter (if a name starts with a digit or includes underscores, Kestrel normalizes it automatically into a valid Colab session ID).
 
-An account entry may also set an optional `"proxy": "http://127.0.0.1:13128"` (`http://` or `https://` without embedded credentials) to route all Google OAuth, Colab MCP, and `colab usage` requests for that account through an HTTP proxy (aborting on proxy errors instead of falling back to direct), while accounts without `proxy`, local `127.0.0.1` health checks, and Telegram API calls connect directly.
+An account entry may also set an optional `"proxy": "http://127.0.0.1:8080"` (`http://` or `https://` without embedded credentials) to route all Google OAuth, Colab MCP, and `colab usage` requests for that account through an HTTP proxy (aborting on proxy errors instead of falling back to direct), while accounts without `proxy`, local `127.0.0.1` health checks, and Telegram API calls connect directly.
 
 ### 3. Sign in to isolated Colab OAuth sessions
 

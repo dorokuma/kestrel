@@ -24,6 +24,7 @@ from __future__ import annotations
 import dataclasses
 import fcntl
 import io
+import ipaddress
 import json
 import os
 import pathlib
@@ -32,6 +33,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 
 _BIN_DIR = os.path.dirname(os.path.abspath(__file__))
 if _BIN_DIR not in sys.path:
@@ -299,18 +301,84 @@ def _resolve_account_paths(
     return ka_path, acct_home, canonical_token
 
 
+_FALLBACK_HOST_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_FALLBACK_IPV6_NETLOC_RE = re.compile(r"^\[([^\]]+)\]:([0-9]{1,5})$")
+_FALLBACK_HOST_NETLOC_RE = re.compile(r"^([^:\[\]/\s]+):([0-9]{1,5})$")
+
+
+def _fallback_validate_proxy_host(host: str, *, is_bracketed_ipv6: bool) -> str:
+    if is_bracketed_ipv6:
+        if "%" in host:
+            raise ValueError("account proxy IPv6 host must not include zone id")
+        try:
+            addr6 = ipaddress.IPv6Address(host)
+        except ValueError as exc:
+            raise ValueError("invalid IPv6 address in account proxy") from exc
+        if addr6.is_unspecified or (addr6.ipv4_mapped is not None and addr6.ipv4_mapped.is_unspecified):
+            raise ValueError("account proxy host must not be an unspecified address")
+        return f"[{host}]"
+    labels = host.split(".")
+    if all(lbl.isdigit() for lbl in labels if lbl):
+        try:
+            addr4 = ipaddress.IPv4Address(host)
+        except ValueError as exc:
+            raise ValueError("invalid IPv4 address in account proxy") from exc
+        if addr4.is_unspecified:
+            raise ValueError("account proxy host must not be an unspecified address")
+        return host
+    try:
+        addr4 = ipaddress.IPv4Address(host)
+        if addr4.is_unspecified:
+            raise ValueError("account proxy host must not be an unspecified address")
+        return host
+    except ValueError:
+        pass
+    if len(host) > 253 or not labels or any(not _FALLBACK_HOST_LABEL_RE.match(lbl) for lbl in labels):
+        raise ValueError("invalid hostname in account proxy")
+    if len(labels) > 1 and labels[-1].isdigit():
+        raise ValueError("invalid top-level label in account proxy hostname")
+    return host
+
+
 def _fallback_validate_proxy(raw_proxy: object) -> str:
     if raw_proxy is None:
         return ""
-    if not isinstance(raw_proxy, str) or any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw_proxy):
-        raise ValueError("invalid account proxy")
+    if not isinstance(raw_proxy, str):
+        raise ValueError("account proxy must be a string")
+    if any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw_proxy):
+        raise ValueError("account proxy must not contain control or newline characters")
     s = raw_proxy.strip(" ")
     if not s:
         return ""
-    m = re.match(r"^(https?)://(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+):([0-9]{1,5})$", s)
-    if not m or not (1 <= int(m.group(3)) <= 65535):
-        raise ValueError("invalid account proxy")
-    return f"{m.group(1).lower()}://{m.group(2)}:{int(m.group(3))}"
+    if any(ch.isspace() for ch in s):
+        raise ValueError("account proxy must not contain whitespace")
+    if "@" in s:
+        raise ValueError("account proxy must not contain embedded userinfo credentials")
+    if "?" in s or "#" in s:
+        raise ValueError("account proxy must match http(s)://<host>:<port> without path, query, or fragment")
+    if "://" not in s:
+        raise ValueError("account proxy must start with http:// or https://")
+    parts = urllib.parse.urlsplit(s)
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError(f"unsupported account proxy scheme {scheme!r}; expected http:// or https://")
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise ValueError("account proxy must not contain embedded userinfo credentials")
+    if parts.path or parts.query or parts.fragment:
+        raise ValueError("account proxy must match http(s)://<host>:<port> without path, query, or fragment")
+    m6 = _FALLBACK_IPV6_NETLOC_RE.match(parts.netloc)
+    if m6:
+        raw_host, port_s, is_v6 = m6.group(1), m6.group(2), True
+    else:
+        mh = _FALLBACK_HOST_NETLOC_RE.match(parts.netloc)
+        if not mh:
+            raise ValueError("account proxy must include an explicit host and numeric port (1..65535)")
+        raw_host, port_s, is_v6 = mh.group(1), mh.group(2), False
+    port = int(port_s)
+    if not (1 <= port <= 65535):
+        raise ValueError("account proxy port out of range (1..65535)")
+    host_out = _fallback_validate_proxy_host(raw_host, is_bracketed_ipv6=is_v6)
+    return f"{scheme}://{host_out}:{port}"
 
 
 def _redact_err(exc: object) -> str:
@@ -327,7 +395,14 @@ def _load_accounts_strict(profiles_path: str) -> dict[str, object]:
     fn = getattr(kestrel_common, "_load_accounts_map_strict", None)
     if callable(fn):
         return fn(profiles_path)
-    parsed = json.loads(pathlib.Path(profiles_path).read_text(encoding="utf-8"))
+    try:
+        raw_text = pathlib.Path(profiles_path).read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(_redact_err(f"failed to read profiles.json at {profiles_path}: {exc}")) from exc
+    try:
+        parsed = json.loads(raw_text)
+    except ValueError as exc:
+        raise ValueError(_redact_err(f"corrupted JSON in {profiles_path}: {exc}")) from exc
     if not isinstance(parsed, dict):
         raise ValueError(f"profiles.json root at {profiles_path} must be a JSON object")
     accts = parsed.get("accounts")

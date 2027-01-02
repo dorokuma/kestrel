@@ -90,7 +90,7 @@ KESTREL_IDLE_SHUTDOWN_GRACE_SEC=300
 
 建议 `slot_prefix` 与 `slot` 以小写字母开头，仅使用小写字母、数字和连字符（若以数字开头或含下划线，Kestrel 会自动规整为合法的 Colab 会话 ID）。
 
-账号条目还可按需填写可选字段 `"proxy": "http://127.0.0.1:13128"`（仅支持不含账号密码的 `http://` 或 `https://` 地址），使该账号的 Google OAuth 刷新、Colab MCP 与 `colab usage` 请求全部经由指定 HTTP 代理转发（代理异常或配置错误时直接中止报错，不会回退直连），未配置 `proxy` 的其他账号、本地 `127.0.0.1` 健康探测与 Telegram 接口请求仍保持原生直连。
+账号条目还可按需填写可选字段 `"proxy": "http://127.0.0.1:8080"`（仅支持不含账号密码的 `http://` 或 `https://` 地址），使该账号的 Google OAuth 刷新、Colab MCP 与 `colab usage` 请求全部经由指定 HTTP 代理转发（代理异常或配置错误时直接中止报错，不会回退直连），未配置 `proxy` 的其他账号、本地 `127.0.0.1` 健康探测与 Telegram 接口请求仍保持原生直连。
 
 ### 3. 登录各账号的独立 Colab OAuth 会话
 

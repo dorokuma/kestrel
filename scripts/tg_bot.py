@@ -3562,6 +3562,20 @@ def _resolve_hw_probe_port(slot: str, profile: dict) -> int:
     return 0 if _profile_uses_no_tunnel(profile) else 18090
 
 
+def _resolve_hw_stats_proxy(profile: dict, acct: str, token_path: str) -> str:
+    if "proxy" in profile and profile.get("proxy") is not None:
+        explicit_px = kestrel_common.validate_account_proxy(profile.get("proxy"))
+        if explicit_px:
+            return explicit_px
+    cfg_p = _resolve_ka_file(None, PROFILES_FILE, "profiles.json")
+    return kestrel_common.resolve_account_proxy(
+        ka_dir=KA_DIR,
+        account=acct or None,
+        token_file=token_path,
+        profiles_path=cfg_p if os.path.exists(cfg_p) else None,
+    )
+
+
 def fetch_hw_stats(profile: dict, token: str = "", chat_id: str = "") -> dict:
     """Read-only hardware stats for the profile's slot; reuses the bound runtime session.
 
@@ -3584,22 +3598,7 @@ def fetch_hw_stats(profile: dict, token: str = "", chat_id: str = "") -> dict:
     quota_project = str(profile.get("quota_project") or acct_cfg.get("quota_project") or "").strip()
 
     try:
-        if "proxy" in profile and profile.get("proxy") is not None and str(profile.get("proxy") or "").strip():
-            eff_proxy = kestrel_common.validate_account_proxy(profile.get("proxy"))
-        elif acct in all_accts:
-            eff_proxy = kestrel_common.validate_account_proxy(
-                profile.get("proxy") if ("proxy" in profile and profile.get("proxy") is not None) else acct_cfg.get("proxy")
-            )
-        else:
-            cfg_p = _resolve_ka_file(None, PROFILES_FILE, "profiles.json")
-            eff_proxy = kestrel_common.resolve_account_proxy(
-                ka_dir=KA_DIR,
-                account=acct if acct != "default" else None,
-                token_file=token_path,
-                profiles_path=cfg_p if os.path.exists(cfg_p) else None,
-            )
-            if not eff_proxy and "proxy" in profile and profile.get("proxy") is not None:
-                eff_proxy = kestrel_common.validate_account_proxy(profile.get("proxy"))
+        eff_proxy = _resolve_hw_stats_proxy(profile, acct, token_path)
         mcp = _invoke_colab_mcp_loader(
             timeout=25.0,
             token_file=token_path,
@@ -4001,7 +4000,6 @@ def _resolve_discovered_slot_account(
         "max_slots": 4,
         "quota_project": str(td.get("quota_project", "")),
         "token_file": _normalize_account_token_file(aid),
-        "proxy": "",
     }
 
 
@@ -4229,8 +4227,10 @@ def _fetch_all_hw_stats_uncached(profile: dict, token: str = "", chat_id: str = 
         p_stub = {
             "slot": sinfo["slot"], "account": sinfo["account"], "tier": sinfo["tier"],
             "local_port": s_port, "token_file": sinfo["token_file"],
-            "quota_project": sinfo["quota_project"], "proxy": sinfo.get("proxy", ""),
+            "quota_project": sinfo["quota_project"],
         }
+        if str(sinfo.get("proxy") or "").strip():
+            p_stub["proxy"] = sinfo["proxy"]
         st = fetch_hw_stats(p_stub, token=token, chat_id=chat_id)
         return {
             "slot": sinfo["slot"], "account": sinfo["account"], "tier": sinfo["tier"],
@@ -7572,8 +7572,30 @@ def dispatch_slot_hot_swap(
     ]
     if force:
         cmd.append("--force")
+    cfg_p = _resolve_ka_file(None, PROFILES_FILE, "profiles.json")
+    try:
+        swap_proxy = kestrel_common.resolve_account_proxy(
+            ka_dir=KA_DIR,
+            account=str(sinfo.get("account") or "").strip() or None,
+            token_file=str(sinfo.get("token_file") or "").strip() or None,
+            profiles_path=cfg_p if os.path.exists(cfg_p) else None,
+        )
+    except ValueError as exc:
+        err_clean = sanitize(str(exc), token, chat_id, 200, plain_text=True)
+        return {
+            "ok": False,
+            "msg": f"❌ 账号代理配置异常，已中止切换：<code>{esc(err_clean)}</code>",
+            "toast": "❌ 账号代理配置异常",
+        }
+    swap_env = dict(os.environ)
+    swap_env["KESTREL_HOME"] = str(KA_DIR)
+    if swap_proxy:
+        swap_env["KESTREL_ACCOUNT_PROXY"] = swap_proxy
+    else:
+        swap_env.pop("KESTREL_ACCOUNT_PROXY", None)
     proc = subprocess.Popen(
         cmd,
+        env=swap_env,
         start_new_session=True,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,

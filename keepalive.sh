@@ -838,7 +838,10 @@ log "keepalive start pid $$ machines=[$MACHINES] interval ${INT}s gen=$MY_GEN tr
 
 is_auth_err(){
   local t; t=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
-  echo "$t" | grep -qE 'auth|unauthor|401|403|invalid.?token|not logged|credentials|refresh.*fail|login required'
+  if printf '%s\n' "$t" | grep -qE 'token (refresh|\*\*\*) transport error|proxy transport error|proxyerror|cannot connect to proxy|unable to connect to proxy|tunnel connection failed|http transport error|proxy authentication required|(^|[^0-9a-z_])407([^0-9a-z_]|$)'; then
+    return 1
+  fi
+  printf '%s\n' "$t" | grep -qE '(^|[^0-9a-z_])(401|403)([^0-9a-z_]|$)|unauthor|unauthenticated|invalid_grant|invalid_client|access_token_scope_insufficient|authentication failed|auth(entication)? error|not authenticated|not logged|login required|login expired|no colab cli login|re-?login|reauth|invalid[ _-]?token|token.*expired|credentials?.*invalid|invalid credentials?|failed to load colab cli credentials|lacks the .* scope|oauth refresh (failed|returned empty)|token refresh failed'
 }
 
 runtime_listed(){
@@ -870,7 +873,7 @@ classify_probe_error(){
   local rc="$1" err="$2"
   echo "$err"
   if is_auth_err "$err"; then return 3; fi
-  if [ "$rc" -eq 124 ] || printf '%s' "$err" | grep -qiE 'HTTP 429|\b429\b|too many requests|rate[- ]?limit|per[- ]minute|requests per|execute code requests|quota exceeded.*(per|request)|no json-rpc result in sse|5[0-9][0-9]|timeout|temporar|connection reset|unavailable|network|deadline_exceeded'; then
+  if [ "$rc" -eq 124 ] || printf '%s\n' "$err" | grep -qiE 'HTTP 429|\b429\b|too many requests|rate[- ]?limit|per[- ]minute|requests per|execute code requests|quota exceeded.*(per|request)|no json-rpc result in sse|token (refresh|\*\*\*) transport error|proxy transport error|proxyerror|cannot connect to proxy|unable to connect to proxy|tunnel connection failed|http transport error|proxy authentication required|(^|[^0-9a-z_])407([^0-9a-z_]|$)|connection refused|5[0-9][0-9]|timeout|temporar|connection reset|unavailable|network|deadline_exceeded'; then
     return 2
   fi
   return 1

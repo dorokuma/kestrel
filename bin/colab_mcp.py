@@ -73,6 +73,10 @@ _DEADLINE_RE = re.compile(r"\bDEADLINE_EXCEEDED\b")
 _TRANSIENT_UNAVAILABLE_RE = re.compile(
     r"(?<!GPU_)(?<!TPU_)\bUNAVAILABLE\b|(?i:\b(?:currently|service|temporarily)\s+unavailable\b)"
 )
+_PROXY_ERR_RE = re.compile(
+    r"(?i)proxy transport error:|unable to connect to proxy|cannot connect to proxy|"
+    r"tunnel connection failed|\bproxyerror\b"
+)
 
 def sanitize_error_text(text: object) -> str:
     """Mask credential-shaped secrets before error text reaches stderr or logs.
@@ -98,9 +102,11 @@ def _extract_error_lead(text: str) -> str:
 
 def is_rate_limit_error_text(text: str, tool_name: str = "") -> bool:
     raw = str(text or "").strip()
-    if not raw:
+    if not raw or _PROXY_ERR_RE.search(raw):
         return False
     lead = _extract_error_lead(raw)
+    if _PROXY_ERR_RE.search(lead):
+        return False
     if _PERMANENT_NON_RATE_PREFIX_RE.match(raw) or _PERMANENT_NON_RATE_PREFIX_RE.match(lead):
         return False
     if _NON_RATE_QUOTA_RE.search(raw) or _NON_RATE_QUOTA_RE.search(lead):
@@ -117,9 +123,11 @@ def _matches_head_or_lead(pattern: re.Pattern[str], raw: str, lead: str) -> bool
 
 def is_reattachable_error_text(text: str, tool_name: str = "") -> bool:
     raw = str(text or "").strip()
-    if not raw:
+    if not raw or _PROXY_ERR_RE.search(raw):
         return False
     lead = _extract_error_lead(raw)
+    if _PROXY_ERR_RE.search(lead):
+        return False
     if _matches_head_or_lead(_PERMANENT_NON_RATE_PREFIX_RE, raw, lead):
         return False
     if is_rate_limit_error_text(raw, tool_name=tool_name):
@@ -320,11 +328,16 @@ class ToolError(RuntimeError):
         tool_name: str = "",
         *,
         reattach: bool | None = None,
+        rate_limited: bool | None = None,
     ):
         super().__init__(text)
         self.tool_name = tool_name
         self.reattach = is_reattachable_error_text(text, tool_name=tool_name) if reattach is None else bool(reattach)
-        self.rate_limited = is_rate_limit_error_text(text, tool_name=tool_name)
+        self.rate_limited = (
+            is_rate_limit_error_text(text, tool_name=tool_name)
+            if rate_limited is None
+            else bool(rate_limited)
+        )
         self.retry_after = retry_after
 
 
@@ -466,9 +479,11 @@ class ColabMCP:
                 reattach=False,
             ) from exc
         self.session = requests.Session()
-        if self.proxy:
-            self.session.trust_env = False
-            self.session.proxies = {"http": self.proxy, "https": self.proxy}
+        self.session.trust_env = False
+        ca_bundle = (os.environ.get("REQUESTS_CA_BUNDLE") or os.environ.get("CURL_CA_BUNDLE") or "").strip()
+        if ca_bundle:
+            self.session.verify = ca_bundle
+        self.session.proxies = {"http": self.proxy, "https": self.proxy} if self.proxy else {}
         self.session.headers.update(
             {
                 **_call_token_headers(
@@ -536,9 +551,23 @@ class ColabMCP:
                     return self._decode_rpc_response(resp, req_id, tool_name=tool_name)
             except requests.exceptions.ProxyError as exc:
                 raise ToolError(
-                    sanitize_error_text(f"proxy transport error: {exc}"),
+                    f"proxy transport error: {sanitize_error_text(exc)}",
                     tool_name=tool_name,
                     reattach=False,
+                    rate_limited=False,
+                ) from exc
+            except requests.exceptions.ConnectTimeout as exc:
+                if self.proxy:
+                    raise ToolError(
+                        f"proxy transport error: {sanitize_error_text(exc)}",
+                        tool_name=tool_name,
+                        reattach=False,
+                        rate_limited=False,
+                    ) from exc
+                raise ToolError(
+                    sanitize_error_text(f"{type(exc).__name__}: {exc}"),
+                    tool_name=tool_name,
+                    reattach=True,
                 ) from exc
             except (
                 requests.exceptions.ReadTimeout,

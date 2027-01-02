@@ -2284,6 +2284,9 @@ def _effective_profiles_path(explicit: str | None = None) -> str:
         return explicit
     if PROFILES_PATH != _DEFAULT_PROFILES_PATH:
         return PROFILES_PATH
+    env_pf = os.environ.get("KA_PROFILES_FILE", "").strip()
+    if env_pf:
+        return os.path.abspath(os.path.expanduser(env_pf))
     return os.path.join(_effective_ka_dir(), "profiles.json")
 
 
@@ -2744,13 +2747,48 @@ def build_cli_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _load_colab_mcp_client(token_file: str, quota_project: str):
+def _resolve_hook_account_proxy(
+    account: str = "",
+    token_file: str = "",
+    profiles_path: str | None = None,
+    proxy: str | None = None,
+) -> str:
+    if proxy is not None:
+        return kestrel_common.validate_account_proxy(proxy)
+    ka_dir = _effective_ka_dir()
+    cfg_p = _effective_profiles_path(profiles_path)
+    if cfg_p and os.path.exists(cfg_p):
+        return kestrel_common.resolve_account_proxy(
+            ka_dir=ka_dir,
+            account=account or None,
+            token_file=token_file or None,
+            profiles_path=cfg_p,
+        )
+    inf_ka, inf_cfg, _ = kestrel_common._locate_profiles_for_proxy(None, token_file or None, None)
+    if inf_cfg and os.path.exists(inf_cfg):
+        return kestrel_common.resolve_account_proxy(
+            ka_dir=inf_ka or None,
+            account=account or None,
+            token_file=token_file or None,
+            profiles_path=inf_cfg,
+        )
+    return kestrel_common.resolve_effective_account_proxy(
+        None,
+        ka_dir=ka_dir,
+        account=account or None,
+        token_file=token_file or None,
+        profiles_path=None,
+    )
+
+
+def _load_colab_mcp_client(token_file: str, quota_project: str, proxy: str | None = None):
     bin_dir = os.path.join(_REPO_ROOT, "bin")
     if bin_dir not in sys.path:
         sys.path.insert(0, bin_dir)
     from colab_mcp import ColabMCP  # type: ignore
 
-    return ColabMCP(timeout=320.0, token_file=token_file, quota_project=quota_project)
+    eff_proxy = _resolve_hook_account_proxy(token_file=token_file, proxy=proxy)
+    return ColabMCP(timeout=320.0, token_file=token_file, quota_project=quota_project, proxy=eff_proxy)
 
 
 def _safe_cleanup_hook_mcp(mcp: object, session: str, phase: str) -> None:
@@ -2835,7 +2873,8 @@ def main(argv: list[str] | None = None) -> int:
     yaml_text, active_mid, specs_manifest = _prepare_swap_yaml_and_manifest(active_pid, compat_map, phase)
 
     token_file, quota_project, tier = resolve_account_credentials(eff_acct)
-    mcp = _load_colab_mcp_client(token_file, quota_project)
+    acct_proxy = _resolve_hook_account_proxy(eff_acct, token_file=token_file)
+    mcp = _load_colab_mcp_client(token_file, quota_project, proxy=acct_proxy)
     session = ""
     try:
         session = ensure_hook_session(mcp, str(ns.runtime).strip(), session_id=_resolve_hook_session_id(ns.slot))
