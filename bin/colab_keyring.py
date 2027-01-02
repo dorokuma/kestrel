@@ -24,6 +24,7 @@ from __future__ import annotations
 import dataclasses
 import fcntl
 import io
+import json
 import os
 import pathlib
 import re
@@ -32,7 +33,22 @@ import subprocess
 import sys
 import tempfile
 
+_BIN_DIR = os.path.dirname(os.path.abspath(__file__))
+if _BIN_DIR not in sys.path:
+    sys.path.insert(0, _BIN_DIR)
+import kestrel_common  # noqa: E402
+
 SAFE_ID_RE = re.compile(r"^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9._-]{0,31}$")
+_PROXY_ENV_KEYS = (
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+)
+_LOCAL_NO_PROXY = "127.0.0.1,localhost,::1"
+_SCRATCH_CLI_SETTINGS_BYTES = b'{"enable_update_check": false}\n'
 
 try:
     from keyring.backend import KeyringBackend  # type: ignore[import-not-found]
@@ -251,6 +267,7 @@ def _create_invocation_scratch_home(acct_home: pathlib.Path, eff_uid: int) -> tu
     scratch_state = cli_home / ".local" / "state"
     for d in (cli_home, scratch_xdg, scratch_cfg, scratch_data, scratch_cache, scratch_state):
         _ensure_dir_0700(d)
+    _atomic_write_0600(scratch_cfg / "settings.json", _SCRATCH_CLI_SETTINGS_BYTES)
     xdg_env = {
         "HOME": str(cli_home),
         "XDG_CONFIG_HOME": str(scratch_xdg),
@@ -282,11 +299,93 @@ def _resolve_account_paths(
     return ka_path, acct_home, canonical_token
 
 
+def _fallback_validate_proxy(raw_proxy: object) -> str:
+    if raw_proxy is None:
+        return ""
+    if not isinstance(raw_proxy, str) or any(ord(c) < 0x20 or ord(c) == 0x7F for c in raw_proxy):
+        raise ValueError("invalid account proxy")
+    s = raw_proxy.strip(" ")
+    if not s:
+        return ""
+    m = re.match(r"^(https?)://(\[[0-9A-Fa-f:]+\]|[A-Za-z0-9.-]+):([0-9]{1,5})$", s)
+    if not m or not (1 <= int(m.group(3)) <= 65535):
+        raise ValueError("invalid account proxy")
+    return f"{m.group(1).lower()}://{m.group(2)}:{int(m.group(3))}"
+
+
+def _redact_err(exc: object) -> str:
+    fn = getattr(kestrel_common, "redact_secrets_text", None)
+    return fn(exc) if callable(fn) else str(exc)
+
+
+def _validate_proxy_strict(raw_proxy: object) -> str:
+    fn = getattr(kestrel_common, "validate_account_proxy", None)
+    return fn(raw_proxy) if callable(fn) else _fallback_validate_proxy(raw_proxy)
+
+
+def _load_accounts_strict(profiles_path: str) -> dict[str, object]:
+    fn = getattr(kestrel_common, "_load_accounts_map_strict", None)
+    if callable(fn):
+        return fn(profiles_path)
+    parsed = json.loads(pathlib.Path(profiles_path).read_text(encoding="utf-8"))
+    if not isinstance(parsed, dict):
+        raise ValueError(f"profiles.json root at {profiles_path} must be a JSON object")
+    accts = parsed.get("accounts")
+    if accts is None:
+        return {}
+    if not isinstance(accts, dict):
+        raise ValueError(f"profiles.json 'accounts' at {profiles_path} must be a JSON object")
+    return accts
+
+
+def _resolve_cli_account_proxy(
+    ka_path: pathlib.Path,
+    acct: str,
+    canonical_token: pathlib.Path,
+    src_env: dict[str, str],
+    proxy: str | None,
+) -> str:
+    if proxy is not None:
+        return _validate_proxy_strict(proxy)
+    acct_clean = str(acct or "").strip()
+    profiles_path = src_env.get("KA_PROFILES_FILE", "").strip() or str(ka_path / "profiles.json")
+    if os.path.exists(profiles_path):
+        accts = _load_accounts_strict(profiles_path)
+        if acct_clean in accts:
+            entry = accts[acct_clean]
+            if not isinstance(entry, dict):
+                raise ValueError(f"invalid account entry for {acct_clean!r} in {profiles_path}")
+            return _validate_proxy_strict(entry.get("proxy"))
+        res_fn = getattr(kestrel_common, "resolve_account_proxy", None)
+        if callable(res_fn):
+            by_tf = res_fn(
+                ka_dir=str(ka_path),
+                account=acct_clean,
+                token_file=str(canonical_token),
+                profiles_path=profiles_path,
+            )
+            if by_tf:
+                return by_tf
+    eff_fn = getattr(kestrel_common, "resolve_effective_account_proxy", None)
+    if callable(eff_fn):
+        return eff_fn(
+            None,
+            ka_dir=str(ka_path),
+            account=acct_clean,
+            token_file=str(canonical_token),
+            profiles_path=profiles_path if os.path.exists(profiles_path) else None,
+            env=src_env,
+        )
+    raw_env_px = src_env.get("KESTREL_ACCOUNT_PROXY")
+    return _validate_proxy_strict(raw_env_px) if raw_env_px else ""
+
+
 def _build_cli_exec_env(
     ka_path: pathlib.Path,
     src_env: dict[str, str],
     xdg_env: dict[str, str],
     canonical_token: pathlib.Path,
+    eff_proxy: str = "",
 ) -> dict[str, str]:
     bin_dir = str(pathlib.Path(__file__).resolve().parent)
     if (ka_path / "bin" / "colab_keyring.py").is_file():
@@ -294,6 +393,16 @@ def _build_cli_exec_env(
     env = dict(src_env)
     env.pop("COLAB_TOKEN_FILE", None)
     env.pop("COLAB_CLI_CONFIG_DIR", None)
+    if eff_proxy:
+        env["KESTREL_ACCOUNT_PROXY"] = eff_proxy
+        for key in _PROXY_ENV_KEYS:
+            env[key] = eff_proxy
+        env["NO_PROXY"] = _LOCAL_NO_PROXY
+        env["no_proxy"] = _LOCAL_NO_PROXY
+    else:
+        env.pop("KESTREL_ACCOUNT_PROXY", None)
+        for key in _PROXY_ENV_KEYS:
+            env.pop(key, None)
     env.update(xdg_env)
     env["COLAB_CLI_TOKEN"] = str(canonical_token)
     env["PYTHON_KEYRING_BACKEND"] = "colab_keyring.AccountFileKeyring"
@@ -308,11 +417,13 @@ def prepare_colab_cli_env(
     token_file: str = "",
     base_env: dict[str, str] | None = None,
     uid: int | None = None,
+    proxy: str | None = None,
 ) -> tuple[dict[str, str], ColabCliSyncContext]:
     """Lock `<canonical_token>.lock` and prepare an isolated per-invocation scratch HOME."""
     src_env = dict(os.environ if base_env is None else base_env)
     eff_uid = os.geteuid() if uid is None else int(uid)
     ka_path, acct_home, canonical_token = _resolve_account_paths(ka_dir, acct, token_file)
+    eff_proxy = _resolve_cli_account_proxy(ka_path, acct, canonical_token, src_env, proxy)
 
     lock_fp = _acquire_canonical_token_lock(canonical_token)
     cli_home: pathlib.Path | None = None
@@ -334,7 +445,7 @@ def prepare_colab_cli_env(
             pre_scratch_bytes = canonical_token.read_bytes()
             _atomic_write_0600(scratch_token, pre_scratch_bytes)
 
-        env = _build_cli_exec_env(ka_path, src_env, xdg_env, canonical_token)
+        env = _build_cli_exec_env(ka_path, src_env, xdg_env, canonical_token, eff_proxy=eff_proxy)
         ctx = ColabCliSyncContext(
             canonical_token=canonical_token,
             scratch_token=scratch_token,
@@ -387,9 +498,17 @@ def run_colab_cli(
     uid: int | None = None,
     capture_output: bool = False,
     timeout: int | None = None,
+    proxy: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run `colab` inside locked per-invocation scratch HOME while persisting canonical token.json."""
-    env, ctx = prepare_colab_cli_env(ka_dir, acct, token_file=token_file, base_env=base_env, uid=uid)
+    env, ctx = prepare_colab_cli_env(
+        ka_dir,
+        acct,
+        token_file=token_file,
+        base_env=base_env,
+        uid=uid,
+        proxy=proxy,
+    )
     try:
         return subprocess.run(
             [colab_bin, *(args or [])],
@@ -405,15 +524,16 @@ def run_colab_cli(
 
 def _usage_text() -> str:
     return (
-        "Usage: colab_keyring.py exec [--token-file <path>] [--uid <uid>] "
+        "Usage: colab_keyring.py exec [--token-file <path>] [--uid <uid>] [--proxy <url>] "
         "<ka_dir> <account_id> <colab_bin> [colab_args...]"
     )
 
 
-def _parse_exec_options(raw_args: list[str]) -> tuple[int, str, int | None]:
+def _parse_exec_options(raw_args: list[str]) -> tuple[int, str, int | None, str | None]:
     idx = 1
     tok_override = ""
     uid_override: int | None = None
+    proxy_override: str | None = None
     while idx < len(raw_args):
         cur = raw_args[idx]
         if cur == "--token-file" and idx + 1 < len(raw_args):
@@ -425,12 +545,20 @@ def _parse_exec_options(raw_args: list[str]) -> tuple[int, str, int | None]:
         elif cur == "--uid" and idx + 1 < len(raw_args):
             uid_override = int(raw_args[idx + 1])
             idx += 2
+        elif cur == "--proxy":
+            if idx + 1 >= len(raw_args):
+                raise ValueError("missing URL for --proxy")
+            proxy_override = raw_args[idx + 1]
+            idx += 2
+        elif cur.startswith("--proxy="):
+            proxy_override = cur.split("=", 1)[1]
+            idx += 1
         elif cur == "--":
             idx += 1
             break
         else:
             break
-    return idx, tok_override, uid_override
+    return idx, tok_override, uid_override, proxy_override
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -443,9 +571,9 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     try:
-        idx, tok_override, uid_override = _parse_exec_options(raw_args)
+        idx, tok_override, uid_override, proxy_override = _parse_exec_options(raw_args)
     except ValueError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        print(f"ERROR: {_redact_err(exc)}", file=sys.stderr)
         return 2
     if len(raw_args) - idx < 3:
         print(_usage_text(), file=sys.stderr)
@@ -462,10 +590,11 @@ def main(argv: list[str] | None = None) -> int:
             token_file=tok_override,
             uid=uid_override,
             capture_output=False,
+            proxy=proxy_override,
         )
         return proc.returncode
     except ValueError as exc:
-        print(f"ERROR: {exc}", file=sys.stderr)
+        print(f"ERROR: {_redact_err(exc)}", file=sys.stderr)
         return 2
 
 

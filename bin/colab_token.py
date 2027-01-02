@@ -31,6 +31,11 @@ import sys
 import tempfile
 from typing import Iterator
 
+_BIN_DIR = os.path.dirname(os.path.abspath(__file__))
+if _BIN_DIR not in sys.path:
+    sys.path.insert(0, _BIN_DIR)
+import kestrel_common  # noqa: E402
+
 SCOPE = "https://www.googleapis.com/auth/colaboratory"
 MIN_FRESH_SECONDS = 300.0
 _CRED_FIELDS = ("token", "refresh_token", "token_uri", "client_id", "client_secret", "scopes", "expiry")
@@ -189,16 +194,29 @@ def _load_authorized_credentials(tf: pathlib.Path) -> object:
     return creds
 
 
-def access_token(token_path: str | None = None, force_refresh: bool = False) -> str:
+def access_token(
+    token_path: str | None = None,
+    force_refresh: bool = False,
+    proxy: str | None = None,
+) -> str:
     tf = token_file(token_path)
     if not tf.is_file():
         raise ColabTokenError(f"no Colab CLI login at {tf}; run: colab --auth oauth2 sessions")
     try:
+        eff_proxy = kestrel_common.resolve_effective_account_proxy(proxy, token_file=str(tf))
+    except ValueError as exc:
+        raise ColabTokenError(
+            kestrel_common.redact_secrets_text(f"invalid account proxy configuration for {tf}: {exc}")
+        ) from exc
+    try:
+        import google.auth.exceptions as _ga_exc
         import google.auth.transport.requests
         import requests
         from google.auth.exceptions import RefreshError
     except ImportError as exc:
         raise ColabTokenError(f"missing google-auth/requests dependency: {exc}") from exc
+
+    transport_err_cls = getattr(_ga_exc, "TransportError", RefreshError)
 
     with _exclusive_token_lock(tf):
         if not tf.is_file():
@@ -208,10 +226,21 @@ def access_token(token_path: str | None = None, force_refresh: bool = False) -> 
             return str(getattr(creds, "token"))
         try:
             with requests.Session() as sess:
+                if eff_proxy:
+                    sess.trust_env = False
+                    sess.proxies = {"http": eff_proxy, "https": eff_proxy}
                 req_obj = _build_auth_request(google.auth.transport.requests.Request, sess)
                 creds.refresh(req_obj)  # type: ignore[attr-defined]
         except RefreshError as exc:
-            raise ColabTokenError(f"Colab CLI login expired ({exc}); run: colab --auth oauth2 sessions") from exc
+            raise ColabTokenError(
+                kestrel_common.redact_secrets_text(
+                    f"Colab CLI login expired ({exc}); run: colab --auth oauth2 sessions"
+                )
+            ) from exc
+        except (transport_err_cls, requests.exceptions.RequestException, ValueError) as exc:
+            raise ColabTokenError(
+                kestrel_common.redact_secrets_text(f"token refresh transport error: {exc}")
+            ) from exc
         tok = str(getattr(creds, "token", "") or "").strip()
         if not tok:
             raise ColabTokenError(f"OAuth refresh returned empty access token for {tf}")
@@ -225,9 +254,15 @@ def headers(
     token_path: str | None = None,
     project_override: str | None = None,
     force_refresh: bool = False,
+    proxy: str | None = None,
 ) -> dict[str, str]:
     """Authorization plus the quota project header the Colab MCP endpoint requires."""
-    h = {"Authorization": f"Bearer {access_token(token_path, force_refresh=force_refresh)}"}
+    tok = (
+        access_token(token_path, force_refresh=force_refresh)
+        if proxy is None
+        else access_token(token_path, force_refresh=force_refresh, proxy=proxy)
+    )
+    h = {"Authorization": f"Bearer {tok}"}
     if project := quota_project(project_override):
         h["x-goog-user-project"] = project
     return h

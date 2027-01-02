@@ -16437,5 +16437,435 @@ class RedteamHardeningRegressionTest(unittest.TestCase):
                 self.assertIs(tg_bot._is_verified_slot_hot_swap_pid(pid, slot), expected)
 
 
+class PerAccountProxyRoutingRegressionTest(unittest.TestCase):
+    def _start_local_http_server(self, handler_cls: type) -> tuple[object, int]:
+        import http.server
+        import threading
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        srv.allow_reuse_address = True
+        self.addCleanup(srv.server_close)
+        th = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        th.start()
+        self.addCleanup(th.join, 3.0)
+        self.addCleanup(srv.shutdown)
+        return srv, int(srv.server_address[1])
+
+    def test_validate_and_resolve_account_proxy_fail_closed(self) -> None:
+        import subprocess as sp
+        import kestrel_common
+
+        self.assertEqual(kestrel_common.validate_account_proxy(None), "")
+        self.assertEqual(kestrel_common.validate_account_proxy(""), "")
+        self.assertEqual(kestrel_common.validate_account_proxy("   "), "")
+        self.assertEqual(kestrel_common.validate_account_proxy("  http://127.0.0.1:13128  "), "http://127.0.0.1:13128")
+        self.assertEqual(kestrel_common.validate_account_proxy("https://[::1]:8443"), "https://[::1]:8443")
+        self.assertEqual(kestrel_common.validate_account_proxy("HTTP://proxy-local.internal:8080"), "http://proxy-local.internal:8080")
+
+        bad_cases: list[tuple[str, object]] = [
+            ("socks5", "socks5://127.0.0.1:13129"),
+            ("socks5h", "socks5h://127.0.0.1:1080"),
+            ("missing_scheme", "127.0.0.1:13128"),
+            ("missing_port", "http://127.0.0.1"),
+            ("port_zero", "http://127.0.0.1:0"),
+            ("port_high", "http://127.0.0.1:65536"),
+            ("newline", "http://127.0.0.1:13128\nX-Evil: 1"),
+            ("path_present", "http://127.0.0.1:13128/pac"),
+            ("bad_ipv4", "http://999.0.0.1:8080"),
+            ("non_string", 13128),
+        ]
+        for label, raw_val in bad_cases:
+            with self.subTest(case=label), self.assertRaises(ValueError):
+                kestrel_common.validate_account_proxy(raw_val)
+
+        with self.assertRaises(ValueError) as cred_ctx:
+            kestrel_common.validate_account_proxy("http://acctuser:SuperSecretProxyPw99@127.0.0.1:13128")
+        self.assertNotIn("SuperSecretProxyPw99", str(cred_ctx.exception))
+
+        kc_cli = os.path.join(_REPO_ROOT, "bin", "kestrel_common.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            custom_tf = os.path.join(tmp, "creds", "alpha_tok.json")
+            os.makedirs(os.path.dirname(custom_tf), exist_ok=True)
+            def_tf = os.path.join(tmp, "accounts", "beta_direct", ".config", "colab-cli", "token.json")
+            os.makedirs(os.path.dirname(def_tf), exist_ok=True)
+            p_path = os.path.join(tmp, "profiles.json")
+            pathlib.Path(p_path).write_text(
+                json.dumps(
+                    {
+                        "accounts": {
+                            "alpha_routed": {
+                                "tier": "Pro",
+                                "quota_project": "proj-alpha",
+                                "token_file": "creds/alpha_tok.json",
+                                "proxy": "http://127.0.0.1:13128",
+                            },
+                            "beta_direct": {"tier": "Pro", "quota_project": "proj-beta"},
+                            "delta_bad": {"tier": "Pro", "quota_project": "proj-delta", "proxy": "socks5://127.0.0.1:1080"},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            self.assertEqual(kestrel_common.resolve_account_proxy(ka_dir=tmp, account="alpha_routed"), "http://127.0.0.1:13128")
+            self.assertEqual(kestrel_common.resolve_account_proxy(token_file=custom_tf), "http://127.0.0.1:13128")
+            self.assertEqual(kestrel_common.resolve_account_proxy(ka_dir=tmp, account="beta_direct"), "")
+            self.assertEqual(kestrel_common.resolve_account_proxy(token_file=def_tf), "")
+            with self.assertRaises(ValueError):
+                kestrel_common.resolve_account_proxy(ka_dir=tmp, account="delta_bad")
+
+            ok_cli = sp.run([sys.executable, kc_cli, "account-proxy", "--ka", tmp, "--account", "alpha_routed"], capture_output=True, text=True, timeout=10)
+            self.assertEqual(ok_cli.returncode, 0, ok_cli.stderr)
+            self.assertEqual(ok_cli.stdout.strip(), "http://127.0.0.1:13128")
+
+            bad_cli = sp.run([sys.executable, kc_cli, "account-proxy", "--ka", tmp, "--account", "delta_bad"], capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(bad_cli.returncode, 0)
+            self.assertIn("ERROR:", bad_cli.stderr)
+
+            pathlib.Path(p_path).write_text("{corrupted json", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                kestrel_common.resolve_account_proxy(ka_dir=tmp, account="beta_direct")
+            corrupt_cli = sp.run([sys.executable, kc_cli, "account-proxy", "--ka", tmp, "--account", "beta_direct"], capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(corrupt_cli.returncode, 0)
+
+    def test_egress_proxy_routing_fail_closed_and_multi_account_isolation(self) -> None:
+        import datetime as dt
+        import http.server
+        import shutil
+        import socket
+        import stat
+        import subprocess as sp
+        import colab_keyring
+        import colab_mcp
+        import colab_token
+        import google.oauth2.credentials
+
+        direct_hits: list[tuple[str, str, str]] = []
+        proxy_hits: list[tuple[str, str, str]] = []
+
+        def _handle_rpc_or_token(handler: http.server.BaseHTTPRequestHandler, bucket: list[tuple[str, str, str]], tag: str) -> None:
+            length = int(handler.headers.get("Content-Length", "0") or 0)
+            raw_body = handler.rfile.read(length) if length > 0 else b""
+            auth_h = str(handler.headers.get("Authorization") or "")
+            proj_h = str(handler.headers.get("x-goog-user-project") or "")
+            bucket.append((handler.path, auth_h, proj_h))
+            if handler.path.endswith("/token"):
+                payload = json.dumps({"access_token": f"tok-{tag}-fresh", "expires_in": 3600, "token_type": "Bearer"}).encode("utf-8")
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", str(len(payload)))
+                handler.end_headers()
+                handler.wfile.write(payload)
+                return
+            if auth_h == "Bearer tok-stale401":
+                err_b = b'{"error":"expired"}'
+                handler.send_response(401)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", str(len(err_b)))
+                handler.end_headers()
+                handler.wfile.write(err_b)
+                return
+            req = json.loads(raw_body.decode("utf-8") or "{}")
+            hw_line = 'HWSTAT_JSON {"gpu":[],"mem":{},"disk":{},"cpu":{"cores":2,"load1":"0.10"},"has_tpu":false,"gpu_rc":1}\n'
+            res_obj = {
+                "jsonrpc": "2.0",
+                "id": req.get("id", 1),
+                "result": {
+                    "structuredContent": {
+                        "runtimes": [{"name": f"runtimes/rt-{tag}"}],
+                        "sessions": [{"name": "runtimes/rt-alpha/sessions/alpha-slot-01"}, {"name": "runtimes/rt-beta/sessions/beta-slot-01"}],
+                        "stdout": hw_line,
+                    }
+                },
+            }
+            out_b = json.dumps(res_obj).encode("utf-8")
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(out_b)))
+            handler.end_headers()
+            handler.wfile.write(out_b)
+
+        class _DirectHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a: object) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                _handle_rpc_or_token(self, direct_hits, "direct")
+
+        class _ProxyHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *_a: object) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                _handle_rpc_or_token(self, proxy_hits, "proxied")
+
+        _, direct_port = self._start_local_http_server(_DirectHandler)
+        _, proxy_port = self._start_local_http_server(_ProxyHandler)
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s_dead:
+            s_dead.bind(("127.0.0.1", 0))
+            dead_port = int(s_dead.getsockname()[1])
+
+        proxy_url = f"http://127.0.0.1:{proxy_port}"
+        dead_proxy_url = f"http://127.0.0.1:{dead_port}"
+        token_uri = f"http://127.0.0.1:{direct_port}/token"
+        mcp_url = f"http://127.0.0.1:{direct_port}/mcp"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for sub in ("want", "bound", "dead", "logs", "state/tasks", "bin"):
+                os.makedirs(os.path.join(tmp, sub), exist_ok=True)
+            for fn in ("kestrel_common.py", "colab_token.py", "colab_mcp.py", "colab_keyring.py", "mcp_acct.sh", "mcp_lib.sh", "snipe_probe_round.py"):
+                dst = os.path.join(tmp, "bin", fn)
+                shutil.copy2(os.path.join(_REPO_ROOT, "bin", fn), dst)
+
+            def _write_tok(acct: str, tok: str, fresh: bool) -> str:
+                tf = os.path.join(tmp, "accounts", acct, ".config", "colab-cli", "token.json")
+                os.makedirs(os.path.dirname(tf), mode=0o700, exist_ok=True)
+                delta = dt.timedelta(hours=1) if fresh else dt.timedelta(minutes=-30)
+                exp_iso = (dt.datetime.now(dt.timezone.utc) + delta).isoformat().replace("+00:00", "Z")
+                pathlib.Path(tf).write_text(
+                    json.dumps(
+                        {
+                            "token": tok,
+                            "refresh_token": f"rftok_{acct}",
+                            "token_uri": token_uri,
+                            "client_id": "cid-test",
+                            "client_secret": "csec-test",
+                            "scopes": [colab_token.SCOPE],
+                            "expiry": exp_iso,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                os.chmod(tf, 0o600)
+                return tf
+
+            alpha_tf = _write_tok("alpha_routed", "tok-exp-alpha", fresh=False)
+            beta_tf = _write_tok("beta_direct", "tok-fresh-beta", fresh=True)
+            gamma_tf = _write_tok("gamma_dead", "tok-exp-gamma", fresh=False)
+            gamma_fresh_tf = _write_tok("gamma_dead_mcp", "tok-fresh-gamma", fresh=True)
+
+            ex_cat = json.loads(pathlib.Path(_REPO_ROOT, "profiles.example.json").read_text(encoding="utf-8"))["hardware_catalog"]
+            profiles_obj = {
+                "default": "keepalive-only",
+                "default_account": "alpha_routed",
+                "default_spec": "l4",
+                "hardware_catalog": ex_cat,
+                "accounts": {
+                    "alpha_routed": {"tier": "Pro", "slot_prefix": "alpha-slot", "slot": "alpha-slot-01", "quota_project": "proj-alpha", "proxy": proxy_url},
+                    "beta_direct": {"tier": "Ultra", "slot_prefix": "beta-slot", "slot": "beta-slot-01", "quota_project": "proj-beta"},
+                    "gamma_dead": {"tier": "Pro", "slot_prefix": "gamma-slot", "slot": "gamma-slot-01", "quota_project": "proj-gamma", "proxy": dead_proxy_url},
+                    "gamma_dead_mcp": {"tier": "Pro", "slot_prefix": "gammam-slot", "slot": "gammam-slot-01", "quota_project": "proj-gammam", "proxy": dead_proxy_url},
+                },
+                "profiles": {"keepalive-only": {"name": "KA", "gpu": "L4", "deploy_script": ""}},
+            }
+            p_path = os.path.join(tmp, "profiles.json")
+            pathlib.Path(p_path).write_text(json.dumps(profiles_obj, indent=2), encoding="utf-8")
+
+            clean_net_env = {
+                k: v
+                for k, v in os.environ.items()
+                if k not in ("KESTREL_ACCOUNT_PROXY", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy")
+            }
+
+            # 1) colab_token: proxied refresh ignores NO_PROXY=127.0.0.1 & ambient HTTP_PROXY via trust_env=False; dead proxy fails closed
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {**clean_net_env, "NO_PROXY": "127.0.0.1,localhost,::1", "HTTP_PROXY": dead_proxy_url},
+                    clear=True,
+                ),
+                mock.patch.object(google.oauth2.credentials, "_GOOGLE_OAUTH2_TOKEN_ENDPOINT", token_uri),
+            ):
+                tok_a = colab_token.access_token(alpha_tf, force_refresh=True)
+                self.assertEqual(tok_a, "tok-proxied-fresh")
+                self.assertEqual(len(proxy_hits), 1)
+                self.assertEqual(len(direct_hits), 0)
+
+                with self.assertRaises(colab_token.ColabTokenError) as dead_tok_exc:
+                    colab_token.access_token(gamma_tf, force_refresh=True)
+                self.assertNotIn("rftok_gamma_dead", str(dead_tok_exc.exception))
+                self.assertEqual(len(direct_hits), 0, "dead proxy during OAuth refresh must never fall back to direct")
+
+            # 2) ColabMCP: proxied 401 -> _refresh_auth_headers + retry both use proxy; dead proxy raises non-reattachable ToolError; unproxied account goes direct
+            _write_tok("alpha_routed", "tok-stale401", fresh=True)
+            proxy_hits.clear()
+            direct_hits.clear()
+            with (
+                mock.patch.dict(os.environ, {**clean_net_env, "NO_PROXY": "127.0.0.1,localhost,::1"}, clear=True),
+                mock.patch.object(google.oauth2.credentials, "_GOOGLE_OAUTH2_TOKEN_ENDPOINT", token_uri),
+                mock.patch.object(colab_mcp, "ENDPOINT", mcp_url),
+            ):
+                with colab_mcp.ColabMCP(timeout=5.0, token_file=alpha_tf, quota_project="proj-alpha", retry_base_delay=0.0) as mcp_a:
+                    res_a = mcp_a.call("list_runtimes", {})
+                self.assertEqual(res_a["runtimes"][0]["name"], "runtimes/rt-proxied")
+                self.assertEqual(len(proxy_hits), 3, "expected 401 /mcp + /token refresh + 200 /mcp all via proxy")
+                self.assertEqual(len(direct_hits), 0)
+
+                with colab_mcp.ColabMCP(timeout=2.0, token_file=gamma_fresh_tf, quota_project="proj-gammam", retry_base_delay=0.0) as mcp_dead:
+                    with self.assertRaises(colab_mcp.ToolError) as dead_mcp_exc:
+                        mcp_dead.call("list_runtimes", {})
+                self.assertFalse(dead_mcp_exc.exception.reattach)
+                self.assertEqual(len(direct_hits), 0, "dead proxy on ColabMCP must never fall back to direct")
+
+                with colab_mcp.ColabMCP(timeout=5.0, token_file=beta_tf, quota_project="proj-beta", retry_base_delay=0.0) as mcp_b:
+                    res_b = mcp_b.call("list_runtimes", {})
+                self.assertEqual(res_b["runtimes"][0]["name"], "runtimes/rt-direct")
+                self.assertEqual(len(direct_hits), 1)
+                self.assertEqual(len(proxy_hits), 3, "unproxied second account must not touch proxy")
+
+            # 3) colab_keyring: injects upper+lower proxy + NO_PROXY + 0600 scratch settings.json; strips polluted env for unproxied account
+            env_p, ctx_p = colab_keyring.prepare_colab_cli_env(tmp, "alpha_routed", base_env=clean_net_env)
+            try:
+                for k in ("HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+                    self.assertEqual(env_p.get(k), proxy_url, k)
+                self.assertEqual(env_p.get("NO_PROXY"), "127.0.0.1,localhost,::1")
+                self.assertEqual(env_p.get("no_proxy"), "127.0.0.1,localhost,::1")
+                scratch_settings = ctx_p.cli_home / ".config" / "colab-cli" / "settings.json"
+                self.assertTrue(scratch_settings.is_file())
+                self.assertEqual(stat.S_IMODE(scratch_settings.stat().st_mode), 0o600)
+                self.assertEqual(json.loads(scratch_settings.read_text(encoding="utf-8")), {"enable_update_check": False})
+                self.assertFalse((pathlib.Path(tmp, "accounts", "alpha_routed", ".config", "colab-cli", "settings.json")).exists())
+            finally:
+                colab_keyring.finalize_colab_cli_sync(ctx_p)
+
+            polluted_env = {**clean_net_env, "KESTREL_ACCOUNT_PROXY": proxy_url, "HTTPS_PROXY": proxy_url, "http_proxy": proxy_url}
+            env_d, ctx_d = colab_keyring.prepare_colab_cli_env(tmp, "beta_direct", base_env=polluted_env)
+            try:
+                for k in ("KESTREL_ACCOUNT_PROXY", "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"):
+                    self.assertNotIn(k, env_d, f"unproxied account leaked {k}")
+            finally:
+                colab_keyring.finalize_colab_cli_sync(ctx_d)
+
+            # 4) Upper wrappers: mcp_acct.sh, snipe_probe_round.py, keepalive.sh, and concurrent tg_bot.py
+            fake_colab = os.path.join(tmp, "fake_colab")
+            usage_env_log = os.path.join(tmp, "usage_env.jsonl")
+            pathlib.Path(fake_colab).write_text(
+                f"#!{sys.executable}\nimport json, os\n"
+                f"rec = {{k: os.environ.get(k, '') for k in ('COLAB_CLI_TOKEN', 'KESTREL_ACCOUNT_PROXY', 'HTTP_PROXY', 'HTTPS_PROXY', 'NO_PROXY')}}\n"
+                f"with open({usage_env_log!r}, 'a', encoding='utf-8') as f: f.write(json.dumps(rec) + '\\n')\n"
+                "print('Subscription tier: Pro\\nCurrent balance: 80.0\\nUsage rate: 1.5/hr\\nActive assignments: 1')\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_colab, 0o755)
+
+            proxy_hits.clear()
+            direct_hits.clear()
+            sub_env = {**clean_net_env, "KESTREL_HOME": tmp, "KA_DIR": tmp, "COLAB_MCP_URL": mcp_url}
+            r_ma = sp.run(["bash", os.path.join(tmp, "bin", "mcp_acct.sh"), "alpha_routed", "list_runtimes"], env=sub_env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(r_ma.returncode, 0, r_ma.stderr)
+            self.assertEqual(len(proxy_hits), 1)
+            self.assertEqual(len(direct_hits), 0)
+
+            r_mb = sp.run(
+                ["bash", os.path.join(tmp, "bin", "mcp_acct.sh"), "beta_direct", "list_runtimes"],
+                env={**sub_env, "KESTREL_ACCOUNT_PROXY": dead_proxy_url},
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_mb.returncode, 0, r_mb.stderr)
+            self.assertEqual(len(direct_hits), 1)
+
+            r_md = sp.run(["bash", os.path.join(tmp, "bin", "mcp_acct.sh"), "gamma_dead_mcp", "list_runtimes"], env=sub_env, capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(r_md.returncode, 0)
+            self.assertEqual(len(direct_hits), 1)
+
+            r_sp_a = sp.run(
+                [sys.executable, os.path.join(tmp, "bin", "snipe_probe_round.py"), "--ka", tmp, "--acct", "alpha_routed", "--colab-bin", fake_colab, "probe", "--with-usage"],
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_sp_a.returncode, 0, r_sp_a.stderr)
+            r_sp_b = sp.run(
+                [sys.executable, os.path.join(tmp, "bin", "snipe_probe_round.py"), "--ka", tmp, "--acct", "beta_direct", "--colab-bin", fake_colab, "probe", "--with-usage"],
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_sp_b.returncode, 0, r_sp_b.stderr)
+            r_sp_dead = sp.run(
+                [sys.executable, os.path.join(tmp, "bin", "snipe_probe_round.py"), "--ka", tmp, "--acct", "gamma_dead_mcp", "probe"],
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            self.assertEqual(r_sp_dead.returncode, 1)
+            self.assertIn("ERROR:", r_sp_dead.stderr)
+            usage_rows = [json.loads(ln) for ln in pathlib.Path(usage_env_log).read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(usage_rows[0]["HTTPS_PROXY"], proxy_url)
+            self.assertEqual(usage_rows[1]["HTTPS_PROXY"], "")
+
+            # keepalive.sh: setup_machine switches proxy -> unproxied cleanly, never sets global HTTP_PROXY/HTTPS_PROXY (protecting notify_tg), and cu_balance stays isolated
+            ka_src = pathlib.Path(_REPO_ROOT, "keepalive.sh").read_text(encoding="utf-8")
+            m_setup = re.search(r"^setup_machine\(\)\s*\{.*?^\}", ka_src, re.MULTILINE | re.DOTALL)
+            self.assertIsNotNone(m_setup)
+            tg_env_f = os.path.join(tmp, "tg_env.json")
+            fake_tg = os.path.join(tmp, "fake_tg.sh")
+            pathlib.Path(fake_tg).write_text(
+                f"#!{sys.executable}\nimport json, os, pathlib\n"
+                f"pathlib.Path({tg_env_f!r}).write_text(json.dumps({{k: os.environ.get(k, '') for k in ('HTTP_PROXY', 'HTTPS_PROXY', 'KESTREL_ACCOUNT_PROXY')}}), encoding='utf-8')\n",
+                encoding="utf-8",
+            )
+            os.chmod(fake_tg, 0o755)
+            pathlib.Path(usage_env_log).unlink(missing_ok=True)
+            ka_sh = os.path.join(_REPO_ROOT, "keepalive.sh")
+            ka_script = (
+                f"KA={tmp!r}; KA_BIN_DIR={os.path.join(tmp, 'bin')!r}; export KESTREL_BIN_DIR=\"$KA_BIN_DIR\"; CC={fake_colab!r}; TG_NOTIFY={fake_tg!r}\n"
+                "log(){ :; }\n"
+                "notify_tg(){ [ -x \"$TG_NOTIFY\" ] && \"$TG_NOTIFY\" \"$1\"; }\n"
+                f"eval \"$(sed -n '/^load_base_machines()/,/^discover_machines$/p' {ka_sh!r} | sed '$d')\"\n"
+                f"eval \"$(sed -n '/^cu_balance()/,/^}}/p' {ka_sh!r})\"\n"
+                f"{m_setup.group(0)}\n"
+                "setup_machine alpha-slot-01\n"
+                "p1=\"${KESTREL_ACCOUNT_PROXY:-}\"\n"
+                "hp1=\"${HTTP_PROXY:-}${HTTPS_PROXY:-}\"\n"
+                "notify_tg ping\n"
+                "cu_balance beta_direct raw >/dev/null\n"
+                "setup_machine beta-slot-01\n"
+                "p2=\"${KESTREL_ACCOUNT_PROXY:-}\"\n"
+                "printf 'p1=%s|hp1=%s|p2=%s\\n' \"$p1\" \"$hp1\" \"$p2\"\n"
+            )
+            r_ka = sp.run(["bash", "-c", ka_script], env=sub_env, capture_output=True, text=True, timeout=10)
+            self.assertEqual(r_ka.returncode, 0, r_ka.stderr)
+            self.assertEqual(r_ka.stdout.strip(), f"p1={proxy_url}|hp1=|p2=")
+            tg_seen = json.loads(pathlib.Path(tg_env_f).read_text(encoding="utf-8"))
+            self.assertEqual(tg_seen["HTTP_PROXY"], "")
+            self.assertEqual(tg_seen["HTTPS_PROXY"], "")
+            ka_cu_rows = [json.loads(ln) for ln in pathlib.Path(usage_env_log).read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(ka_cu_rows[0]["HTTPS_PROXY"], "", "cu_balance for beta_direct after proxied setup_machine must stay direct")
+
+            # tg_bot.py: _build_account_entry preserves proxy & concurrent fetch_all_hw_stats routes alpha via proxy and beta direct without touching os.environ
+            pathlib.Path(tmp, "want", "alpha-slot-01").write_text("1\n", encoding="utf-8")
+            pathlib.Path(tmp, "bound", "alpha-slot-01").write_text("runtimes/rt-alpha\n", encoding="utf-8")
+            pathlib.Path(tmp, "want", "beta-slot-01").write_text("1\n", encoding="utf-8")
+            pathlib.Path(tmp, "bound", "beta-slot-01").write_text("runtimes/rt-beta\n", encoding="utf-8")
+            proxy_hits.clear()
+            direct_hits.clear()
+            tg_bot.invalidate_read_cache()
+            with (
+                mock.patch.dict(os.environ, clean_net_env, clear=True),
+                mock.patch.object(colab_mcp, "ENDPOINT", mcp_url),
+                mock.patch.object(tg_bot, "KA_DIR", tmp),
+                mock.patch.object(tg_bot, "PROFILES_FILE", p_path),
+                mock.patch.object(tg_bot, "systemctl_is_active", return_value="inactive"),
+            ):
+                _, accts_loaded = tg_bot.load_accounts_config(p_path)
+                self.assertEqual(accts_loaded["alpha_routed"]["proxy"], proxy_url)
+                self.assertEqual(accts_loaded["beta_direct"]["proxy"], "")
+                _, active_prof, _ = tg_bot.get_active_profile(profiles_path=p_path)
+                hw_res = tg_bot.fetch_all_hw_stats(active_prof)
+                self.assertNotIn("KESTREL_ACCOUNT_PROXY", os.environ)
+                self.assertNotIn("HTTPS_PROXY", os.environ)
+            self.assertTrue(hw_res["ok"], hw_res)
+            by_slot = {s["slot"]: s for s in hw_res["slots"]}
+            self.assertTrue(by_slot["alpha-slot-01"]["stats"]["ok"], by_slot["alpha-slot-01"])
+            self.assertTrue(by_slot["beta-slot-01"]["stats"]["ok"], by_slot["beta-slot-01"])
+            self.assertEqual({h[2] for h in proxy_hits}, {"proj-alpha"})
+            self.assertEqual({h[2] for h in direct_hits}, {"proj-beta"})
+
+
 if __name__ == "__main__":
     unittest.main()

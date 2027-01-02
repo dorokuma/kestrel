@@ -289,6 +289,34 @@ if isinstance(accts, dict) and isinstance(accts.get(sys.argv[2]), dict):
     echo "$KA/accounts/$a/.config/colab-cli/token.json"
   fi
 }
+account_proxy_of(){
+  local a="$1" py_b="" kc_py="" _d
+  is_valid_acct_name "$a" || { echo ""; return 1; }
+  if [ -n "${MCP_PY:-}" ] && [ -x "${MCP_PY}" ]; then
+    py_b="$MCP_PY"
+  elif [ -x "$KA/.venv/bin/python" ]; then
+    py_b="$KA/.venv/bin/python"
+  elif [ -x "$KA/venv/bin/python" ]; then
+    py_b="$KA/venv/bin/python"
+  elif [ -n "${DEFAULT_KA:-}" ] && [ -x "$DEFAULT_KA/.venv/bin/python" ]; then
+    py_b="$DEFAULT_KA/.venv/bin/python"
+  else
+    py_b="$(command -v python3 || echo python3)"
+  fi
+  for _d in "${KESTREL_BIN_DIR:-}" "${KA_BIN_DIR:-}" "$KA/bin" "${DEFAULT_KA:-}/bin"; do
+    if [ -n "$_d" ] && [ -f "$_d/kestrel_common.py" ]; then
+      kc_py="$_d/kestrel_common.py"
+      break
+    fi
+  done
+  if [ -n "$kc_py" ]; then
+    "$py_b" "$kc_py" account-proxy --ka "$KA" --account "$a" 9>&-
+    return $?
+  fi
+  [ -f "$KA/profiles.json" ] || { echo ""; return 0; }
+  echo "ERROR: account_proxy_of('$a'): kestrel_common.py not found" >&2
+  return 1
+}
 LOG="${KA_LOG:-$KA/logs/keepalive.log}"
 mkdir -p "$(dirname "$LOG")" "$KA/want" "$KA/bound" "$KA/dead" "$KA/state"
 PID="${KA_PID:-$KA/state/keepalive.pid}"
@@ -553,6 +581,7 @@ check_gen(){
 }
 
 setup_machine(){
+  unset KESTREL_ACCOUNT_PROXY
   export M="$1"
   export M_ACCT
   M_ACCT=$(acct_of "$M")
@@ -572,6 +601,29 @@ setup_machine(){
   local _tf
   _tf=$(token_file_of "$M_ACCT") || _tf=""
   [ -n "$_tf" ] || { log "[$M] invalid account/token_file for $M_ACCT"; return 1; }
+  local _px="" _px_err="" _px_rc=0
+  _px_err=$(mktemp /tmp/kestrel-px.XXXXXX 2>/dev/null) || _px_err=""
+  _px=$(account_proxy_of "$M_ACCT" 2>"${_px_err:-/dev/null}") || _px_rc=$?
+  if [ "$_px_rc" -ne 0 ]; then
+    local _px_msg=""
+    if [ -n "$_px_err" ] && [ -s "$_px_err" ]; then
+      if declare -F sanitize_exec_err >/dev/null 2>&1; then
+        _px_msg=$(sanitize_exec_err "$(cat "$_px_err" 2>/dev/null)")
+      else
+        _px_msg=$(tr '\r\n' '  ' < "$_px_err" 2>/dev/null | cut -c1-180)
+      fi
+    fi
+    [ -n "$_px_err" ] && rm -f "$_px_err"
+    unset KESTREL_ACCOUNT_PROXY
+    log "[$M] invalid proxy config for account $M_ACCT${_px_msg:+: $_px_msg}; refusing direct fallback"
+    return 1
+  fi
+  [ -n "$_px_err" ] && rm -f "$_px_err"
+  if [ -n "$_px" ]; then
+    export KESTREL_ACCOUNT_PROXY="$_px"
+  else
+    unset KESTREL_ACCOUNT_PROXY
+  fi
   export COLAB_CLI_TOKEN="$_tf"
   export COLAB_TOKEN_FILE="$_tf"
   export COLAB_CLI_CONFIG_DIR
@@ -1367,7 +1419,7 @@ PY
 }
 
 cu_balance(){
-  local acct="$1" mode="${2:-balance}" tf py_bin kr_py raw_u
+  local acct="$1" mode="${2:-balance}" tf py_bin kr_py raw_u _px=""
   is_valid_acct_name "$acct" || return 0
   tf=$(token_file_of "$acct") || return 0
   [ -n "$tf" ] && [ -f "$tf" ] || return 0
@@ -1379,14 +1431,23 @@ cu_balance(){
   else
     py_bin="$(command -v python3 || echo python3)"
   fi
+  if declare -F account_proxy_of >/dev/null 2>&1; then
+    _px=$(account_proxy_of "$acct" 2>/dev/null) || return 0
+  elif [ -f "${KA_BIN_DIR:-$KA/bin}/kestrel_common.py" ]; then
+    _px=$("$py_bin" "${KA_BIN_DIR:-$KA/bin}/kestrel_common.py" account-proxy --ka "$KA" --account "$acct" 9>&- 2>/dev/null) || return 0
+  elif [ -n "${DEFAULT_KA:-}" ] && [ -f "$DEFAULT_KA/bin/kestrel_common.py" ]; then
+    _px=$("$py_bin" "$DEFAULT_KA/bin/kestrel_common.py" account-proxy --ka "$KA" --account "$acct" 9>&- 2>/dev/null) || return 0
+  fi
   kr_py="${KA_BIN_DIR:-$KA/bin}/colab_keyring.py"
   if [ ! -f "$kr_py" ] && [ -n "${DEFAULT_KA:-}" ] && [ -f "$DEFAULT_KA/bin/colab_keyring.py" ]; then
     kr_py="$DEFAULT_KA/bin/colab_keyring.py"
   fi
   if [ -f "$kr_py" ]; then
-    raw_u=$(timeout -k 10 60 "$py_bin" "$kr_py" exec --token-file "$tf" "$KA" "$acct" "$CC" usage 9>&- 2>/dev/null || true)
+    raw_u=$(timeout -k 10 60 "$py_bin" "$kr_py" exec --token-file "$tf" --proxy "$_px" "$KA" "$acct" "$CC" usage 9>&- 2>/dev/null || true)
+  elif [ -n "$_px" ]; then
+    raw_u=$(COLAB_CLI_TOKEN="$tf" KESTREL_ACCOUNT_PROXY="$_px" HTTP_PROXY="$_px" http_proxy="$_px" HTTPS_PROXY="$_px" https_proxy="$_px" ALL_PROXY="$_px" all_proxy="$_px" NO_PROXY="127.0.0.1,localhost,::1" no_proxy="127.0.0.1,localhost,::1" timeout -k 10 60 "$CC" usage 9>&- 2>/dev/null || true)
   else
-    raw_u=$(COLAB_CLI_TOKEN="$tf" timeout -k 10 60 "$CC" usage 9>&- 2>/dev/null || true)
+    raw_u=$(env -u KESTREL_ACCOUNT_PROXY -u HTTP_PROXY -u http_proxy -u HTTPS_PROXY -u https_proxy -u ALL_PROXY -u all_proxy COLAB_CLI_TOKEN="$tf" timeout -k 10 60 "$CC" usage 9>&- 2>/dev/null || true)
   fi
   if [ "$mode" = "raw" ]; then
     printf '%s\n' "$raw_u"
@@ -1753,6 +1814,7 @@ while true; do
       fi
     fi
   done
+  unset KESTREL_ACCOUNT_PROXY
 
   for _m in $MACHINES; do
     if [ "${_ATTEMPTED_PROBE[$_m]:-0}" = "1" ] && [ "${_PASS_PROBED[$_m]:-0}" != "1" ]; then
@@ -1828,6 +1890,7 @@ while true; do
         fi
         protective_stop_machine "CU $B < $CU_MIN (account $_acct)" || true
       done
+      unset KESTREL_ACCOUNT_PROXY
     fi
   done
 
@@ -1888,6 +1951,7 @@ while true; do
         NEXT_IDLE_EPOCH[$M]=""
       fi
     done
+    unset KESTREL_ACCOUNT_PROXY
   fi
 
   if [ "$ONCE_MODE" -eq 1 ]; then

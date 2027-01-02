@@ -4,6 +4,16 @@ All notable changes to Kestrel are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.6] - 2027-01-02
+
+### Added
+- **Per-account optional HTTP/HTTPS proxy routing** (`bin/kestrel_common.py`, `bin/colab_token.py`, `bin/colab_mcp.py`, `bin/colab_keyring.py`, `bin/mcp_acct.sh`, `bin/snipe_probe_round.py`, `keepalive.sh`, `scripts/tg_bot.py`, `profiles.example.json`): accounts in `profiles.json["accounts"][<acct>]` now accept an optional `"proxy"` URL (`http://<host>:<port>` or `https://<host>:<port>`).
+  - `bin/kestrel_common.py`: added `validate_account_proxy`, `resolve_account_proxy`, `resolve_effective_account_proxy`, and the `kestrel_common.py account-proxy` CLI subcommand to enforce strict URL validation (valid hostname/IPv4/IPv6, port `1..65535`, no control/whitespace characters, no `socks*` schemes, and no embedded userinfo credentials) and fail closed on corrupted `profiles.json` or invalid proxy settings without falling back to direct connections.
+  - `bin/colab_token.py` & `bin/colab_mcp.py`: `access_token()`, `headers()`, and `ColabMCP` (including 401 `_refresh_auth_headers()` retries and CLI `--proxy`) configure `session.trust_env = False` and `session.proxies = {"http": eff_proxy, "https": eff_proxy}` when a proxy is active, and wrap `google.auth.exceptions.TransportError`, `requests.exceptions.RequestException` (`ProxyError` marked non-reattachable), and proxy `ValueError` into sanitized `ColabTokenError` / `ToolError`.
+  - `bin/colab_keyring.py`: `prepare_colab_cli_env`, `run_colab_cli`, and CLI `exec --proxy` inject uppercase and lowercase `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` plus `NO_PROXY=127.0.0.1,localhost,::1` for proxied accounts, strip `KESTREL_ACCOUNT_PROXY` and proxy variables for unproxied accounts to prevent cross-account bleed, and write `0600` scratch `.config/colab-cli/settings.json` (`{"enable_update_check": false}`) to suppress non-Google update checks during `colab usage`.
+  - `bin/mcp_acct.sh`, `bin/snipe_probe_round.py`, `keepalive.sh`, and `scripts/tg_bot.py`: propagate per-account `proxy` across single-account and multi-account execution paths (`KESTREL_ACCOUNT_PROXY` scoped per slot in `keepalive.sh` without exporting global `HTTP_PROXY`/`HTTPS_PROXY` so `notify_tg` and `127.0.0.1` probes stay direct; explicit thread-safe `proxy=` passing in `tg_bot.py` `fetch_hw_stats` / `fetch_all_hw_stats` without mutating `os.environ`).
+- Expanded `tests/test_kestrel.py` with `PerAccountProxyRoutingRegressionTest` covering `validate_account_proxy` / `resolve_account_proxy` fail-closed validation, end-to-end proxy routing and dead-proxy non-fallback across `colab_token`, `ColabMCP`, and `colab_keyring`, and zero-bleed multi-account isolation across `mcp_acct.sh`, `snipe_probe_round.py`, `keepalive.sh`, and `tg_bot.py`.
+
 ## [0.4.5] - 2026-12-31
 
 ### Security

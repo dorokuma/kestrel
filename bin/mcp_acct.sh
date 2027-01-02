@@ -50,27 +50,41 @@ if [[ "$ACCT" == *..* ]] || [[ ! "$ACCT" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$ ]]
   exit 2
 fi
 
-RESOLVED_CREDS=$("$PY_BIN" - "$ACCT" "$KA" "$PROFILES_JSON" <<'PY'
-import json, os, re, sys
+_RES_RC=0
+RESOLVED_CREDS=$("$PY_BIN" - "$ACCT" "$KA" "$PROFILES_JSON" "$SCRIPT_DIR" <<'PY'
+import os, re, sys
 
-acct, ka_dir, profiles_path = sys.argv[1], sys.argv[2], sys.argv[3]
+acct, ka_dir, profiles_path, script_dir = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+for bdir in (os.path.join(ka_dir, "bin"), script_dir):
+    if bdir and os.path.isfile(os.path.join(bdir, "kestrel_common.py")) and bdir not in sys.path:
+        sys.path.insert(0, bdir)
+import kestrel_common
+
 if ".." in acct or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$", acct):
     sys.exit(2)
 
-entry = {}
+raw_entry = None
 if profiles_path and os.path.isfile(profiles_path):
     try:
-        with open(profiles_path, "r", encoding="utf-8") as f:
-            raw = json.load(f)
-        accts = raw.get("accounts") if isinstance(raw, dict) else None
-        if isinstance(accts, dict) and isinstance(accts.get(acct), dict):
-            entry.update({k: str(v) for k, v in accts[acct].items() if v is not None})
-    except Exception:
-        pass
-if not entry:
+        accts = kestrel_common._load_accounts_map_strict(profiles_path)
+    except ValueError as exc:
+        sys.stderr.write(f"ERROR: {kestrel_common.redact_secrets_text(exc)}\n")
+        sys.exit(1)
+    cand = accts.get(acct)
+    if cand is not None and not isinstance(cand, dict):
+        sys.stderr.write(f"ERROR: invalid account entry for {acct!r} in {profiles_path}\n")
+        sys.exit(1)
+    raw_entry = cand
+if not isinstance(raw_entry, dict) or not raw_entry:
     sys.exit(2)
 
-raw_tf = os.path.expanduser(str(entry.get("token_file") or "").strip())
+try:
+    acct_proxy = kestrel_common.validate_account_proxy(raw_entry.get("proxy"))
+except ValueError as exc:
+    sys.stderr.write(f"ERROR: {kestrel_common.redact_secrets_text(exc)}\n")
+    sys.exit(1)
+
+raw_tf = os.path.expanduser(str(raw_entry.get("token_file") or "").strip())
 if not raw_tf:
     token_file = os.path.abspath(os.path.join(ka_dir, "accounts", acct, ".config", "colab-cli", "token.json"))
 elif not os.path.isabs(raw_tf):
@@ -78,16 +92,20 @@ elif not os.path.isabs(raw_tf):
 else:
     token_file = os.path.abspath(raw_tf)
 
-quota_project = str(entry.get("quota_project") or "").strip()
+quota_project = str(raw_entry.get("quota_project") or "").strip()
 if not token_file or not quota_project or "\n" in token_file or "\n" in quota_project:
     sys.exit(2)
 print(token_file)
 print(quota_project)
+print(acct_proxy)
 PY
-) || {
-  echo "unknown account: $ACCT" >&2
-  exit 2
-}
+) || _RES_RC=$?
+if [ "$_RES_RC" -ne 0 ]; then
+  if [ "$_RES_RC" -eq 2 ]; then
+    echo "unknown account: $ACCT" >&2
+  fi
+  exit "$_RES_RC"
+fi
 
 mapfile -t _CRED_ARR <<< "$RESOLVED_CREDS"
 if [ "${#_CRED_ARR[@]}" -lt 2 ] || [ -z "${_CRED_ARR[0]}" ] || [ -z "${_CRED_ARR[1]}" ]; then
@@ -96,6 +114,12 @@ if [ "${#_CRED_ARR[@]}" -lt 2 ] || [ -z "${_CRED_ARR[0]}" ] || [ -z "${_CRED_ARR
 fi
 export COLAB_CLI_TOKEN="${_CRED_ARR[0]}"
 export COLAB_QUOTA_PROJECT="${_CRED_ARR[1]}"
+_ACCT_PROXY="${_CRED_ARR[2]:-}"
+if [ -n "$_ACCT_PROXY" ]; then
+  export KESTREL_ACCOUNT_PROXY="$_ACCT_PROXY"
+else
+  unset KESTREL_ACCOUNT_PROXY
+fi
 
 # Account-level shared 429 backoff state (colab_mcp.py honors this file under
 # flock). Only auto-exported when KA_DIR state is writable and the caller has
